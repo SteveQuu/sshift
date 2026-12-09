@@ -5,29 +5,114 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark GitHub release as pre-release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  publish-tauri:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify versions and create single draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          CARGO_VER="$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")"
+
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "Version mismatch: package.json=${PKG_VER}, tauri.conf.json=${TAURI_VER}, Cargo.toml=${CARGO_VER}" >&2
+            exit 1
+          fi
+
+          TAG="v${PKG_VER}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "Tag mismatch: pushed tag=${GITHUB_REF_NAME}, expected=${TAG}" >&2
+            exit 1
+          fi
+
+          EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            RELEASE_ID="$EXISTING_ID"
+            echo "Reusing existing release id=${RELEASE_ID} for ${TAG}"
+          else
+            BODY_FILE="$(mktemp)"
+            cat <<EOF > "$BODY_FILE"
+          ## SSHift ${TAG}
+
+          跨平台 Git 多账号与 SSH 自动路由管理工具，基于原生 \`~/.ssh/config\` 与 \`~/.gitconfig\`，私钥零暴露。  
+          Cross-platform Git multi-account & SSH auto-routing manager backed by native Git and OpenSSH configs (zero private key exposure).
+
+          ### 下载说明 / Downloads
+          - **macOS (Apple Silicon · M1–M4)**: \`*_aarch64.dmg\`
+          - **macOS (Intel)**: \`*_x64.dmg\`
+          - **Windows (64-bit x64)**: \`*_x64-setup.exe\`（推荐 / Recommended）或 \`*_x64_en-US.msi\`
+
+          ### 首次打开提示（未签名构建） / First-Launch Note (Unsigned)
+          - **macOS**：安装到「应用程序」后如提示“已损坏”或“无法验证开发者”，在终端执行：
+            \`\`\`zsh
+            xattr -cr /Applications/SSHift.app
+            \`\`\`
+          - **Windows**：如弹出 Microsoft Defender SmartScreen 提示，点击 **更多信息（More info）→ 仍要运行（Run anyway）**。
+          EOF
+
+            RELEASE_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" \
+              -f name="SSHift ${TAG}" \
+              -F body=@"$BODY_FILE" \
+              -F draft=true \
+              -F prerelease="$IS_PRERELEASE" \
+              --jq '.id')"
+            rm -f "$BODY_FILE"
+            echo "Created draft release id=${RELEASE_ID} for ${TAG}"
+          fi
+
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-tauri:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: --target aarch64-apple-darwin --bundles dmg
+          - name: macOS (Apple Silicon)
+            platform: macos-latest
             rust_target: aarch64-apple-darwin
-          - platform: macos-latest
-            args: --target x86_64-apple-darwin --bundles dmg
+            args: --target aarch64-apple-darwin --bundles dmg
+          - name: macOS (Intel)
+            platform: macos-latest
             rust_target: x86_64-apple-darwin
-          - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc --bundles msi,nsis
+            args: --target x86_64-apple-darwin --bundles dmg
+          - name: Windows (x64)
+            platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
-          - platform: windows-latest
-            args: --target aarch64-pc-windows-msvc --bundles nsis
-            rust_target: aarch64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc --bundles msi,nsis
 
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +135,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          prefix-key: "v1-rust-${{ matrix.rust_target }}"
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -59,18 +145,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: v__VERSION__
-          releaseName: "SSHift v__VERSION__"
-          releaseBody: |
-            ## SSHift v__VERSION__
-
-            Cross-platform Git multi-account & SSH auto-routing manager driven by native Git & OpenSSH config files.
-
-            ### Downloads
-            - **macOS (Apple Silicon)**: `*_aarch64.dmg`
-            - **macOS (Intel)**: `*_x64.dmg`
-            - **Windows (x64)**: `*_x64-setup.exe` / `*_x64_en-US.msi`
-            - **Windows (ARM64)**: `*_arm64-setup.exe`
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
