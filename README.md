@@ -12,6 +12,8 @@
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8D8?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-6366f1)](https://github.com/SteveQuu/sshift/releases)
 
+**简体中文** · [English](README.en.md)
+
 </div>
 
 ---
