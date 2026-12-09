@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { DiffConfirmModal } from "@/components/DiffConfirmModal";
@@ -21,6 +21,7 @@ import { RulesPage } from "@/features/rules/RulesPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 import { resolveLocale } from "@/lib/i18n";
 import { useAppStore, useI18n } from "@/stores/appStore";
+import { useUpdaterStore } from "@/stores/updaterStore";
 import type { Profile, SshKeyMeta } from "@/types/models";
 
 export function App() {
@@ -28,7 +29,10 @@ export function App() {
   const page = useAppStore((s) => s.page);
   const theme = useAppStore((s) => s.settings.theme);
   const language = useAppStore((s) => s.settings.language);
+  const autoCheckUpdates = useAppStore((s) => s.settings.autoCheckUpdates);
   const systemLocale = useAppStore((s) => s.systemLocale);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const startupUpdateCheckedRef = useRef(false);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const bootstrapError = useAppStore((s) => s.bootstrapError);
   const loading = useAppStore((s) => s.loading);
@@ -49,6 +53,17 @@ export function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  // Run one discreet background update check shortly after launch when enabled.
+  useEffect(() => {
+    if (!bootstrapped || !autoCheckUpdates || startupUpdateCheckedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      void checkForUpdates({ silent: true, zh });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapped, autoCheckUpdates, checkForUpdates, zh]);
 
   // Apply light / dark / system theme
   useEffect(() => {

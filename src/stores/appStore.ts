@@ -146,6 +146,7 @@ const defaultSettings: AppSettings = {
   onboardingCompleted: false,
   scanRoots: [],
   scanMaxDepth: 4,
+  autoCheckUpdates: true,
 };
 
 const defaultRepoFilter: RepoFilterState = {

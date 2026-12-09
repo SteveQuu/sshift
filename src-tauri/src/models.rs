@@ -121,6 +121,8 @@ pub struct AppSettings {
     pub scan_roots: Vec<String>,
     #[serde(default = "default_scan_depth")]
     pub scan_max_depth: u32,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_scan_depth() -> u32 {
@@ -138,6 +140,7 @@ impl Default for AppSettings {
             onboarding_completed: false,
             scan_roots: Vec::new(),
             scan_max_depth: default_scan_depth(),
+            auto_check_updates: true,
         }
     }
 }

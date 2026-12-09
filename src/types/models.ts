@@ -41,6 +41,7 @@ export interface AppSettings {
   onboardingCompleted: boolean;
   scanRoots: string[];
   scanMaxDepth: number;
+  autoCheckUpdates: boolean;
 }
 
 export interface KeyReference {

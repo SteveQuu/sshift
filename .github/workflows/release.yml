@@ -24,6 +24,7 @@ jobs:
     outputs:
       release_id: ${{ steps.release.outputs.release_id }}
       tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,8 +37,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          UPDATER_PUBKEY="$(node -p "(require('./src-tauri/tauri.conf.json').plugins?.updater?.pubkey || '').trim()")"
+          if [ -z "$UPDATER_PUBKEY" ]; then
+            echo "Missing plugins.updater.pubkey in src-tauri/tauri.conf.json" >&2
+            exit 1
+          fi
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "Missing TAURI_SIGNING_PRIVATE_KEY repository secret for signed updater artifacts" >&2
+            exit 1
+          fi
+
           PKG_VER="$(node -p "require('./package.json').version")"
           TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           CARGO_VER="$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")"
@@ -92,6 +104,7 @@ jobs:
 
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
 
   build-tauri:
     needs: create-release
@@ -102,11 +115,11 @@ jobs:
           - name: macOS (Apple Silicon)
             platform: macos-latest
             rust_target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
+            args: --target aarch64-apple-darwin --bundles app,dmg
           - name: macOS (Intel)
             platform: macos-latest
             rust_target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg
+            args: --target x86_64-apple-darwin --bundles app,dmg
           - name: Windows (x64)
             platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
@@ -144,6 +157,134 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+  publish-updater-manifest:
+    needs: [create-release, build-tauri]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate and upload latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("node:fs");
+          const { GH_TOKEN, RELEASE_ID, TAG, VERSION, REPO } = process.env;
+          const apiHeaders = {
+            Authorization: `Bearer ${GH_TOKEN}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+          };
+
+          async function main() {
+            const relRes = await fetch(`https://api.github.com/repos/${REPO}/releases/${RELEASE_ID}`, {
+              headers: apiHeaders,
+            });
+            if (!relRes.ok) {
+              throw new Error(`Failed to fetch release ${RELEASE_ID}: ${relRes.status} ${await relRes.text()}`);
+            }
+            const release = await relRes.json();
+            const assets = release.assets || [];
+
+            const targets = [
+              { key: "darwin-aarch64", re: /aarch64\.app\.tar\.gz$/i, required: true },
+              { key: "darwin-x86_64", re: /(x64|x86_64)\.app\.tar\.gz$/i, required: true },
+              { key: "windows-x86_64", re: /(x64|x86_64)-setup\.exe$/i, required: true },
+              { key: "windows-x86_64-nsis", re: /(x64|x86_64)-setup\.exe$/i, required: true },
+              { key: "windows-x86_64-msi", re: /(x64|x86_64).*\.msi$/i, required: false },
+            ];
+
+            const platforms = {};
+            const sigCache = new Map();
+            for (const target of targets) {
+              const bundle = assets.find((a) => target.re.test(a.name));
+              if (!bundle) {
+                if (!target.required) continue;
+                throw new Error(`Missing updater bundle for ${target.key}. Available: ${assets.map((a) => a.name).join(", ")}`);
+              }
+              const sigAsset = assets.find((a) => a.name === `${bundle.name}.sig`);
+              if (!sigAsset) {
+                if (!target.required) continue;
+                throw new Error(`Missing signature asset ${bundle.name}.sig for ${target.key}`);
+              }
+              let signature = sigCache.get(sigAsset.name);
+              if (!signature) {
+                const sigRes = await fetch(sigAsset.url, {
+                  headers: {
+                    Authorization: `Bearer ${GH_TOKEN}`,
+                    Accept: "application/octet-stream",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                });
+                if (!sigRes.ok) {
+                  throw new Error(`Failed to download ${sigAsset.name}: ${sigRes.status}`);
+                }
+                signature = (await sigRes.text()).trim();
+                if (!signature) {
+                  throw new Error(`Empty signature file: ${sigAsset.name}`);
+                }
+                sigCache.set(sigAsset.name, signature);
+              }
+              platforms[target.key] = {
+                signature,
+                url: `https://github.com/${REPO}/releases/download/${encodeURIComponent(TAG)}/${encodeURIComponent(bundle.name)}`,
+              };
+            }
+
+            const existingManifest = assets.find((a) => a.name === "latest.json");
+            if (existingManifest) {
+              const delRes = await fetch(existingManifest.url, {
+                method: "DELETE",
+                headers: apiHeaders,
+              });
+              if (!delRes.ok) {
+                throw new Error(`Failed to remove previous latest.json: ${delRes.status}`);
+              }
+            }
+
+            const manifest = {
+              version: VERSION,
+              notes: (release.body || `SSHift ${TAG}`).trim(),
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            const payload = JSON.stringify(manifest, null, 2) + "\n";
+            fs.writeFileSync("latest.json", payload, "utf8");
+
+            const uploadRes = await fetch(
+              `https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=latest.json`,
+              {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${GH_TOKEN}`,
+                  Accept: "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+                body: payload,
+              },
+            );
+            if (!uploadRes.ok) {
+              throw new Error(`Failed to upload latest.json: ${uploadRes.status} ${await uploadRes.text()}`);
+            }
+            console.log(`Uploaded latest.json for ${TAG}:`, Object.keys(platforms).join(", "));
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE

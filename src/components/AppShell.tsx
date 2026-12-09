@@ -15,6 +15,7 @@ import {
 import { SshiftLogo } from "@/components/PlatformIcon";
 import { Badge, Button, Modal, StatusDot } from "@/components/ui";
 import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
+import { useUpdaterStore } from "@/stores/updaterStore";
 import { cn, isTauriRuntime } from "@/lib/utils";
 import type { NavPage } from "@/types/models";
 
@@ -33,6 +34,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const setShowCloneModal = useAppStore((s) => s.setShowCloneModal);
   const scanResult = useAppStore((s) => s.scanResult);
+  const updateStatus = useUpdaterStore((s) => s.status);
+  const availableVersion = useUpdaterStore((s) => s.availableVersion);
+  const hasUpdateBadge =
+    Boolean(availableVersion) &&
+    (updateStatus === "available" ||
+      updateStatus === "downloading" ||
+      updateStatus === "installing");
 
   const [confirmRefreshOpen, setConfirmRefreshOpen] = useState(false);
 
@@ -196,19 +204,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setPage("settings")}
               className={cn(
-                "group flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer",
+                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer",
                 page === "settings"
                   ? "bg-black/[0.068] font-medium text-foreground dark:bg-white/[0.095]"
                   : "font-normal text-foreground/72 hover:bg-black/[0.038] hover:text-foreground dark:text-foreground/68 dark:hover:bg-white/[0.05]",
               )}
             >
-              <Settings
-                className={cn(
-                  "h-[15px] w-[15px] shrink-0",
-                  page === "settings" ? "opacity-95" : "opacity-55 group-hover:opacity-85",
-                )}
-              />
-              <span className="truncate">{t.nav.settings}</span>
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Settings
+                  className={cn(
+                    "h-[15px] w-[15px] shrink-0",
+                    page === "settings" ? "opacity-95" : "opacity-55 group-hover:opacity-85",
+                  )}
+                />
+                <span className="truncate">{t.nav.settings}</span>
+              </span>
+              {hasUpdateBadge && (
+                <span className="ml-1.5 rounded-full bg-emerald-500/18 px-1.5 py-[1px] font-mono text-[10px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                  v{availableVersion}
+                </span>
+              )}
             </button>
           </div>
         </nav>

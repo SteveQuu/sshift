@@ -1254,6 +1254,26 @@ pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+#[tauri::command]
+pub fn is_updater_configured(app: AppHandle) -> bool {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn set_update_restart_pending(state: State<'_, AppState>, pending: bool) {
+    state.should_exit.store(pending, Ordering::SeqCst);
+    if pending {
+        state.clear_keep_alive_on_close();
+    }
+}
+
 // ── Phase 2 Commands: Repo Scanner, Batch Actions & Smart Clone ────────────
 
 #[tauri::command]

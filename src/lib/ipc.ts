@@ -45,6 +45,7 @@ const mockState = {
     onboardingCompleted: true,
     scanRoots: ["~/Projects"],
     scanMaxDepth: 4,
+    autoCheckUpdates: true,
   } as AppSettings,
   config: {
     protectionMode: "strict",
@@ -774,6 +775,16 @@ export const api = {
   async quitApp(): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke<void>("quit_app");
+  },
+
+  async isUpdaterConfigured(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("is_updater_configured");
+  },
+
+  async setUpdateRestartPending(pending: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>("set_update_restart_pending", { pending });
   },
 
   // ── Phase 2 IPC ──────────────────────────────────────────────────────────

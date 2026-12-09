@@ -19,6 +19,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
             let app_data_dir = app
@@ -85,6 +87,8 @@ pub fn run() {
             commands::apply_snapshot_rollback,
             commands::update_settings,
             commands::quit_app,
+            commands::is_updater_configured,
+            commands::set_update_restart_pending,
             commands::scan_repos,
             commands::preview_repo_rewrite,
             commands::switch_repos_account,

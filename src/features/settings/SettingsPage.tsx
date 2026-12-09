@@ -5,10 +5,12 @@ import {
   Compass,
   Copy,
   Download,
+  ExternalLink,
   FileJson2,
   FolderOpen,
   Monitor,
   Moon,
+  RefreshCw,
   Save,
   ShieldCheck,
   Sun,
@@ -26,6 +28,7 @@ import {
   SegmentedControl,
   Select,
   StatusDot,
+  Switch,
 } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
@@ -33,11 +36,13 @@ import {
   copyToClipboard,
   formatTime,
   isTauriRuntime,
+  openExternalUrl,
   parseBackendError,
   pickOpenJsonFile,
   pickSaveJsonFile,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
+import { RELEASES_URL, useUpdaterStore } from "@/stores/updaterStore";
 import type {
   AppSettings,
   CloseBehavior,
@@ -48,6 +53,12 @@ import type {
   ThemeMode,
   WriteMode,
 } from "@/types/models";
+
+function formatDownloadBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function SettingsPage() {
   const { zh, t } = useI18n();
@@ -61,6 +72,19 @@ export function SettingsPage() {
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
+
+  const currentVersion = useUpdaterStore((s) => s.currentVersion);
+  const updaterConfigured = useUpdaterStore((s) => s.configured);
+  const updateStatus = useUpdaterStore((s) => s.status);
+  const availableVersion = useUpdaterStore((s) => s.availableVersion);
+  const releaseNotes = useUpdaterStore((s) => s.releaseNotes);
+  const downloadedBytes = useUpdaterStore((s) => s.downloadedBytes);
+  const totalBytes = useUpdaterStore((s) => s.totalBytes);
+  const updateCheckedAt = useUpdaterStore((s) => s.checkedAt);
+  const updateError = useUpdaterStore((s) => s.errorMessage);
+  const initUpdaterMeta = useUpdaterStore((s) => s.initMeta);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const installUpdate = useUpdaterStore((s) => s.installUpdate);
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
@@ -82,6 +106,20 @@ export function SettingsPage() {
   useEffect(() => {
     setForm(structuredClone(settings));
   }, [settings]);
+
+  useEffect(() => {
+    void initUpdaterMeta();
+  }, [initUpdaterMeta]);
+
+  const downloadPct =
+    totalBytes && totalBytes > 0
+      ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+      : null;
+
+  const updateBusy =
+    updateStatus === "checking" ||
+    updateStatus === "downloading" ||
+    updateStatus === "installing";
 
   // Only persist the changed preference so unsaved/half-typed toolPaths are not committed silently.
   const applyImmediate = (patch: Partial<AppSettings>) => {
@@ -542,7 +580,155 @@ export function SettingsPage() {
         </div>
       </InsetGroup>
 
-      {/* Group 6: Onboarding */}
+      {/* Group 6: Software Updates */}
+      <InsetGroup
+        title={zh ? "软件更新" : "Software Updates"}
+        action={
+          <button
+            type="button"
+            onClick={() => void openExternalUrl(RELEASES_URL)}
+            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+          >
+            <span>GitHub Releases</span>
+            <ExternalLink className="h-3 w-3" />
+          </button>
+        }
+      >
+        <InsetRow
+          icon={<SshiftLogo size={20} />}
+          title={`SSHift v${currentVersion ?? "0.1.0"}`}
+          badge={
+            updateStatus === "available" && availableVersion ? (
+              <Badge variant="success">
+                {zh ? `发现 v${availableVersion}` : `v${availableVersion} available`}
+              </Badge>
+            ) : updateStatus === "up_to_date" ? (
+              <Badge variant="outline">{zh ? "已是最新" : "Up to date"}</Badge>
+            ) : updaterConfigured === false && isTauriRuntime() ? (
+              <Badge variant="warning">{zh ? "待配置公钥" : "Public key missing"}</Badge>
+            ) : undefined
+          }
+          description={
+            updateStatus === "checking"
+              ? zh
+                ? "正在从 GitHub Releases 检查最新版本..."
+                : "Checking GitHub Releases for updates..."
+              : updateStatus === "downloading"
+                ? zh
+                  ? `正在下载 v${availableVersion}：${formatDownloadBytes(downloadedBytes)}${totalBytes ? ` / ${formatDownloadBytes(totalBytes)}（${downloadPct}%）` : ""}`
+                  : `Downloading v${availableVersion}: ${formatDownloadBytes(downloadedBytes)}${totalBytes ? ` / ${formatDownloadBytes(totalBytes)} (${downloadPct}%)` : ""}`
+                : updateStatus === "installing"
+                  ? zh
+                    ? "校验并安装更新包，即将自动重启 SSHift..."
+                    : "Verifying and installing update, restarting SSHift..."
+                  : updateStatus === "available" && availableVersion
+                    ? zh
+                      ? `新版本 v${availableVersion} 已通过 GitHub Releases 发布，下载校验后将自动替换并重启`
+                      : `Version v${availableVersion} is ready to download, verify, and install.`
+                    : updateError
+                      ? updateError
+                      : updateCheckedAt
+                        ? zh
+                          ? `上次检查：${formatTime(updateCheckedAt, zh)}`
+                          : `Last checked: ${formatTime(updateCheckedAt, zh)}`
+                        : zh
+                          ? "支持签名校验的应用内版本检测、下载替换与重启"
+                          : "Check, verify signature, download, and install releases directly in-app"
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {availableVersion &&
+            (updateStatus === "available" ||
+              updateStatus === "downloading" ||
+              updateStatus === "installing") ? (
+              <Button
+                size="sm"
+                disabled={updateBusy}
+                onClick={() => void installUpdate({ zh })}
+              >
+                <Download className="h-3.5 w-3.5" />
+                {updateStatus === "downloading"
+                  ? downloadPct !== null
+                    ? `${downloadPct}%`
+                    : zh
+                      ? "下载中..."
+                      : "Downloading..."
+                  : updateStatus === "installing"
+                    ? zh
+                      ? "正在重启..."
+                      : "Restarting..."
+                    : zh
+                      ? `更新到 v${availableVersion}`
+                      : `Update to v${availableVersion}`}
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={updateBusy}
+                onClick={() => void checkForUpdates({ silent: false, zh })}
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", updateStatus === "checking" && "animate-spin")} />
+                {updateStatus === "checking"
+                  ? zh
+                    ? "检查中..."
+                    : "Checking..."
+                  : zh
+                    ? "检查更新"
+                    : "Check for Updates"}
+              </Button>
+            )}
+          </div>
+        </InsetRow>
+
+        {(updateStatus === "downloading" || updateStatus === "installing") && (
+          <div className="px-4 py-2.5 bg-muted/35">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.12]">
+              <div
+                className={cn(
+                  "h-full rounded-full bg-emerald-500 transition-[width] duration-150",
+                  downloadPct === null && updateStatus === "downloading" && "w-1/3 animate-pulse",
+                )}
+                style={
+                  updateStatus === "installing"
+                    ? { width: "100%" }
+                    : downloadPct !== null
+                      ? { width: `${downloadPct}%` }
+                      : undefined
+                }
+              />
+            </div>
+          </div>
+        )}
+
+        {availableVersion && releaseNotes && (
+          <div className="px-4 py-3 bg-muted/25 space-y-1.5">
+            <div className="text-[11px] font-medium text-muted-foreground">
+              {zh ? `v${availableVersion} 更新说明` : `Release notes for v${availableVersion}`}
+            </div>
+            <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[12px] leading-relaxed text-foreground/85">
+              {releaseNotes}
+            </pre>
+          </div>
+        )}
+
+        <InsetRow
+          title={zh ? "启动时静默检查更新" : "Check for updates on launch"}
+          description={
+            zh
+              ? "仅在发现新版本时于侧边栏「设置」旁轻提示，离线或访问失败时静默忽略"
+              : "Shows a discreet badge next to Settings only when a newer release exists; ignores network failures quietly"
+          }
+        >
+          <Switch
+            checked={form.autoCheckUpdates}
+            onCheckedChange={(autoCheckUpdates) => applyImmediate({ autoCheckUpdates })}
+            aria-label={zh ? "启动时静默检查更新" : "Check for updates on launch"}
+          />
+        </InsetRow>
+      </InsetGroup>
+
+      {/* Group 7: Onboarding */}
       <InsetGroup title={t.settings.onboarding}>
         <InsetRow
           icon={<Compass className="h-4 w-4" />}
