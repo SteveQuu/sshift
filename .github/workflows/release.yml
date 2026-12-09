@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target aarch64-apple-darwin --bundles dmg
+            rust_target: aarch64-apple-darwin
+          - platform: macos-latest
+            args: --target x86_64-apple-darwin --bundles dmg
+            rust_target: x86_64-apple-darwin
+          - platform: windows-latest
+            args: --target x86_64-pc-windows-msvc --bundles msi,nsis
+            rust_target: x86_64-pc-windows-msvc
+          - platform: windows-latest
+            args: --target aarch64-pc-windows-msvc --bundles nsis
+            rust_target: aarch64-pc-windows-msvc
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & upload Tauri artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "SSHift v__VERSION__"
+          releaseBody: |
+            ## SSHift v__VERSION__
+
+            Cross-platform Git multi-account & SSH auto-routing manager driven by native Git & OpenSSH config files.
+
+            ### Downloads
+            - **macOS (Apple Silicon)**: `*_aarch64.dmg`
+            - **macOS (Intel)**: `*_x64.dmg`
+            - **Windows (x64)**: `*_x64-setup.exe` / `*_x64_en-US.msi`
+            - **Windows (ARM64)**: `*_arm64-setup.exe`
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

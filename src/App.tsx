@@ -1,0 +1,204 @@
+import { useCallback, useEffect, useState } from "react";
+import { AlertCircle, RefreshCw } from "lucide-react";
+import { AppShell } from "@/components/AppShell";
+import { DiffConfirmModal } from "@/components/DiffConfirmModal";
+import { Toaster } from "@/components/Toaster";
+import { Button } from "@/components/ui";
+import { ConfigDiffPage } from "@/features/config-diff/ConfigDiffPage";
+import { DashboardPage } from "@/features/dashboard/DashboardPage";
+import { KeyGenerateDrawer } from "@/features/keys/KeyGenerateDrawer";
+import { KeysPage } from "@/features/keys/KeysPage";
+import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
+import {
+  ProfileDrawer,
+  buildPrefillFromKey,
+  type ProfilePrefill,
+} from "@/features/profiles/ProfileDrawer";
+import { ProfilesPage } from "@/features/profiles/ProfilesPage";
+import { ReposPage } from "@/features/repos/ReposPage";
+import { SmartCloneModal } from "@/features/repos/SmartCloneModal";
+import { RulesPage } from "@/features/rules/RulesPage";
+import { SettingsPage } from "@/features/settings/SettingsPage";
+import { resolveLocale } from "@/lib/i18n";
+import { useAppStore, useI18n } from "@/stores/appStore";
+import type { Profile, SshKeyMeta } from "@/types/models";
+
+export function App() {
+  const { zh } = useI18n();
+  const page = useAppStore((s) => s.page);
+  const theme = useAppStore((s) => s.settings.theme);
+  const language = useAppStore((s) => s.settings.language);
+  const systemLocale = useAppStore((s) => s.systemLocale);
+  const bootstrapped = useAppStore((s) => s.bootstrapped);
+  const bootstrapError = useAppStore((s) => s.bootstrapError);
+  const loading = useAppStore((s) => s.loading);
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+
+  // Shared drawers
+  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
+  const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
+  const [profilePrefill, setProfilePrefill] = useState<ProfilePrefill | null>(null);
+
+  const [keyDrawerOpen, setKeyDrawerOpen] = useState(false);
+  const [keyEmailHint, setKeyEmailHint] = useState("");
+  const [rotateTarget, setRotateTarget] = useState<SshKeyMeta | null>(null);
+  const [onKeyCreated, setOnKeyCreated] = useState<
+    ((keyId: string, displayPath: string) => void) | null
+  >(null);
+
+  useEffect(() => {
+    void loadBootstrap();
+  }, [loadBootstrap]);
+
+  // Apply light / dark / system theme
+  useEffect(() => {
+    const root = document.documentElement;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark = theme === "dark" || (theme === "system" && mq.matches);
+      root.classList.toggle("dark", dark);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [theme]);
+
+  // Apply document lang
+  useEffect(() => {
+    const loc = resolveLocale(language, systemLocale);
+    document.documentElement.lang = loc === "zh" ? "zh-CN" : "en";
+  }, [language, systemLocale]);
+
+  const openCreateProfile = useCallback(() => {
+    setEditingProfile(null);
+    setProfilePrefill(null);
+    setProfileDrawerOpen(true);
+  }, []);
+
+  const openCreateProfileWithPrefill = useCallback((prefill: ProfilePrefill) => {
+    setEditingProfile(null);
+    setProfilePrefill(prefill);
+    setProfileDrawerOpen(true);
+  }, []);
+
+  const openCreateProfileFromKey = useCallback(
+    (key: SshKeyMeta) => {
+      openCreateProfileWithPrefill(buildPrefillFromKey(key));
+    },
+    [openCreateProfileWithPrefill],
+  );
+
+  const openEditProfile = useCallback((profile: Profile) => {
+    setEditingProfile(profile);
+    setProfilePrefill(null);
+    setProfileDrawerOpen(true);
+  }, []);
+
+  const openNewKey = useCallback(
+    (emailHint = "", cb?: (keyId: string, displayPath: string) => void) => {
+      setRotateTarget(null);
+      setKeyEmailHint(emailHint);
+      setOnKeyCreated(() => cb ?? null);
+      setKeyDrawerOpen(true);
+    },
+    [],
+  );
+
+  const openRotateKey = useCallback((key: SshKeyMeta) => {
+    setRotateTarget(key);
+    setKeyEmailHint(key.comment || "");
+    setOnKeyCreated(null);
+    setKeyDrawerOpen(true);
+  }, []);
+
+  return (
+    <>
+      <AppShell>
+        {!bootstrapped ? (
+          bootstrapError ? (
+            <div className="flex h-[60vh] flex-col items-center justify-center gap-3 px-6 text-center">
+              <AlertCircle className="h-6 w-6 text-red-500" />
+              <p className="text-[14px] font-semibold text-foreground">
+                {zh ? "初始化读取本机配置失败" : "Failed to initialize SSHift"}
+              </p>
+              <p className="max-w-md text-[12px] text-muted-foreground break-words">
+                {bootstrapError}
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loading}
+                onClick={() => void loadBootstrap()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {zh ? "重试加载" : "Retry"}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex h-[60vh] items-center justify-center text-[13px] text-muted-foreground">
+              {zh ? "正在读取本机配置..." : "Loading SSHift..."}
+            </div>
+          )
+        ) : page === "dashboard" ? (
+          <DashboardPage
+            onQuickNewProfile={openCreateProfile}
+            onEditProfile={openEditProfile}
+          />
+        ) : page === "profiles" ? (
+          <ProfilesPage
+            onCreateProfile={openCreateProfile}
+            onEditProfile={openEditProfile}
+          />
+        ) : page === "keys" ? (
+          <KeysPage
+            onOpenGenerate={() => openNewKey()}
+            onOpenRotate={openRotateKey}
+            onCreateProfileFromKey={openCreateProfileFromKey}
+          />
+        ) : page === "rules" ? (
+          <RulesPage />
+        ) : page === "repos" ? (
+          <ReposPage />
+        ) : page === "config" ? (
+          <ConfigDiffPage />
+        ) : (
+          <SettingsPage />
+        )}
+      </AppShell>
+
+      <ProfileDrawer
+        open={profileDrawerOpen}
+        initialProfile={editingProfile}
+        prefill={profilePrefill}
+        onClose={() => {
+          setProfileDrawerOpen(false);
+          setEditingProfile(null);
+          setProfilePrefill(null);
+        }}
+        onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
+      />
+
+      <KeyGenerateDrawer
+        open={keyDrawerOpen}
+        onClose={() => {
+          setKeyDrawerOpen(false);
+          setOnKeyCreated(null);
+        }}
+        emailHint={keyEmailHint}
+        rotateTarget={rotateTarget}
+        onGenerated={(created) => {
+          onKeyCreated?.(created.id, created.displayPath);
+          setOnKeyCreated(null);
+        }}
+        onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
+      />
+
+      <OnboardingWizard />
+      <SmartCloneModal />
+      <DiffConfirmModal />
+      <Toaster />
+    </>
+  );
+}
+
+export default App;

@@ -1,0 +1,303 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, "Liberation Mono", monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-sidebar: var(--sidebar);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-track: var(--track);
+}
+
+:root {
+  /* Native macOS / OrbStack crisp cool-neutral light palette */
+  --background: #f5f5f7;
+  --foreground: #111114;
+  --sidebar: #ececef;
+  --card: #ffffff;
+  --card-foreground: #111114;
+  --popover: #ffffff;
+  --popover-foreground: #111114;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: rgba(17, 17, 20, 0.055);
+  --secondary-foreground: #1f1f24;
+  --muted: rgba(17, 17, 20, 0.042);
+  --muted-foreground: #6b6b76;
+  --accent: rgba(17, 17, 20, 0.052);
+  --accent-foreground: #111114;
+  --destructive: #d92d20;
+  --destructive-foreground: #ffffff;
+  --border: rgba(17, 17, 20, 0.085);
+  --input: rgba(17, 17, 20, 0.13);
+  --ring: rgba(17, 17, 20, 0.28);
+  --track: rgba(17, 17, 20, 0.065);
+
+  --shadow-card: 0 0.5px 0.5px rgba(0, 0, 0, 0.03), 0 1px 2px rgba(0, 0, 0, 0.03),
+    0 4px 12px -4px rgba(0, 0, 0, 0.025);
+  --shadow-control: 0 0.5px 1px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-segmented: 0 0.5px 1px rgba(0, 0, 0, 0.09), 0 1px 3px rgba(0, 0, 0, 0.07);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(0, 0, 0, 0.16);
+  --shadow-overlay: 0 24px 64px -16px rgba(0, 0, 0, 0.22), 0 8px 24px -8px rgba(0, 0, 0, 0.1);
+  color-scheme: light;
+}
+
+.dark {
+  /* Linear / Raycast deep carbon monochrome palette */
+  --background: #0c0c0f;
+  --foreground: #f2f2f5;
+  --sidebar: #111115;
+  --card: #16161b;
+  --card-foreground: #f2f2f5;
+  --popover: #1b1b21;
+  --popover-foreground: #f2f2f5;
+  --primary: #2f6feb;
+  --primary-foreground: #ffffff;
+  --secondary: rgba(255, 255, 255, 0.075);
+  --secondary-foreground: #e4e4e9;
+  --muted: rgba(255, 255, 255, 0.048);
+  --muted-foreground: #8a8a98;
+  --accent: rgba(255, 255, 255, 0.068);
+  --accent-foreground: #f4f4f6;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: rgba(255, 255, 255, 0.09);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: rgba(96, 165, 250, 0.42);
+  --track: rgba(255, 255, 255, 0.075);
+
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 16px -6px rgba(0, 0, 0, 0.35);
+  --shadow-control: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-segmented: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-overlay: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 28px 80px -16px rgba(0, 0, 0, 0.72);
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    letter-spacing: -0.006em;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  /* Subtle floating scrollbars without WKWebView white/gray gutter tracks */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  *:hover {
+    scrollbar-color: rgba(128, 128, 140, 0.28) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+    background: transparent;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background-color: transparent;
+    border-radius: 999px;
+    transition: background-color 150ms ease;
+  }
+  *:hover::-webkit-scrollbar-thumb {
+    background-color: rgba(120, 120, 134, 0.26);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(120, 120, 134, 0.46) !important;
+  }
+
+  /* Keep horizontal table scrollbars visibly discoverable whenever a table overflows */
+  .table-scroll-x {
+    scrollbar-color: rgba(120, 120, 134, 0.36) transparent;
+  }
+  .table-scroll-x::-webkit-scrollbar {
+    height: 7px;
+  }
+  .table-scroll-x::-webkit-scrollbar-thumb {
+    background-color: rgba(120, 120, 134, 0.32);
+    border-radius: 999px;
+  }
+  .table-scroll-x::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(120, 120, 134, 0.56) !important;
+  }
+}
+
+/* Native desktop surface helpers */
+.surface-card {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+@keyframes cardFocusPulse {
+  0% {
+    box-shadow: 0 0 0 2.5px var(--ring-focus, var(--primary)), 0 0 0 6px color-mix(in srgb, var(--ring-focus, var(--primary)) 18%, transparent), var(--shadow-card);
+  }
+  70% {
+    box-shadow: 0 0 0 2px var(--ring-focus, var(--primary)), 0 0 0 5px color-mix(in srgb, var(--ring-focus, var(--primary)) 11%, transparent), var(--shadow-card);
+  }
+  100% {
+    box-shadow: 0 0 0 1px var(--border), var(--shadow-card);
+  }
+}
+
+.card-focus-highlight {
+  border-color: var(--ring-focus, var(--primary));
+  animation: cardFocusPulse 2.4s ease-out both;
+}
+
+.row-focus-highlight > td {
+  background-color: color-mix(in srgb, var(--ring-focus, var(--foreground)) 10%, transparent);
+}
+
+.row-focus-highlight > td:first-child {
+  box-shadow: inset 3px 0 0 var(--ring-focus, var(--foreground));
+}
+
+.surface-segmented-active {
+  background-color: var(--card);
+  box-shadow: var(--shadow-segmented);
+}
+.dark .surface-segmented-active {
+  background-color: #26262e;
+}
+
+.surface-primary {
+  box-shadow: var(--shadow-primary);
+}
+
+.surface-control {
+  box-shadow: var(--shadow-control);
+}
+
+.surface-overlay {
+  box-shadow: var(--shadow-overlay);
+}
+
+.no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Subtle dot pattern for tasteful empty states */
+.empty-grid {
+  background-image: radial-gradient(circle, var(--border) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+@keyframes drawerIn {
+  from {
+    transform: translateX(20px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes modalIn {
+  from {
+    transform: scale(0.975) translateY(5px);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1) translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-drawer-in {
+  animation: drawerIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-modal-in {
+  animation: modalIn 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-fade-in {
+  animation: fadeIn 140ms ease-out;
+}
+
+@keyframes routeFlowDash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.flow-edge-active {
+  stroke-dasharray: 6 6;
+  animation: routeFlowDash 900ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-edge-active {
+    stroke-dasharray: none;
+    animation: none;
+  }
+}

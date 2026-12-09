@@ -1,0 +1,704 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  CheckCircle2,
+  Compass,
+  Copy,
+  Download,
+  FileJson2,
+  FolderOpen,
+  Monitor,
+  Moon,
+  Save,
+  ShieldCheck,
+  Sun,
+  Upload,
+} from "lucide-react";
+import { SshiftLogo } from "@/components/PlatformIcon";
+import {
+  Badge,
+  Button,
+  Input,
+  InsetGroup,
+  InsetRow,
+  Label,
+  Modal,
+  SegmentedControl,
+  Select,
+  StatusDot,
+} from "@/components/ui";
+import { api } from "@/lib/ipc";
+import {
+  cn,
+  copyToClipboard,
+  formatTime,
+  isTauriRuntime,
+  parseBackendError,
+  pickOpenJsonFile,
+  pickSaveJsonFile,
+} from "@/lib/utils";
+import { useAppStore, useI18n } from "@/stores/appStore";
+import type {
+  AppSettings,
+  CloseBehavior,
+  LanguageMode,
+  ProtectionMode,
+  RulePackImportMode,
+  RulePackImportPlan,
+  ThemeMode,
+  WriteMode,
+} from "@/types/models";
+
+export function SettingsPage() {
+  const { zh, t } = useI18n();
+  const settings = useAppStore((s) => s.settings);
+  const committed = useAppStore((s) => s.committedConfig);
+  const draft = useAppStore((s) => s.draftConfig);
+  const saveSettings = useAppStore((s) => s.saveSettings);
+  const commitOrStage = useAppStore((s) => s.commitOrStage);
+  const enterReadOnly = useAppStore((s) => s.enterReadOnly);
+  const openDiffPreview = useAppStore((s) => s.openDiffPreview);
+  const setShowWizard = useAppStore((s) => s.setShowWizard);
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const isReadOnly = committed.protectionMode === "read_only";
+  const readOnlyTip = zh
+    ? "当前处于只读模式，请先切换上方防串号模式"
+    : "Read-only mode active; switch guard mode above first";
+
+  const [form, setForm] = useState<AppSettings>(() => structuredClone(settings));
+  const [savingPaths, setSavingPaths] = useState(false);
+
+  // Rule pack import modal state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<RulePackImportMode>("merge");
+  const [importJson, setImportJson] = useState("");
+  const [importFilePath, setImportFilePath] = useState<string | null>(null);
+  const [importPlan, setImportPlan] = useState<RulePackImportPlan | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const importSeqRef = useRef(0);
+
+  useEffect(() => {
+    setForm(structuredClone(settings));
+  }, [settings]);
+
+  // Only persist the changed preference so unsaved/half-typed toolPaths are not committed silently.
+  const applyImmediate = (patch: Partial<AppSettings>) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+    void saveSettings({ ...settings, ...patch });
+  };
+
+  const trimmedToolPaths = {
+    git: form.toolPaths.git?.trim() || null,
+    ssh: form.toolPaths.ssh?.trim() || null,
+    sshKeygen: form.toolPaths.sshKeygen?.trim() || null,
+    sshAdd: form.toolPaths.sshAdd?.trim() || null,
+  };
+  const dirtyPaths =
+    JSON.stringify(trimmedToolPaths) !== JSON.stringify(settings.toolPaths);
+
+  const switchProtection = async (mode: ProtectionMode) => {
+    if (mode === draft.protectionMode) return;
+    if (mode === "read_only") {
+      await enterReadOnly(false);
+      return;
+    }
+    const next = structuredClone(draft);
+    next.protectionMode = mode;
+    if (mode === "default_fallback" && !next.defaultProfileId) {
+      next.defaultProfileId =
+        draft.profiles.find((p) => p.enabled)?.id ?? draft.profiles[0]?.id ?? null;
+    }
+    await commitOrStage({
+      nextConfig: next,
+      reason:
+        mode === "strict"
+          ? zh
+            ? "切换为严格防串号模式"
+            : "Switch to Strict Anti-Mixup mode"
+          : zh
+            ? "切换为默认账号兜底模式"
+            : "Switch to Default Fallback mode",
+      forceDiff: true,
+    });
+  };
+
+  const handleExportFile = async () => {
+    try {
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const defaultName = `sshift-rule-pack-${dateStr}.json`;
+      if (isTauriRuntime()) {
+        const picked = await pickSaveJsonFile(defaultName, t.settings.exportFile);
+        if (!picked) return;
+        const savedPath = await api.saveRulePackFile(picked, draft);
+        addToast(
+          "success",
+          zh ? `规则包已导出：${savedPath}` : `Rule pack exported to ${savedPath}`,
+        );
+      } else {
+        const json = await api.exportRulePackJson(draft);
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = defaultName;
+        a.click();
+        URL.revokeObjectURL(url);
+        addToast("success", zh ? "规则包已下载" : "Rule pack downloaded");
+      }
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    }
+  };
+
+  const handleCopyJson = async () => {
+    try {
+      const json = await api.exportRulePackJson(draft);
+      const ok = await copyToClipboard(json);
+      addToast(
+        ok ? "success" : "error",
+        ok
+          ? zh
+            ? "已复制规则包 JSON（不含任何私钥）"
+            : "Copied rule pack JSON (zero private keys)"
+          : zh
+            ? "复制失败，请重试"
+            : "Failed to copy to clipboard",
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    }
+  };
+
+  const handlePickImportFile = async () => {
+    try {
+      if (isTauriRuntime()) {
+        const picked = await pickOpenJsonFile(t.settings.pickJsonFile);
+        if (!picked) return;
+        setImportFilePath(picked);
+        setImportJson("");
+        setImportPlan(null);
+        await runParseImport({ rawJson: "", filePath: picked, mode: importMode });
+      } else {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".json,application/json";
+        input.onchange = async () => {
+          const file = input.files?.[0];
+          if (!file) return;
+          const txt = await file.text();
+          setImportJson(txt);
+          setImportFilePath(file.name);
+          setImportPlan(null);
+          await runParseImport({ rawJson: txt, filePath: null, mode: importMode });
+        };
+        input.click();
+      }
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    }
+  };
+
+  const runParseImport = async (opts?: {
+    rawJson?: string;
+    filePath?: string | null;
+    mode?: RulePackImportMode;
+  }) => {
+    const raw = opts?.rawJson !== undefined ? opts.rawJson : importJson;
+    const fp = opts?.filePath !== undefined ? opts.filePath : importFilePath;
+    const mode = opts?.mode ?? importMode;
+    if (!raw.trim() && !fp) return;
+    const seq = ++importSeqRef.current;
+    setImportBusy(true);
+    try {
+      const plan = await api.previewRulePackImport({
+        rawJson: raw.trim() ? raw : null,
+        filePath: raw.trim() ? null : fp,
+        mode,
+        draftConfig: draft,
+      });
+      if (seq === importSeqRef.current) setImportPlan(plan);
+    } catch (err) {
+      if (seq === importSeqRef.current) {
+        setImportPlan(null);
+        addToast("error", parseBackendError(err).message);
+      }
+    } finally {
+      if (seq === importSeqRef.current) setImportBusy(false);
+    }
+  };
+
+  const handleConfirmImportDiff = async () => {
+    if (!importPlan || importBusy) return;
+    if (isReadOnly) {
+      addToast("warning", readOnlyTip);
+      return;
+    }
+    setImportOpen(false);
+    await openDiffPreview({
+      config: importPlan.nextConfig,
+      reason:
+        importMode === "merge"
+          ? zh
+            ? `导入规则包（合并 ${importPlan.addedProfiles.length} 个账号）`
+            : `Import rule pack (merge ${importPlan.addedProfiles.length} profile(s))`
+          : zh
+            ? `导入规则包（替换为 ${importPlan.totalInPack} 个账号）`
+            : `Import rule pack (replace with ${importPlan.totalInPack} profile(s))`,
+      forced: true,
+    });
+  };
+
+  const protectionModes: Array<{
+    id: ProtectionMode;
+    title: string;
+    desc: string;
+    tone: "success" | "warning" | "neutral";
+  }> = [
+    {
+      id: "strict",
+      title: t.protection.strict,
+      desc: t.protection.strictDesc,
+      tone: "success",
+    },
+    {
+      id: "default_fallback",
+      title: t.protection.fallback,
+      desc: t.protection.fallbackDesc,
+      tone: "warning",
+    },
+    {
+      id: "read_only",
+      title: t.protection.readOnly,
+      desc: t.protection.readOnlyDesc,
+      tone: "neutral",
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <div>
+        <h1 className="text-[21px] font-semibold tracking-[-0.025em]">{t.settings.title}</h1>
+        <p className="mt-0.5 text-[12.5px] text-muted-foreground">{t.settings.subtitle}</p>
+      </div>
+
+      {/* Group 1: Appearance & Language (macOS Inset Grouped List) */}
+      <InsetGroup title={t.settings.appearance}>
+        <InsetRow
+          title={t.settings.theme}
+          description={
+            zh ? "自动适配 macOS / Windows 浅色与暗黑外观" : "Adapts automatically to your OS appearance"
+          }
+        >
+          <SegmentedControl<ThemeMode>
+            value={form.theme}
+            onChange={(theme) => applyImmediate({ theme })}
+            options={[
+              { value: "system", label: t.settings.themeSystem, icon: Monitor },
+              { value: "light", label: t.settings.themeLight, icon: Sun },
+              { value: "dark", label: t.settings.themeDark, icon: Moon },
+            ]}
+          />
+        </InsetRow>
+
+        <InsetRow
+          title={t.settings.language}
+          description={
+            zh ? "同时应用于主窗口界面与系统托盘菜单" : "Applies to both main window and system tray menu"
+          }
+        >
+          <SegmentedControl<LanguageMode>
+            value={form.language}
+            onChange={(language) => applyImmediate({ language })}
+            options={[
+              { value: "system", label: t.settings.langSystem },
+              { value: "zh_cn", label: t.settings.langZh },
+              { value: "en", label: t.settings.langEn },
+            ]}
+          />
+        </InsetRow>
+      </InsetGroup>
+
+      {/* Group 2: 3-Tier Anti-Mixup Protection Mode */}
+      <InsetGroup
+        title={t.dashboard.protectionTitle}
+        action={
+          <span className="text-[11px] text-muted-foreground/80">
+            {t.dashboard.protectionHint}
+          </span>
+        }
+      >
+        <div className="grid divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0">
+          {protectionModes.map((m) => {
+            const active = draft.protectionMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => void switchProtection(m.id)}
+                className={cn(
+                  "flex flex-col items-start px-4 py-3.5 text-left transition-colors cursor-pointer",
+                  active ? "bg-muted/75" : "hover:bg-accent/55",
+                )}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 text-[12.5px] font-medium text-foreground">
+                    <StatusDot tone={m.tone} />
+                    <span>{m.title}</span>
+                  </span>
+                  <span
+                    className={cn(
+                      "flex h-4 w-4 items-center justify-center rounded-full border transition-colors",
+                      active
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-input",
+                    )}
+                  >
+                    {active && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted-foreground">
+                  {m.desc}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+
+        {draft.protectionMode === "default_fallback" && draft.profiles.length > 0 && (
+          <InsetRow title={t.dashboard.defaultFallbackProfile}>
+            <Select
+              className="w-[260px]"
+              value={draft.defaultProfileId ?? ""}
+              onChange={(e) => {
+                const next = structuredClone(draft);
+                next.defaultProfileId = e.target.value || null;
+                void commitOrStage({
+                  nextConfig: next,
+                  reason: zh ? "更换全局兜底默认账号" : "Change default fallback profile",
+                  forceDiff: true,
+                });
+              }}
+            >
+              {[...draft.profiles]
+                .sort((a, b) => Number(b.enabled) - Number(a.enabled))
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.gitUserEmail})
+                    {!p.enabled ? (zh ? " · 已停用" : " · disabled") : ""}
+                  </option>
+                ))}
+            </Select>
+          </InsetRow>
+        )}
+      </InsetGroup>
+
+      {/* Group 3: Window Lifecycle & Write Policy */}
+      <InsetGroup title={zh ? "窗口与写入策略" : "Behavior & Write Policy"}>
+        <InsetRow
+          title={t.settings.closeBehavior}
+          description={
+            form.closeBehavior === "tray"
+              ? t.settings.closeTrayDesc
+              : t.settings.closeExitDesc
+          }
+          badge={
+            form.closeBehavior === "tray" ? (
+              <Badge variant="outline">{t.common.recommended}</Badge>
+            ) : undefined
+          }
+        >
+          <SegmentedControl<CloseBehavior>
+            value={form.closeBehavior}
+            onChange={(closeBehavior) => applyImmediate({ closeBehavior })}
+            options={[
+              { value: "tray", label: t.settings.closeTrayTitle },
+              { value: "exit", label: t.settings.closeExitTitle },
+            ]}
+          />
+        </InsetRow>
+
+        <InsetRow
+          title={t.settings.writeMode}
+          description={
+            form.writeMode === "compromise"
+              ? t.settings.writeCompromiseDesc
+              : t.settings.writeDraftDesc
+          }
+          badge={
+            form.writeMode === "compromise" ? (
+              <Badge variant="outline">{t.common.recommended}</Badge>
+            ) : undefined
+          }
+        >
+          <SegmentedControl<WriteMode>
+            value={form.writeMode}
+            onChange={(writeMode) => applyImmediate({ writeMode })}
+            options={[
+              { value: "compromise", label: t.settings.writeCompromiseTitle },
+              { value: "draft", label: t.settings.writeDraftTitle },
+            ]}
+          />
+        </InsetRow>
+      </InsetGroup>
+
+      {/* Group 4: JSON Rule Pack Import / Export */}
+      <InsetGroup title={t.settings.rulePack}>
+        <InsetRow
+          icon={<FileJson2 className="h-4 w-4" />}
+          title={zh ? "账号模板与路由规则包（JSON）" : "Profile Templates & Routing Rules (JSON)"}
+          description={t.settings.rulePackDesc}
+          badge={
+            <Badge variant="success">
+              <ShieldCheck className="h-3 w-3" />
+              {zh ? "零私钥" : "No Private Keys"}
+            </Badge>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void handleCopyJson()}>
+              <Copy className="h-3.5 w-3.5" />
+              {t.settings.copyJson}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void handleExportFile()}>
+              <Download className="h-3.5 w-3.5" />
+              {t.settings.exportFile}
+            </Button>
+            <Button
+              size="sm"
+              disabled={isReadOnly}
+              title={isReadOnly ? readOnlyTip : undefined}
+              onClick={() => {
+                setImportMode("merge");
+                setImportJson("");
+                setImportFilePath(null);
+                setImportPlan(null);
+                setImportOpen(true);
+              }}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {t.settings.importPack}
+            </Button>
+          </div>
+        </InsetRow>
+      </InsetGroup>
+
+      {/* Group 5: Tool Binary Paths */}
+      <InsetGroup
+        title={t.settings.toolPaths}
+        description={t.settings.toolPathsHint}
+        action={
+          dirtyPaths ? (
+            <Button
+              size="xs"
+              disabled={savingPaths}
+              onClick={async () => {
+                setSavingPaths(true);
+                try {
+                  const next = { ...settings, toolPaths: trimmedToolPaths };
+                  setForm(next);
+                  await saveSettings(next);
+                  await loadBootstrap({ preserveDraft: true });
+                } finally {
+                  setSavingPaths(false);
+                }
+              }}
+            >
+              <Save className="h-3 w-3" />
+              {savingPaths ? t.common.loading : t.settings.saveSettings}
+            </Button>
+          ) : undefined
+        }
+      >
+        <div className="grid gap-3.5 p-4 sm:grid-cols-2 lg:grid-cols-4">
+          {(
+            [
+              { key: "git", label: "git", ph: "/usr/bin/git" },
+              { key: "ssh", label: "ssh", ph: "/usr/bin/ssh" },
+              { key: "sshKeygen", label: "ssh-keygen", ph: "/usr/bin/ssh-keygen" },
+              { key: "sshAdd", label: "ssh-add", ph: "/usr/bin/ssh-add" },
+            ] as const
+          ).map((item) => (
+            <div key={item.key}>
+              <Label className="font-mono text-[11px]">{item.label}</Label>
+              <Input
+                className="font-mono text-[12px]"
+                value={form.toolPaths[item.key] ?? ""}
+                placeholder={item.ph}
+                onChange={(e) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    toolPaths: {
+                      ...prev.toolPaths,
+                      [item.key]: e.target.value === "" ? null : e.target.value,
+                    },
+                  }))
+                }
+              />
+            </div>
+          ))}
+        </div>
+      </InsetGroup>
+
+      {/* Group 6: Onboarding */}
+      <InsetGroup title={t.settings.onboarding}>
+        <InsetRow
+          icon={<Compass className="h-4 w-4" />}
+          title={t.settings.rerunWizard}
+          description={t.settings.rerunWizardDesc}
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setShowWizard(true);
+              void loadBootstrap({ preserveDraft: true });
+            }}
+          >
+            {zh ? "打开向导" : "Open Wizard"}
+          </Button>
+        </InsetRow>
+      </InsetGroup>
+
+      {/* Discreet signature footer */}
+      <div className="flex items-center justify-center gap-2 pt-2 text-[11px] text-muted-foreground/75">
+        <SshiftLogo size={15} />
+        <span>{t.settings.aboutPrivacy}</span>
+      </div>
+
+      {/* Rule Pack Import Modal */}
+      <Modal
+        open={importOpen}
+        onClose={importBusy ? undefined : () => setImportOpen(false)}
+        title={t.settings.importModalTitle}
+        subtitle={t.settings.importModalSub}
+        badge={<Badge variant="warning">{t.diffModal.forcedTag}</Badge>}
+        widthClass="max-w-2xl"
+        footer={
+          <>
+            <span className="truncate font-mono text-[11px] text-muted-foreground max-w-[300px]">
+              {importFilePath ? importFilePath : ""}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={importBusy}
+                onClick={() => setImportOpen(false)}
+              >
+                {t.common.cancel}
+              </Button>
+              {importPlan ? (
+                <Button
+                  size="sm"
+                  disabled={importBusy}
+                  onClick={() => void handleConfirmImportDiff()}
+                >
+                  {t.settings.confirmImportDiff}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  disabled={importBusy || (!importJson.trim() && !importFilePath)}
+                  onClick={() => void runParseImport()}
+                >
+                  {importBusy ? t.common.loading : t.settings.previewImport}
+                </Button>
+              )}
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="space-y-1">
+            <SegmentedControl<RulePackImportMode>
+              fullWidth
+              value={importMode}
+              onChange={(mode) => {
+                importSeqRef.current++;
+                setImportMode(mode);
+                setImportPlan(null);
+                if (importJson.trim() || importFilePath) {
+                  void runParseImport({ mode });
+                }
+              }}
+              options={[
+                { value: "merge", label: zh ? "合并导入（保留现有账号）" : "Merge (keep existing)" },
+                { value: "replace", label: zh ? "覆盖替换（替换为包内账号）" : "Replace existing" },
+              ]}
+            />
+            <p className="px-0.5 text-[11px] text-muted-foreground">
+              {importMode === "merge" ? t.settings.importModeMerge : t.settings.importModeReplace}
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <Button variant="outline" size="sm" onClick={() => void handlePickImportFile()}>
+              <FolderOpen className="h-3.5 w-3.5" />
+              {t.settings.pickJsonFile}
+            </Button>
+            {importFilePath && (
+              <span className="truncate font-mono text-[11px] text-muted-foreground max-w-[360px]" title={importFilePath}>
+                {importFilePath}
+              </span>
+            )}
+          </div>
+
+          <textarea
+            value={importJson}
+            onChange={(e) => {
+              importSeqRef.current++;
+              setImportJson(e.target.value);
+              if (e.target.value.trim()) setImportFilePath(null);
+              setImportPlan(null);
+            }}
+            placeholder={t.settings.pasteJsonPh}
+            rows={7}
+            className="w-full rounded-[8px] border border-input bg-card p-3 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+
+          {importPlan && (
+            <div className="rounded-[9px] border border-emerald-500/30 bg-emerald-500/[0.06] p-3.5 space-y-2 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-emerald-800 dark:text-emerald-300">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-4 w-4" />
+                  {zh ? `SSHift 规则包（v${importPlan.packAppVersion}）` : `SSHift Rule Pack (v${importPlan.packAppVersion})`}
+                </span>
+                <span className="font-mono text-[10.5px] font-normal tabular-nums text-muted-foreground">
+                  {formatTime(importPlan.packExportedAt, zh)}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2 text-[11.5px]">
+                <Badge variant="success">
+                  {t.settings.importSummaryAdded}: {importPlan.addedProfiles.length}
+                </Badge>
+                {importPlan.skippedProfiles.length > 0 && (
+                  <Badge variant="outline">
+                    {t.settings.importSummarySkipped}: {importPlan.skippedProfiles.length}
+                  </Badge>
+                )}
+                {importPlan.renamedProfiles.length > 0 && (
+                  <Badge variant="warning" className="whitespace-normal break-all text-left">
+                    {t.settings.importSummaryRenamed}: {importPlan.renamedProfiles.join(", ")}
+                  </Badge>
+                )}
+                {importPlan.addedCustomRules > 0 && (
+                  <Badge variant="info">
+                    {t.settings.importSummaryRules}: {importPlan.addedCustomRules}
+                  </Badge>
+                )}
+              </div>
+              {importPlan.addedProfiles.length > 0 && (
+                <div className="text-[11px] text-muted-foreground">
+                  {importPlan.addedProfiles.join(" · ")}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Modal>
+    </div>
+  );
+}

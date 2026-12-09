@@ -1,0 +1,40 @@
+[package]
+name = "sshift"
+version = "0.1.0"
+description = "SSHift — Git multi-account & SSH auto-routing manager"
+authors = ["SSHift Contributors"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "sshift_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+similar = "2"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+trash = "5"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["process", "time", "rt-multi-thread", "sync", "io-util"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

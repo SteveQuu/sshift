@@ -1,0 +1,483 @@
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+import type { BackendError, MatchScope, PlatformKind, Profile, SshEndpoint } from "@/types/models";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const PROFILE_COLORS = [
+  "#3b82f6", // Blue
+  "#10b981", // Emerald
+  "#8b5cf6", // Violet
+  "#f59e0b", // Amber
+  "#ef4444", // Rose/Red
+  "#06b6d4", // Cyan
+  "#ec4899", // Pink
+  "#6366f1", // Indigo
+] as const;
+
+export interface PlatformPreset {
+  kind: PlatformKind;
+  label: string;
+  hostname: string;
+  port: number;
+  user: string;
+  keySettingsUrl: string;
+  aliasPrefix: string;
+}
+
+export const PLATFORM_PRESETS: Record<PlatformKind, PlatformPreset> = {
+  github: {
+    kind: "github",
+    label: "GitHub",
+    hostname: "github.com",
+    port: 22,
+    user: "git",
+    keySettingsUrl: "https://github.com/settings/ssh/new",
+    aliasPrefix: "github",
+  },
+  gitlab: {
+    kind: "gitlab",
+    label: "GitLab",
+    hostname: "gitlab.com",
+    port: 22,
+    user: "git",
+    keySettingsUrl: "https://gitlab.com/-/user_settings/ssh_keys",
+    aliasPrefix: "gitlab",
+  },
+  gitee: {
+    kind: "gitee",
+    label: "Gitee",
+    hostname: "gitee.com",
+    port: 22,
+    user: "git",
+    keySettingsUrl: "https://gitee.com/profile/sshkeys",
+    aliasPrefix: "gitee",
+  },
+  bitbucket: {
+    kind: "bitbucket",
+    label: "Bitbucket",
+    hostname: "bitbucket.org",
+    port: 22,
+    user: "git",
+    keySettingsUrl: "https://bitbucket.org/account/settings/ssh-keys/",
+    aliasPrefix: "bitbucket",
+  },
+  custom: {
+    kind: "custom",
+    label: "Self-Hosted",
+    hostname: "",
+    port: 22,
+    user: "git",
+    keySettingsUrl: "",
+    aliasPrefix: "git",
+  },
+};
+
+export function slugifyId(raw: string): string {
+  const s = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return s || "profile";
+}
+
+const RESERVED_SSH_FILENAMES = new Set([
+  "config",
+  "known_hosts",
+  "known_hosts.old",
+  "authorized_keys",
+  "authorized_keys2",
+  "environment",
+  "rc",
+  "moduli",
+  ".ds_store",
+  "readme",
+  "readme.md",
+]);
+
+export type KeyFilenameError = "empty" | "invalid" | "reserved" | null;
+
+/** Mirrors Rust `validate_safe_key_filename` for instant inline feedback. */
+export function validateKeyFilename(raw: string): KeyFilenameError {
+  const trimmed = raw.trim();
+  if (!trimmed) return "empty";
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".pub") ||
+    /\s/.test(trimmed)
+  ) {
+    return "invalid";
+  }
+  if (RESERVED_SSH_FILENAMES.has(trimmed.toLowerCase())) {
+    return "reserved";
+  }
+  return null;
+}
+
+/** Return a unique SSH key filename avoiding case-insensitive collisions on macOS/Windows. */
+export function deduplicateKeyFilename(base: string, existingFilenames: string[]): string {
+  const taken = new Set(existingFilenames.map((f) => f.trim().toLowerCase()));
+  const clean = base.trim() || "id_ed25519";
+  if (!taken.has(clean.toLowerCase()) && !RESERVED_SSH_FILENAMES.has(clean.toLowerCase())) {
+    return clean;
+  }
+  const match = clean.match(/^(.+)_([2-9]|[1-9]\d)$/);
+  const stem = match ? match[1] : clean;
+  let n = match ? Number(match[2]) + 1 : 2;
+  while (taken.has(`${stem}_${n}`.toLowerCase())) {
+    n++;
+  }
+  return `${stem}_${n}`;
+}
+
+function endpointMergeSignature(ep: SshEndpoint): string {
+  const host = ep.hostname.trim().toLowerCase();
+  const port = ep.port || 22;
+  const user = (ep.user.trim() || "git").toLowerCase();
+  const keyStem = (
+    ep.keyPath.trim().split(/[\\/]/).pop() ||
+    ep.keyId.trim()
+  ).toLowerCase();
+  const jump = (ep.proxyJump ?? "").trim().toLowerCase();
+  const proxy = (ep.proxyCommand ?? "").trim();
+  return `${host}|${port}|${user}|${keyStem}|${jump}|${proxy}`;
+}
+
+/** Count how many redundant endpoints in a profile can be merged losslessly into another endpoint. */
+export function countMergeableEndpoints(profile: Profile): number {
+  if (profile.endpoints.length <= 1) return 0;
+  const seen = new Set<string>();
+  let redundant = 0;
+  for (const ep of profile.endpoints) {
+    if (!ep.hostname.trim()) continue;
+    const sig = endpointMergeSignature(ep);
+    if (seen.has(sig)) redundant++;
+    else seen.add(sig);
+  }
+  return redundant;
+}
+
+/**
+ * Losslessly merge endpoints pointing to the exact same (HostName, Port, User, Key, Proxy)
+ * into a single OpenSSH `Host <hostname> <alias1> <alias2>` entry, remapping MatchScopes.
+ */
+export function mergeDuplicateEndpoints(profile: Profile): {
+  profile: Profile;
+  mergedCount: number;
+} {
+  const cloned = structuredClone(profile);
+  if (cloned.endpoints.length <= 1) {
+    return { profile: cloned, mergedCount: 0 };
+  }
+
+  const kept: SshEndpoint[] = [];
+  const sigToTarget = new Map<string, SshEndpoint>();
+  const idRemap = new Map<string, string>();
+  let mergedCount = 0;
+
+  for (const ep of cloned.endpoints) {
+    const hn = ep.hostname.trim();
+    if (!hn) {
+      kept.push(ep);
+      continue;
+    }
+    const sig = endpointMergeSignature(ep);
+    const target = sigToTarget.get(sig);
+    if (!target) {
+      // Clean own aliases (dedup & omit hostname itself)
+      const ownSeen = new Set<string>([hn.toLowerCase()]);
+      ep.aliases = ep.aliases
+        .map((a) => a.trim())
+        .filter((a) => {
+          if (!a) return false;
+          const low = a.toLowerCase();
+          if (ownSeen.has(low)) return false;
+          ownSeen.add(low);
+          return true;
+        });
+      sigToTarget.set(sig, ep);
+      kept.push(ep);
+    } else {
+      mergedCount++;
+      idRemap.set(ep.id, target.id);
+      target.isDefaultHost = target.isDefaultHost || ep.isDefaultHost;
+      target.identitiesOnly = target.identitiesOnly || ep.identitiesOnly;
+      target.addKeysToAgent = target.addKeysToAgent || ep.addKeysToAgent;
+      target.useKeychain = target.useKeychain || ep.useKeychain;
+      if (target.platform === "custom" && ep.platform !== "custom") {
+        target.platform = ep.platform;
+      }
+      if (!target.customKeySettingsUrl && ep.customKeySettingsUrl) {
+        target.customKeySettingsUrl = ep.customKeySettingsUrl;
+      }
+      const seen = new Set<string>([
+        target.hostname.trim().toLowerCase(),
+        ...target.aliases.map((a) => a.trim().toLowerCase()),
+      ]);
+      for (const rawAlias of ep.aliases) {
+        const clean = rawAlias.trim();
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          target.aliases.push(clean);
+        }
+      }
+    }
+  }
+
+  if (mergedCount === 0) {
+    return { profile: cloned, mergedCount: 0 };
+  }
+
+  cloned.endpoints = kept;
+
+  // Remap scopes that referenced merged endpoint IDs and drop exact/redundant duplicates
+  const remappedScopes: MatchScope[] = cloned.scopes.map((sc) =>
+    sc.endpointId && idRemap.has(sc.endpointId)
+      ? { ...sc, endpointId: idRemap.get(sc.endpointId)! }
+      : sc,
+  );
+
+  const uniqueScopes: MatchScope[] = [];
+  const scopeSigs = new Set<string>();
+  for (const sc of remappedScopes) {
+    const vals = [...sc.values].map((v) => v.trim()).sort().join(",");
+    const protos = [...sc.protocols].sort().join(",");
+    const sSig = `${sc.endpointId ?? "*"}|${sc.kind}|${vals}|${protos}|${sc.enabled}`;
+    if (scopeSigs.has(sSig)) continue;
+    scopeSigs.add(sSig);
+    uniqueScopes.push(sc);
+  }
+
+  // Drop redundant `alias_only` scopes already strictly covered by an enabled `all_host` on the same default-host endpoint
+  const finalScopes = uniqueScopes.filter((sc) => {
+    if (sc.kind !== "alias_only") return true;
+    const ep = sc.endpointId ? kept.find((e) => e.id === sc.endpointId) : null;
+    if (!ep || !ep.isDefaultHost) return true;
+    const coveredByAllHost = uniqueScopes.some(
+      (other) =>
+        other.id !== sc.id &&
+        other.enabled &&
+        other.kind === "all_host" &&
+        (other.endpointId === null || other.endpointId === sc.endpointId) &&
+        sc.protocols.every((p) => other.protocols.includes(p)),
+    );
+    return !coveredByAllHost;
+  });
+
+  cloned.scopes = finalScopes;
+  return { profile: cloned, mergedCount };
+}
+
+function normalizeScopeValue(kind: MatchScope["kind"], raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (kind === "gitdir") {
+    const slash = s.replace(/\\/g, "/");
+    return slash.endsWith("/") ? slash : `${slash}/`;
+  }
+  return s;
+}
+
+function scopeMergeSignature(sc: MatchScope): string {
+  if (sc.kind === "gitdir") {
+    return `gitdir|${sc.enabled}`;
+  }
+  const protos = [...sc.protocols].sort().join(",");
+  return `${sc.kind}|${sc.endpointId ?? "*"}|${protos}|${sc.caseInsensitiveVariants}|${Boolean(sc.autoRewriteUrl)}|${sc.enabled}`;
+}
+
+/** Count how many same-type compatible scopes can be grouped into a single MatchScope card losslessly. */
+export function countMergeableScopes(profile: Profile): number {
+  if (profile.scopes.length <= 1) return 0;
+  const seen = new Set<string>();
+  let redundant = 0;
+  for (const sc of profile.scopes) {
+    const sig = scopeMergeSignature(sc);
+    if (seen.has(sig)) redundant++;
+    else seen.add(sig);
+  }
+  return redundant;
+}
+
+/** Losslessly merge compatible same-kind scopes (e.g. multiple `gitdir` cards -> 1 card with multiple paths). */
+export function mergeCompatibleScopes(profile: Profile): {
+  profile: Profile;
+  mergedCount: number;
+} {
+  const cloned = structuredClone(profile);
+  if (cloned.scopes.length <= 1) {
+    return { profile: cloned, mergedCount: 0 };
+  }
+
+  const kept: MatchScope[] = [];
+  const sigToTarget = new Map<string, MatchScope>();
+  let mergedCount = 0;
+
+  for (const sc of cloned.scopes) {
+    const sig = scopeMergeSignature(sc);
+    const target = sigToTarget.get(sig);
+    if (!target) {
+      const seenVals = new Set<string>();
+      sc.values = sc.values
+        .map((v) => normalizeScopeValue(sc.kind, v))
+        .filter((v) => {
+          if (!v) return false;
+          const key = sc.kind === "gitdir" ? v.toLowerCase() : v;
+          if (seenVals.has(key)) return false;
+          seenVals.add(key);
+          return true;
+        });
+      sigToTarget.set(sig, sc);
+      kept.push(sc);
+    } else {
+      mergedCount++;
+      const seenVals = new Set<string>(
+        target.values.map((v) => (target.kind === "gitdir" ? v.toLowerCase() : v)),
+      );
+      for (const raw of sc.values) {
+        const val = normalizeScopeValue(target.kind, raw);
+        if (!val) continue;
+        const key = target.kind === "gitdir" ? val.toLowerCase() : val;
+        if (!seenVals.has(key)) {
+          seenVals.add(key);
+          target.values.push(val);
+        }
+      }
+    }
+  }
+
+  cloned.scopes = kept;
+  return { profile: cloned, mergedCount };
+}
+
+export function uid(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return;
+  if (isTauriRuntime()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+export async function openExternalPath(path: string): Promise<void> {
+  if (!path) return;
+  if (isTauriRuntime()) {
+    const { openPath } = await import("@tauri-apps/plugin-opener");
+    await openPath(path);
+  }
+}
+
+export async function pickDirectory(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return window.prompt(title || "Directory path", "~/projects/") || null;
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickSaveJsonFile(defaultName: string, title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const selected = await save({
+    title,
+    defaultPath: defaultName,
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickOpenJsonFile(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title,
+    multiple: false,
+    directory: false,
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export function parseBackendError(err: unknown): BackendError {
+  if (typeof err === "object" && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string") {
+      return {
+        code: typeof rec.code === "string" ? rec.code : undefined,
+        message: rec.message,
+      };
+    }
+  }
+  if (typeof err === "string") {
+    return { message: err };
+  }
+  return { message: String(err) };
+}
+
+export function formatTime(iso: string | null | undefined, zh: boolean): string {
+  if (!iso) return zh ? "从未" : "Never";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(zh ? "zh-CN" : "en-US", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatRelativeTime(iso: string | null | undefined, zh: boolean): string {
+  if (!iso) return zh ? "未测试" : "Untested";
+  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (diffSec < 10) return zh ? "刚刚" : "Just now";
+  if (diffSec < 60) return zh ? `${diffSec} 秒前` : `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return zh ? `${diffMin} 分钟前` : `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return zh ? `${diffHr} 小时前` : `${diffHr}h ago`;
+  return formatTime(iso, zh);
+}
