@@ -536,10 +536,6 @@ export function Switch({
   );
 }
 
-function isFloatingOverlayTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest("[data-sshift-floating]"));
-}
-
 export function Drawer({
   open,
   onClose,
@@ -557,25 +553,31 @@ export function Drawer({
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
+  const contentRef = React.useRef<HTMLDivElement>(null);
+  useTopOverlayEscape(open, onClose);
+
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose?.();
-      }}
-    >
+    <Dialog.Root open={open} modal={false}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px] animate-fade-in" />
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-50 bg-black/32 animate-fade-in"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && onClose) onClose();
+          }}
+        />
         <Dialog.Content
-          onEscapeKeyDown={(e) => {
-            if (!onClose) e.preventDefault();
+          ref={contentRef}
+          aria-modal="true"
+          tabIndex={-1}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            contentRef.current?.focus({ preventScroll: true });
           }}
-          onPointerDownOutside={(e) => {
-            if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
-          }}
-          onInteractOutside={(e) => {
-            if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
-          }}
+          onEscapeKeyDown={(e) => e.preventDefault()}
+          onPointerDownOutside={(e) => e.preventDefault()}
+          onFocusOutside={(e) => e.preventDefault()}
+          onInteractOutside={(e) => e.preventDefault()}
           className={cn(
             "fixed inset-y-0 right-0 z-50 flex h-full w-full flex-col border-l border-border bg-card surface-overlay animate-drawer-in focus:outline-none",
             widthClass,
@@ -637,26 +639,32 @@ export function Modal({
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
+  const contentRef = React.useRef<HTMLDivElement>(null);
+  useTopOverlayEscape(open, onClose);
+
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose?.();
-      }}
-    >
+    <Dialog.Root open={open} modal={false}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[3px] animate-fade-in" />
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-50 bg-black/42 animate-fade-in"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && onClose) onClose();
+          }}
+        />
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4">
           <Dialog.Content
-            onEscapeKeyDown={(e) => {
-              if (!onClose) e.preventDefault();
+            ref={contentRef}
+            aria-modal="true"
+            tabIndex={-1}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              contentRef.current?.focus({ preventScroll: true });
             }}
-            onPointerDownOutside={(e) => {
-              if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
-            }}
-            onInteractOutside={(e) => {
-              if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
-            }}
+            onEscapeKeyDown={(e) => e.preventDefault()}
+            onPointerDownOutside={(e) => e.preventDefault()}
+            onFocusOutside={(e) => e.preventDefault()}
+            onInteractOutside={(e) => e.preventDefault()}
             className={cn(
               "pointer-events-auto relative flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[13px] border border-border bg-card surface-overlay animate-modal-in focus:outline-none",
               widthClass,

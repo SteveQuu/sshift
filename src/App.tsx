@@ -1,46 +1,28 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { DiffConfirmModal } from "@/components/DiffConfirmModal";
 import { Toaster } from "@/components/Toaster";
 import { Button } from "@/components/ui";
+import { ConfigDiffPage } from "@/features/config-diff/ConfigDiffPage";
 import { DashboardPage } from "@/features/dashboard/DashboardPage";
-import type { ProfilePrefill } from "@/features/profiles/ProfileDrawer";
+import { KeyGenerateDrawer } from "@/features/keys/KeyGenerateDrawer";
+import { KeysPage } from "@/features/keys/KeysPage";
+import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
+import {
+  buildPrefillFromKey,
+  ProfileDrawer,
+  type ProfilePrefill,
+} from "@/features/profiles/ProfileDrawer";
+import { ProfilesPage } from "@/features/profiles/ProfilesPage";
+import { ReposPage } from "@/features/repos/ReposPage";
+import { SmartCloneModal } from "@/features/repos/SmartCloneModal";
+import { RulesPage } from "@/features/rules/RulesPage";
+import { SettingsPage } from "@/features/settings/SettingsPage";
 import { resolveLocale } from "@/lib/i18n";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
 import type { Profile, SshKeyMeta } from "@/types/models";
-
-const ProfilesPage = lazy(() =>
-  import("@/features/profiles/ProfilesPage").then((m) => ({ default: m.ProfilesPage })),
-);
-const KeysPage = lazy(() =>
-  import("@/features/keys/KeysPage").then((m) => ({ default: m.KeysPage })),
-);
-const RulesPage = lazy(() =>
-  import("@/features/rules/RulesPage").then((m) => ({ default: m.RulesPage })),
-);
-const ReposPage = lazy(() =>
-  import("@/features/repos/ReposPage").then((m) => ({ default: m.ReposPage })),
-);
-const ConfigDiffPage = lazy(() =>
-  import("@/features/config-diff/ConfigDiffPage").then((m) => ({ default: m.ConfigDiffPage })),
-);
-const SettingsPage = lazy(() =>
-  import("@/features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })),
-);
-const OnboardingWizard = lazy(() =>
-  import("@/features/onboarding/OnboardingWizard").then((m) => ({ default: m.OnboardingWizard })),
-);
-const SmartCloneModal = lazy(() =>
-  import("@/features/repos/SmartCloneModal").then((m) => ({ default: m.SmartCloneModal })),
-);
-const ProfileDrawer = lazy(() =>
-  import("@/features/profiles/ProfileDrawer").then((m) => ({ default: m.ProfileDrawer })),
-);
-const KeyGenerateDrawer = lazy(() =>
-  import("@/features/keys/KeyGenerateDrawer").then((m) => ({ default: m.KeyGenerateDrawer })),
-);
 
 export function App() {
   const { zh } = useI18n();
@@ -119,9 +101,7 @@ export function App() {
 
   const openCreateProfileFromKey = useCallback(
     (key: SshKeyMeta) => {
-      void import("@/features/profiles/ProfileDrawer").then(({ buildPrefillFromKey }) => {
-        openCreateProfileWithPrefill(buildPrefillFromKey(key));
-      });
+      openCreateProfileWithPrefill(buildPrefillFromKey(key));
     },
     [openCreateProfileWithPrefill],
   );
@@ -149,111 +129,120 @@ export function App() {
     setKeyDrawerOpen(true);
   }, []);
 
-  return (
-    <>
-      <AppShell>
-        {!bootstrapped ? (
-          bootstrapError ? (
-            <div className="flex h-[60vh] flex-col items-center justify-center gap-3 px-6 text-center">
-              <AlertCircle className="h-6 w-6 text-red-500" />
-              <p className="text-[14px] font-semibold text-foreground">
-                {zh ? "初始化读取本机配置失败" : "Failed to initialize SSHift"}
-              </p>
-              <p className="max-w-md text-[12px] text-muted-foreground break-words">
-                {bootstrapError}
-              </p>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={loading}
-                onClick={() => void loadBootstrap()}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {zh ? "重试加载" : "Retry"}
-              </Button>
-            </div>
-          ) : (
-            <div className="flex h-[60vh] items-center justify-center text-[13px] text-muted-foreground">
-              {zh ? "正在读取本机配置..." : "Loading SSHift..."}
-            </div>
-          )
-        ) : page === "dashboard" ? (
+  const pageContent = useMemo(() => {
+    if (!bootstrapped) {
+      if (bootstrapError) {
+        return (
+          <div className="flex h-[60vh] flex-col items-center justify-center gap-3 px-6 text-center">
+            <AlertCircle className="h-6 w-6 text-red-500" />
+            <p className="text-[14px] font-semibold text-foreground">
+              {zh ? "初始化读取本机配置失败" : "Failed to initialize SSHift"}
+            </p>
+            <p className="max-w-md text-[12px] text-muted-foreground break-words">
+              {bootstrapError}
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={loading}
+              onClick={() => void loadBootstrap()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {zh ? "重试加载" : "Retry"}
+            </Button>
+          </div>
+        );
+      }
+      return (
+        <div className="flex h-[60vh] items-center justify-center text-[13px] text-muted-foreground">
+          {zh ? "正在读取本机配置..." : "Loading SSHift..."}
+        </div>
+      );
+    }
+    switch (page) {
+      case "dashboard":
+        return (
           <DashboardPage
             onQuickNewProfile={openCreateProfile}
             onEditProfile={openEditProfile}
           />
-        ) : (
-          <Suspense fallback={null}>
-            {page === "profiles" ? (
-              <ProfilesPage
-                onCreateProfile={openCreateProfile}
-                onEditProfile={openEditProfile}
-              />
-            ) : page === "keys" ? (
-              <KeysPage
-                onOpenGenerate={() => openNewKey()}
-                onOpenRotate={openRotateKey}
-                onCreateProfileFromKey={openCreateProfileFromKey}
-              />
-            ) : page === "rules" ? (
-              <RulesPage />
-            ) : page === "repos" ? (
-              <ReposPage />
-            ) : page === "config" ? (
-              <ConfigDiffPage />
-            ) : (
-              <SettingsPage />
-            )}
-          </Suspense>
-        )}
-      </AppShell>
+        );
+      case "profiles":
+        return (
+          <ProfilesPage
+            onCreateProfile={openCreateProfile}
+            onEditProfile={openEditProfile}
+          />
+        );
+      case "keys":
+        return (
+          <KeysPage
+            onOpenGenerate={() => openNewKey()}
+            onOpenRotate={openRotateKey}
+            onCreateProfileFromKey={openCreateProfileFromKey}
+          />
+        );
+      case "rules":
+        return <RulesPage />;
+      case "repos":
+        return <ReposPage />;
+      case "config":
+        return <ConfigDiffPage />;
+      default:
+        return <SettingsPage />;
+    }
+  }, [
+    bootstrapped,
+    bootstrapError,
+    zh,
+    loading,
+    loadBootstrap,
+    page,
+    openCreateProfile,
+    openEditProfile,
+    openNewKey,
+    openRotateKey,
+    openCreateProfileFromKey,
+  ]);
+
+  return (
+    <>
+      <AppShell>{pageContent}</AppShell>
 
       {profileDrawerOpen && (
-        <Suspense fallback={null}>
-          <ProfileDrawer
-            open={profileDrawerOpen}
-            initialProfile={editingProfile}
-            prefill={profilePrefill}
-            onClose={() => {
-              setProfileDrawerOpen(false);
-              setEditingProfile(null);
-              setProfilePrefill(null);
-            }}
-            onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
-          />
-        </Suspense>
+        <ProfileDrawer
+          open={profileDrawerOpen}
+          initialProfile={editingProfile}
+          prefill={profilePrefill}
+          onClose={() => {
+            setProfileDrawerOpen(false);
+            setEditingProfile(null);
+            setProfilePrefill(null);
+          }}
+          onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
+        />
       )}
 
       {keyDrawerOpen && (
-        <Suspense fallback={null}>
-          <KeyGenerateDrawer
-            open={keyDrawerOpen}
-            onClose={() => {
-              setKeyDrawerOpen(false);
-              setOnKeyCreated(null);
-            }}
-            emailHint={keyEmailHint}
-            rotateTarget={rotateTarget}
-            onGenerated={(created) => {
-              onKeyCreated?.(created.id, created.displayPath);
-              setOnKeyCreated(null);
-            }}
-            onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
-          />
-        </Suspense>
+        <KeyGenerateDrawer
+          open={keyDrawerOpen}
+          onClose={() => {
+            setKeyDrawerOpen(false);
+            setOnKeyCreated(null);
+          }}
+          emailHint={keyEmailHint}
+          rotateTarget={rotateTarget}
+          onGenerated={(created) => {
+            onKeyCreated?.(created.id, created.displayPath);
+            setOnKeyCreated(null);
+          }}
+          onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
+        />
       )}
 
-      {showWizard && (
-        <Suspense fallback={null}>
-          <OnboardingWizard />
-        </Suspense>
-      )}
+      {showWizard && <OnboardingWizard />}
 
-      {showCloneModal && (
-        <Suspense fallback={null}>
-          <SmartCloneModal />
-        </Suspense>
-      )}
+      {showCloneModal && <SmartCloneModal />}
 
       <DiffConfirmModal />
       <Toaster />

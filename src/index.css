@@ -274,22 +274,22 @@
 
 @keyframes drawerIn {
   from {
-    transform: translateX(20px);
+    transform: translate3d(20px, 0, 0);
     opacity: 0;
   }
   to {
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
     opacity: 1;
   }
 }
 
 @keyframes modalIn {
   from {
-    transform: scale(0.975) translateY(5px);
+    transform: translate3d(0, 5px, 0) scale(0.975);
     opacity: 0;
   }
   to {
-    transform: scale(1) translateY(0);
+    transform: translate3d(0, 0, 0) scale(1);
     opacity: 1;
   }
 }

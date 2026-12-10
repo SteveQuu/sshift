@@ -53,6 +53,7 @@ import type {
   Protocol,
   ScopeKind,
   SshEndpoint,
+  SshKeyMeta,
 } from "@/types/models";
 
 type DrawerTab = "identity" | "ssh" | "scopes" | "advanced";
@@ -165,6 +166,178 @@ function makeBlankEndpoint(defaultKeyId = "", defaultKeyPath = ""): SshEndpoint 
   };
 }
 
+function buildInitialDrawerState(
+  initialProfile: Profile | null,
+  prefill: ProfilePrefill | null,
+  existingProfiles: Profile[],
+  keys: SshKeyMeta[],
+): {
+  form: Profile;
+  idTouched: boolean;
+  expandedEndpoints: Record<string, boolean>;
+  expandedScopes: Record<string, boolean>;
+  manualKeyMode: Record<string, boolean>;
+} {
+  if (initialProfile) {
+    const cloned = structuredClone(initialProfile);
+    const manualKeyMode: Record<string, boolean> = {};
+    for (const ep of cloned.endpoints) {
+      if (
+        ep.keyPath.trim() &&
+        !keys.some(
+          (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
+        )
+      ) {
+        manualKeyMode[ep.id] = true;
+      }
+    }
+    return {
+      form: cloned,
+      idTouched: true,
+      expandedEndpoints:
+        cloned.endpoints.length === 1 ? { [cloned.endpoints[0].id]: true } : {},
+      expandedScopes: cloned.scopes.length === 1 ? { [cloned.scopes[0].id]: true } : {},
+      manualKeyMode,
+    };
+  }
+
+  const keyId = prefill?.keyId ?? "";
+  const keyPath = prefill?.keyPath ?? "";
+  const platform: PlatformKind = prefill?.platform ?? "github";
+  const preset = PLATFORM_PRESETS[platform];
+  const hostname = prefill?.hostname ?? preset.hostname;
+
+  const ep = makeBlankEndpoint(keyId, keyPath);
+  ep.platform = platform;
+  ep.hostname = hostname;
+  ep.port = preset.port;
+  ep.user = preset.user;
+
+  const hostTaken =
+    Boolean(hostname) &&
+    existingProfiles.some(
+      (p) =>
+        p.enabled &&
+        p.endpoints.some(
+          (e) => e.isDefaultHost && e.hostname.toLowerCase() === hostname.toLowerCase(),
+        ),
+    );
+  ep.isDefaultHost = Boolean(hostname) && !hostTaken;
+
+  const aliasSuffix = prefill?.accountTag
+    ? prefill.accountTag
+    : prefill?.scene
+      ? prefill.numericSuffix
+        ? `${prefill.scene}-${prefill.numericSuffix}`
+        : prefill.scene
+      : "";
+  if (prefill && hostTaken && preset.aliasPrefix && aliasSuffix) {
+    const claimed = new Set<string>();
+    for (const p of existingProfiles) {
+      for (const e of p.endpoints) {
+        if (e.isDefaultHost) claimed.add(e.hostname.toLowerCase());
+        for (const a of e.aliases) claimed.add(a.toLowerCase());
+      }
+    }
+    const baseAlias = slugifyId(`${preset.aliasPrefix}-${aliasSuffix}`);
+    let candidate = baseAlias;
+    let n = 2;
+    while (claimed.has(candidate.toLowerCase())) {
+      candidate = `${baseAlias}-${n++}`;
+    }
+    ep.aliases = [candidate];
+  }
+
+  const prefillEmail = prefill?.email?.includes("@") ? prefill.email.trim() : "";
+  let suggestedName = "";
+  let suggestedId = "";
+  let suggestedGitUser = "";
+  if (prefill) {
+    const platformLabel =
+      platform !== "custom"
+        ? preset.label
+        : hostname === "codeup.aliyun.com"
+          ? "Codeup"
+          : "";
+    const idPlatformPart =
+      platform !== "custom"
+        ? platform
+        : hostname === "codeup.aliyun.com"
+          ? "codeup"
+          : "";
+
+    if (prefill.accountTag) {
+      suggestedName = platformLabel
+        ? `${platformLabel} · ${prefill.accountTag}`
+        : prefill.scene
+          ? `${prefill.scene}-${prefill.accountTag}`
+          : prefill.accountTag;
+      const baseUser = prefill.accountTag.replace(/-\d+$/, "");
+      if (baseUser && !/^\d+$/.test(baseUser)) {
+        suggestedGitUser = baseUser;
+      }
+    } else if (prefill.scene) {
+      const sceneLabel = prefill.numericSuffix
+        ? `${prefill.scene}-${prefill.numericSuffix}`
+        : prefill.scene;
+      suggestedName = platformLabel ? `${platformLabel} · ${sceneLabel}` : sceneLabel;
+    } else if (platformLabel) {
+      suggestedName = prefill.numericSuffix
+        ? `${platformLabel} ${prefill.numericSuffix}`
+        : platformLabel;
+    } else if (prefillEmail) {
+      suggestedName = prefillEmail.split("@")[0] ?? "";
+    }
+
+    const rawIdParts = [
+      prefill.scene,
+      idPlatformPart,
+      prefill.accountTag,
+      !prefill.accountTag ? prefill.numericSuffix : undefined,
+    ].filter(Boolean);
+    const baseId =
+      rawIdParts.length > 0
+        ? slugifyId(rawIdParts.join("-"))
+        : suggestedName
+          ? slugifyId(suggestedName)
+          : "";
+    if (baseId) {
+      const takenIds = new Set(existingProfiles.map((p) => p.id.toLowerCase()));
+      let cid = baseId;
+      let n = 2;
+      while (takenIds.has(cid.toLowerCase())) {
+        cid = `${baseId}-${n++}`;
+      }
+      suggestedId = cid;
+    }
+  }
+
+  const defaultScopeKind: ScopeKind = platform === "custom" ? "all_host" : "owner_group";
+  const initialScope = makeBlankScope(ep.id, defaultScopeKind);
+  const color = PROFILE_COLORS[existingProfiles.length % PROFILE_COLORS.length];
+
+  return {
+    form: {
+      id: suggestedId,
+      name: suggestedName,
+      color,
+      gitUserName: suggestedGitUser,
+      gitUserEmail: prefillEmail,
+      routeStrategy: "ssh_alias",
+      enabled: true,
+      endpoints: [ep],
+      scopes: [initialScope],
+      signCommits: false,
+      signingKeyPath: null,
+      notes: null,
+    },
+    idTouched: Boolean(suggestedId),
+    expandedEndpoints: { [ep.id]: true },
+    expandedScopes: { [initialScope.id]: true },
+    manualKeyMode: {},
+  };
+}
+
 function makeBlankScope(endpointId: string | null, kind: ScopeKind = "owner_group"): MatchScope {
   return {
     id: uid("sc"),
@@ -271,35 +444,29 @@ export function ProfileDrawer({
         : "Applying changes, please wait"
       : undefined;
 
+  const [initialState] = useState(() =>
+    buildInitialDrawerState(initialProfile, prefill, draftConfig.profiles, keys),
+  );
   const [activeTab, setActiveTab] = useState<DrawerTab>("identity");
-  const [form, setForm] = useState<Profile>(() => {
-    const ep = makeBlankEndpoint();
-    return {
-      id: "",
-      name: "",
-      color: PROFILE_COLORS[0],
-      gitUserName: "",
-      gitUserEmail: "",
-      routeStrategy: "ssh_alias",
-      enabled: true,
-      endpoints: [ep],
-      scopes: [makeBlankScope(ep.id, "owner_group")],
-      signCommits: false,
-      signingKeyPath: null,
-      notes: null,
-    };
-  });
-  const [idTouched, setIdTouched] = useState(false);
-  const [expandedEndpoints, setExpandedEndpoints] = useState<Record<string, boolean>>({});
+  const [form, setForm] = useState<Profile>(initialState.form);
+  const [idTouched, setIdTouched] = useState(initialState.idTouched);
+  const [expandedEndpoints, setExpandedEndpoints] = useState<Record<string, boolean>>(
+    initialState.expandedEndpoints,
+  );
   const [expandedHostFields, setExpandedHostFields] = useState<Record<string, boolean>>({});
-  const [manualKeyMode, setManualKeyMode] = useState<Record<string, boolean>>({});
+  const [manualKeyMode, setManualKeyMode] = useState<Record<string, boolean>>(
+    initialState.manualKeyMode,
+  );
   const [expandedEpAdv, setExpandedEpAdv] = useState<Record<string, boolean>>({});
-  const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>({});
+  const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>(
+    initialState.expandedScopes,
+  );
   const [expandedScopeMore, setExpandedScopeMore] = useState<Record<string, boolean>>({});
   const [portDrafts, setPortDrafts] = useState<Record<string, string>>({});
   const [detectingScopeId, setDetectingScopeId] = useState<string | null>(null);
   const drawerSessionRef = useRef(0);
   const detectSeqRef = useRef(0);
+  const syncedInputRef = useRef({ open, initialProfile, prefill });
   const formRef = useRef(form);
   formRef.current = form;
 
@@ -317,175 +484,34 @@ export function ProfileDrawer({
   useEffect(() => {
     drawerSessionRef.current++;
     detectSeqRef.current++;
+    const prev = syncedInputRef.current;
+    syncedInputRef.current = { open, initialProfile, prefill };
+    if (
+      prev.open === open &&
+      prev.initialProfile === initialProfile &&
+      prev.prefill === prefill
+    ) {
+      return () => {
+        drawerSessionRef.current++;
+        detectSeqRef.current++;
+      };
+    }
     if (!open) {
       setDetectingScopeId(null);
       return;
     }
+    const next = buildInitialDrawerState(initialProfile, prefill, draftConfig.profiles, keys);
     setActiveTab("identity");
     setExpandedHostFields({});
     setExpandedEpAdv({});
     setExpandedScopeMore({});
     setPortDrafts({});
     setDetectingScopeId(null);
-
-    if (initialProfile) {
-      const cloned = structuredClone(initialProfile);
-      setForm(cloned);
-      setIdTouched(true);
-      setExpandedEndpoints(
-        cloned.endpoints.length === 1 ? { [cloned.endpoints[0].id]: true } : {},
-      );
-      setExpandedScopes(
-        cloned.scopes.length === 1 ? { [cloned.scopes[0].id]: true } : {},
-      );
-      const manualMap: Record<string, boolean> = {};
-      for (const ep of cloned.endpoints) {
-        if (
-          ep.keyPath.trim() &&
-          !keys.some(
-            (k) =>
-              k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-          )
-        ) {
-          manualMap[ep.id] = true;
-        }
-      }
-      setManualKeyMode(manualMap);
-    } else {
-      const keyId = prefill?.keyId ?? "";
-      const keyPath = prefill?.keyPath ?? "";
-      const platform: PlatformKind = prefill?.platform ?? "github";
-      const preset = PLATFORM_PRESETS[platform];
-      const hostname = prefill?.hostname ?? preset.hostname;
-
-      const ep = makeBlankEndpoint(keyId, keyPath);
-      ep.platform = platform;
-      ep.hostname = hostname;
-      ep.port = preset.port;
-      ep.user = preset.user;
-
-      const hostTaken =
-        Boolean(hostname) &&
-        draftConfig.profiles.some(
-          (p) =>
-            p.enabled &&
-            p.endpoints.some(
-              (e) => e.isDefaultHost && e.hostname.toLowerCase() === hostname.toLowerCase(),
-            ),
-        );
-      ep.isDefaultHost = Boolean(hostname) && !hostTaken;
-
-      const aliasSuffix = prefill?.accountTag
-        ? prefill.accountTag
-        : prefill?.scene
-          ? prefill.numericSuffix
-            ? `${prefill.scene}-${prefill.numericSuffix}`
-            : prefill.scene
-          : "";
-      if (prefill && hostTaken && preset.aliasPrefix && aliasSuffix) {
-        const claimed = new Set<string>();
-        for (const p of draftConfig.profiles) {
-          for (const e of p.endpoints) {
-            if (e.isDefaultHost) claimed.add(e.hostname.toLowerCase());
-            for (const a of e.aliases) claimed.add(a.toLowerCase());
-          }
-        }
-        const baseAlias = slugifyId(`${preset.aliasPrefix}-${aliasSuffix}`);
-        let candidate = baseAlias;
-        let n = 2;
-        while (claimed.has(candidate.toLowerCase())) {
-          candidate = `${baseAlias}-${n++}`;
-        }
-        ep.aliases = [candidate];
-      }
-
-      const prefillEmail = prefill?.email?.includes("@") ? prefill.email.trim() : "";
-      let suggestedName = "";
-      let suggestedId = "";
-      let suggestedGitUser = "";
-      if (prefill) {
-        const platformLabel =
-          platform !== "custom"
-            ? preset.label
-            : hostname === "codeup.aliyun.com"
-              ? "Codeup"
-              : "";
-        const idPlatformPart =
-          platform !== "custom"
-            ? platform
-            : hostname === "codeup.aliyun.com"
-              ? "codeup"
-              : "";
-
-        if (prefill.accountTag) {
-          suggestedName = platformLabel
-            ? `${platformLabel} · ${prefill.accountTag}`
-            : prefill.scene
-              ? `${prefill.scene}-${prefill.accountTag}`
-              : prefill.accountTag;
-          const baseUser = prefill.accountTag.replace(/-\d+$/, "");
-          if (baseUser && !/^\d+$/.test(baseUser)) {
-            suggestedGitUser = baseUser;
-          }
-        } else if (prefill.scene) {
-          const sceneLabel = prefill.numericSuffix
-            ? `${prefill.scene}-${prefill.numericSuffix}`
-            : prefill.scene;
-          suggestedName = platformLabel ? `${platformLabel} · ${sceneLabel}` : sceneLabel;
-        } else if (platformLabel) {
-          suggestedName = prefill.numericSuffix
-            ? `${platformLabel} ${prefill.numericSuffix}`
-            : platformLabel;
-        } else if (prefillEmail) {
-          suggestedName = prefillEmail.split("@")[0] ?? "";
-        }
-
-        const rawIdParts = [
-          prefill.scene,
-          idPlatformPart,
-          prefill.accountTag,
-          !prefill.accountTag ? prefill.numericSuffix : undefined,
-        ].filter(Boolean);
-        const baseId =
-          rawIdParts.length > 0
-            ? slugifyId(rawIdParts.join("-"))
-            : suggestedName
-              ? slugifyId(suggestedName)
-              : "";
-        if (baseId) {
-          const takenIds = new Set(draftConfig.profiles.map((p) => p.id.toLowerCase()));
-          let cid = baseId;
-          let n = 2;
-          while (takenIds.has(cid.toLowerCase())) {
-            cid = `${baseId}-${n++}`;
-          }
-          suggestedId = cid;
-        }
-      }
-
-      const defaultScopeKind: ScopeKind = platform === "custom" ? "all_host" : "owner_group";
-      const initialScope = makeBlankScope(ep.id, defaultScopeKind);
-      const color = PROFILE_COLORS[draftConfig.profiles.length % PROFILE_COLORS.length];
-
-      setForm({
-        id: suggestedId,
-        name: suggestedName,
-        color,
-        gitUserName: suggestedGitUser,
-        gitUserEmail: prefillEmail,
-        routeStrategy: "ssh_alias",
-        enabled: true,
-        endpoints: [ep],
-        scopes: [initialScope],
-        signCommits: false,
-        signingKeyPath: null,
-        notes: null,
-      });
-      setIdTouched(Boolean(suggestedId));
-      setExpandedEndpoints({ [ep.id]: true });
-      setExpandedScopes({ [initialScope.id]: true });
-      setManualKeyMode({});
-    }
+    setForm(next.form);
+    setIdTouched(next.idTouched);
+    setExpandedEndpoints(next.expandedEndpoints);
+    setExpandedScopes(next.expandedScopes);
+    setManualKeyMode(next.manualKeyMode);
     return () => {
       drawerSessionRef.current++;
       detectSeqRef.current++;

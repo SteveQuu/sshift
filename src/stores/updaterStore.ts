@@ -57,6 +57,7 @@ function formatUpdaterError(err: unknown, zh: boolean): string {
   if (
     lower.includes("error sending request") ||
     lower.includes("timed out") ||
+    lower.includes("timeout") ||
     lower.includes("network") ||
     lower.includes("dns") ||
     lower.includes("connect")
@@ -154,7 +155,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
 
       set({ status: "checking", errorMessage: null });
       try {
-        const update = await check();
+        const update = await check({ timeout: 15_000 });
         if (seq !== checkSeq) {
           if (update) {
             await update.close().catch(() => {});
