@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy } from "lucide-react";
+import { useTopOverlayEscape } from "@/components/ui";
 import { cn, copyToClipboard } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 
@@ -72,6 +73,9 @@ export function AliasChipList({
     };
   }, []);
 
+  const closePopover = useCallback(() => setPopoverPos(null), []);
+  useTopOverlayEscape(popoverPos !== null, closePopover);
+
   useEffect(() => {
     if (!popoverPos) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -84,21 +88,13 @@ export function AliasChipList({
       }
       setPopoverPos(null);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setPopoverPos(null);
-      }
-    };
     const onReposition = () => setPopoverPos(computePopoverPos());
 
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("scroll", onReposition, true);
     window.addEventListener("resize", onReposition);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("scroll", onReposition, true);
       window.removeEventListener("resize", onReposition);
     };
@@ -183,13 +179,14 @@ export function AliasChipList({
         createPortal(
           <div
             ref={popoverRef}
+            data-sshift-floating
             style={{
               left: popoverPos.left,
               top: popoverPos.top,
               width: Math.min(popoverWidth, window.innerWidth - 24),
               transform: popoverPos.above ? "translateY(-100%)" : "none",
             }}
-            className="fixed z-[95] overflow-hidden rounded-[9px] border border-border bg-popover p-1.5 text-popover-foreground surface-overlay"
+            className="pointer-events-auto fixed z-[95] overflow-hidden rounded-[9px] border border-border bg-popover p-1.5 text-popover-foreground surface-overlay"
           >
             <div className="flex items-center justify-between px-2 py-1 text-[10.5px] text-muted-foreground">
               <span>{zh ? "全部 SSH 别名（点击复制）" : "All SSH aliases (click to copy)"}</span>

@@ -35,6 +35,10 @@ interface UpdaterStoreState {
 
 let pendingUpdate: Update | null = null;
 let metaPromise: Promise<void> | null = null;
+let checkInFlightPromise: Promise<void> | null = null;
+let checkInFlightSilent = false;
+let checkInFlightZh = true;
+let checkSeq = 0;
 
 function formatUpdaterError(err: unknown, zh: boolean): string {
   const raw =
@@ -89,11 +93,11 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
     if (metaPromise) return metaPromise;
     metaPromise = (async () => {
       if (!isTauriRuntime()) {
-        set({ currentVersion: "0.1.0", configured: false });
+        set({ currentVersion: __APP_VERSION__, configured: false });
         return;
       }
       const [ver, configured] = await Promise.all([
-        getVersion().catch(() => "0.1.0"),
+        getVersion().catch(() => __APP_VERSION__),
         api.isUpdaterConfigured().catch(() => false),
       ]);
       set({ currentVersion: ver, configured });
@@ -103,78 +107,111 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
     return metaPromise;
   },
 
-  checkForUpdates: async (opts) => {
-    const silent = opts?.silent ?? false;
-    const zh = opts?.zh ?? true;
+  checkForUpdates: (opts) => {
+    if (checkInFlightPromise) {
+      if (opts?.silent === false) checkInFlightSilent = false;
+      if (opts?.zh !== undefined) checkInFlightZh = opts.zh;
+      return checkInFlightPromise;
+    }
     const cur = get().status;
-    if (cur === "checking" || cur === "downloading" || cur === "installing") return;
-
-    await get().initMeta();
-
-    if (!isTauriRuntime()) {
-      if (!silent) {
-        set({
-          status: "error",
-          errorMessage: zh
-            ? "浏览器预览模式不支持应用内更新，请在桌面端中使用"
-            : "In-app updates are only available in the desktop app.",
-        });
-      }
-      return;
+    if (cur === "checking" || cur === "downloading" || cur === "installing") {
+      return Promise.resolve();
     }
 
-    if (!get().configured) {
-      if (!silent) {
-        set({
-          status: "idle",
-          errorMessage: zh
-            ? "尚未在打包配置中填入更新公钥（plugins.updater.pubkey），暂不可在线检查"
-            : "Updater public key (plugins.updater.pubkey) is not configured in this build.",
-        });
-      }
-      return;
-    }
+    checkInFlightSilent = opts?.silent ?? false;
+    checkInFlightZh = opts?.zh ?? true;
+    const seq = ++checkSeq;
 
-    set({ status: "checking", errorMessage: null });
-    try {
-      const update = await check();
-      const checkedAt = new Date().toISOString();
-      if (update) {
-        await releasePendingUpdate();
-        pendingUpdate = update;
-        set({
-          status: "available",
-          availableVersion: update.version,
-          releaseNotes: (update.body ?? "").trim(),
-          releaseDate: update.date ?? null,
-          downloadedBytes: 0,
-          totalBytes: null,
-          checkedAt,
-          errorMessage: null,
-        });
-      } else {
-        await releasePendingUpdate();
-        set({
-          status: "up_to_date",
-          availableVersion: null,
-          releaseNotes: "",
-          releaseDate: null,
-          checkedAt,
-          errorMessage: null,
-        });
+    const promise = (async () => {
+      await get().initMeta();
+      if (seq !== checkSeq) return;
+      const afterMeta = get().status;
+      if (afterMeta === "downloading" || afterMeta === "installing") return;
+
+      if (!isTauriRuntime()) {
+        if (!checkInFlightSilent) {
+          set({
+            status: "error",
+            errorMessage: checkInFlightZh
+              ? "浏览器预览模式不支持应用内更新，请在桌面端中使用"
+              : "In-app updates are only available in the desktop app.",
+          });
+        }
+        return;
       }
-    } catch (err) {
-      if (silent) {
-        set({
-          status: pendingUpdate ? "available" : "idle",
-        });
-      } else {
-        set({
-          status: "error",
-          errorMessage: formatUpdaterError(err, zh),
-        });
+
+      if (!get().configured) {
+        if (!checkInFlightSilent) {
+          set({
+            status: "idle",
+            errorMessage: checkInFlightZh
+              ? "尚未在打包配置中填入更新公钥（plugins.updater.pubkey），暂不可在线检查"
+              : "Updater public key (plugins.updater.pubkey) is not configured in this build.",
+          });
+        }
+        return;
       }
-    }
+
+      set({ status: "checking", errorMessage: null });
+      try {
+        const update = await check();
+        if (seq !== checkSeq) {
+          if (update) {
+            await update.close().catch(() => {});
+          }
+          return;
+        }
+        const checkedAt = new Date().toISOString();
+        if (update) {
+          await releasePendingUpdate();
+          if (seq !== checkSeq) {
+            await update.close().catch(() => {});
+            return;
+          }
+          pendingUpdate = update;
+          set({
+            status: "available",
+            availableVersion: update.version,
+            releaseNotes: (update.body ?? "").trim(),
+            releaseDate: update.date ?? null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            checkedAt,
+            errorMessage: null,
+          });
+        } else {
+          await releasePendingUpdate();
+          if (seq !== checkSeq) return;
+          set({
+            status: "up_to_date",
+            availableVersion: null,
+            releaseNotes: "",
+            releaseDate: null,
+            checkedAt,
+            errorMessage: null,
+          });
+        }
+      } catch (err) {
+        if (seq !== checkSeq) return;
+        if (checkInFlightSilent) {
+          set({
+            status: pendingUpdate ? "available" : "idle",
+          });
+        } else {
+          set({
+            status: "error",
+            errorMessage: formatUpdaterError(err, checkInFlightZh),
+          });
+        }
+      }
+    })().finally(() => {
+      if (checkInFlightPromise === promise) {
+        checkInFlightPromise = null;
+      }
+    });
+
+    checkInFlightPromise = promise;
+    return promise;
   },
 
   installUpdate: async (opts) => {
@@ -186,6 +223,8 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
     }
     const cur = get().status;
     if (cur === "downloading" || cur === "installing") return;
+    checkSeq++;
+    checkInFlightPromise = null;
 
     set({
       status: "downloading",

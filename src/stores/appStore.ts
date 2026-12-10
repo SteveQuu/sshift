@@ -34,6 +34,7 @@ export interface PendingDiffDialog {
   completeOnboarding?: boolean;
   preview: DiffPreview;
   externalConflictPath?: string | null;
+  onApplied?: () => void;
 }
 
 interface AppStoreState {
@@ -66,6 +67,7 @@ interface AppStoreState {
   // Phase 2 & 3 UI modals / quick-jump state
   scanResult: ScanReposResult | null;
   scanningRepos: boolean;
+  scanError: string | null;
   repoFilter: RepoFilterState;
   showCloneModal: boolean;
   cloneInitialUrl: string;
@@ -116,12 +118,13 @@ interface AppStoreState {
     forced?: boolean;
     strip?: StripInstructions | null;
     completeOnboarding?: boolean;
+    onApplied?: () => void;
   }) => Promise<void>;
   closeDiffPreview: () => void;
   confirmPendingApply: () => Promise<boolean>;
 
   enterReadOnly: (completeOnboarding: boolean) => Promise<void>;
-  saveSettings: (next: AppSettings) => Promise<void>;
+  saveSettings: (patch: Partial<AppSettings>, opts?: { silentToast?: boolean }) => Promise<boolean>;
 
   testEndpoint: (profileId: string, endpointId: string, targetHost: string) => Promise<SshTestResult | null>;
   testAllEndpoints: () => Promise<void>;
@@ -157,9 +160,12 @@ const defaultRepoFilter: RepoFilterState = {
   query: "",
 };
 
-export function isDraftDirty(a: ManagedConfig, b: ManagedConfig): boolean {
-  return JSON.stringify(a) !== JSON.stringify(b);
-}
+let scanReposSeq = 0;
+let bootstrapSeq = 0;
+let draftPreviewSeq = 0;
+let refreshKeysSeq = 0;
+let diffPreviewSeq = 0;
+let settingsSaveQueue: Promise<void> = Promise.resolve();
 
 export function countDraftChanges(committed: ManagedConfig, draft: ManagedConfig): number {
   let count = 0;
@@ -215,6 +221,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   scanResult: null,
   scanningRepos: false,
+  scanError: null,
   repoFilter: { ...defaultRepoFilter },
   showCloneModal: false,
   cloneInitialUrl: "",
@@ -253,11 +260,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }),
 
   scanRepos: async (opts) => {
+    const seq = ++scanReposSeq;
     const st = get();
     const roots = opts?.roots ?? st.settings.scanRoots;
     const maxDepth = opts?.maxDepth ?? st.settings.scanMaxDepth;
     if (roots.length === 0) {
       set({
+        scanningRepos: false,
+        scanError: null,
         scanResult: {
           repos: [],
           scannedRoots: [],
@@ -270,18 +280,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       return null;
     }
-    set({ scanningRepos: true });
+    set({ scanningRepos: true, scanError: null });
     try {
       const res = await api.scanRepos({
         roots,
         maxDepth,
         draftConfig: st.draftConfig,
       });
-      set({ scanResult: res, scanningRepos: false });
+      if (seq !== scanReposSeq) return null;
+      set({ scanResult: res, scanningRepos: false, scanError: null });
       return res;
     } catch (err) {
-      set({ scanningRepos: false });
-      get().addToast("error", parseBackendError(err).message);
+      if (seq !== scanReposSeq) return null;
+      const message = parseBackendError(err).message;
+      set({ scanningRepos: false, scanError: message });
+      get().addToast("error", message);
       return null;
     }
   },
@@ -297,12 +310,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   removeToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   loadBootstrap: async (opts) => {
+    const seq = ++bootstrapSeq;
+    const startKeysSeq = refreshKeysSeq;
+    const startDraftSeq = draftPreviewSeq;
     set({ loading: true, bootstrapError: null });
     try {
       const data = await api.bootstrap();
+      if (seq !== bootstrapSeq) return;
       const shouldShowWizard = !data.settings.onboardingCompleted;
       const prev = get();
-      const keepDraft = Boolean(opts?.preserveDraft && prev.bootstrapped);
+      const hasPendingDraft = countDraftChanges(prev.committedConfig, prev.draftConfig) > 0;
+      const concurrentDraftEdit = prev.bootstrapped && draftPreviewSeq !== startDraftSeq;
+      const keepDraft = Boolean(
+        prev.bootstrapped && ((opts?.preserveDraft && hasPendingDraft) || concurrentDraftEdit),
+      );
+      const keepNewerKeys = prev.bootstrapped && refreshKeysSeq !== startKeysSeq;
       set({
         loading: false,
         bootstrapped: true,
@@ -312,7 +334,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         committedConfig: structuredClone(data.config),
         draftConfig: keepDraft ? prev.draftConfig : structuredClone(data.config),
         settings: data.settings,
-        keys: data.keys,
+        keys: keepNewerKeys ? prev.keys : data.keys,
         compiledRules: keepDraft ? prev.compiledRules : data.compiledRules,
         externalRules: data.externalRules,
         externalHosts: data.externalHosts,
@@ -322,6 +344,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         systemLocale: data.systemLocale,
         showWizard: prev.showWizard || shouldShowWizard,
       });
+      if (keepDraft) {
+        const previewSeq = ++draftPreviewSeq;
+        const draftSnapshot = prev.draftConfig;
+        void api
+          .previewApply(draftSnapshot)
+          .then((preview) => {
+            if (previewSeq !== draftPreviewSeq) return;
+            set({
+              compiledRules: preview.compiledRules,
+              issues: preview.issues,
+              baseHashes: preview.baseHashes,
+            });
+          })
+          .catch(() => {});
+        if (!keepNewerKeys) {
+          void get().refreshKeys();
+        }
+      }
+      if (data.corruptStoreBackup) {
+        const zh = resolveLocale(data.settings.language, data.systemLocale) === "zh";
+        get().addToast(
+          "warning",
+          zh
+            ? `检测到损坏的 state.json，已备份至 ${data.corruptStoreBackup}`
+            : `Detected a corrupt state.json and backed it up to ${data.corruptStoreBackup}`,
+        );
+      }
       // Silently refresh repo scan counts in background if scanRoots are already configured
       if (data.settings.scanRoots.length > 0 && !get().scanningRepos && !keepDraft) {
         void get().scanRepos({
@@ -330,6 +379,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         });
       }
     } catch (err) {
+      if (seq !== bootstrapSeq) return;
       const e = parseBackendError(err);
       set({ loading: false, bootstrapError: e.message });
       get().addToast("error", e.message);
@@ -337,18 +387,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   refreshKeys: async () => {
+    const seq = ++refreshKeysSeq;
     try {
       const keys = await api.listKeys(get().draftConfig);
+      if (seq !== refreshKeysSeq) return;
       set({ keys });
     } catch (err) {
+      if (seq !== refreshKeysSeq) return;
       get().addToast("error", parseBackendError(err).message);
     }
   },
 
   setDraftConfig: async (next) => {
+    const seq = ++draftPreviewSeq;
     set({ draftConfig: structuredClone(next) });
     try {
       const preview = await api.previewApply(next);
+      if (seq !== draftPreviewSeq) return;
       set({
         compiledRules: preview.compiledRules,
         issues: preview.issues,
@@ -359,10 +414,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   discardDraft: async () => {
+    const seq = ++draftPreviewSeq;
     const committed = structuredClone(get().committedConfig);
     set({ draftConfig: committed });
     try {
       const preview = await api.previewApply(committed);
+      if (seq !== draftPreviewSeq) return;
       set({
         compiledRules: preview.compiledRules,
         issues: preview.issues,
@@ -374,12 +431,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   openDiffPreview: async (opts) => {
+    const seq = ++diffPreviewSeq;
     const state = get();
     const zh = resolveLocale(state.settings.language, state.systemLocale) === "zh";
     const cfg = opts?.config ?? state.draftConfig;
     const reason = opts?.reason ?? (zh ? "应用配置变更" : "Apply config changes");
     try {
       const preview = await api.previewApply(cfg, opts?.strip ?? null);
+      if (seq !== diffPreviewSeq) return;
       // Do NOT overwrite global compiledRules / issues before user confirms,
       // otherwise cancelling DiffConfirmModal leaves uncommitted preview state behind.
       set({
@@ -391,17 +450,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           completeOnboarding: opts?.completeOnboarding,
           preview,
           externalConflictPath: null,
+          onApplied: opts?.onApplied,
         },
       });
     } catch (err) {
+      if (seq !== diffPreviewSeq) return;
       get().addToast("error", parseBackendError(err).message);
     }
   },
 
-  closeDiffPreview: () => set({ pendingDiff: null }),
+  closeDiffPreview: () => {
+    diffPreviewSeq++;
+    set({ pendingDiff: null });
+  },
 
   commitOrStage: async ({ nextConfig, reason, forceDiff, strip, completeOnboarding }) => {
     const state = get();
+    if (state.applying) return false;
     const locale = resolveLocale(state.settings.language, state.systemLocale);
     const zh = locale === "zh";
 
@@ -446,10 +511,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       const preview = await api.previewApply(nextConfig, strip ?? null);
       if (preview.hasErrors) {
+        diffPreviewSeq++;
         set({
           applying: false,
-          issues: preview.issues,
-          compiledRules: preview.compiledRules,
           pendingDiff: {
             draftConfig: structuredClone(nextConfig),
             reason,
@@ -487,19 +551,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const parsed = parseBackendError(err);
       set({ applying: false });
       if (parsed.code === "EXTERNAL_MODIFICATION") {
+        const seq = ++diffPreviewSeq;
         const preview = await api.previewApply(nextConfig, strip ?? null).catch(() => null);
         if (preview) {
-          set({
-            pendingDiff: {
-              draftConfig: structuredClone(nextConfig),
-              reason,
-              forced: true,
-              strip: strip ?? null,
-              completeOnboarding,
-              preview,
-              externalConflictPath: parsed.message,
-            },
-          });
+          if (seq === diffPreviewSeq) {
+            set({
+              pendingDiff: {
+                draftConfig: structuredClone(nextConfig),
+                reason,
+                forced: true,
+                strip: strip ?? null,
+                completeOnboarding,
+                preview,
+                externalConflictPath: parsed.message,
+              },
+            });
+          }
+        } else {
+          get().addToast("error", parsed.message);
         }
       } else {
         get().addToast("error", parsed.message);
@@ -509,6 +578,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   confirmPendingApply: async () => {
+    if (get().applying) return false;
     const pending = get().pendingDiff;
     if (!pending) return false;
     const locale = resolveLocale(get().settings.language, get().systemLocale);
@@ -523,11 +593,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         strip: pending.strip ?? null,
         completeOnboarding: pending.completeOnboarding,
       });
-      set({ pendingDiff: null, applying: false });
+      diffPreviewSeq++;
+      set({ pendingDiff: null });
       await get().loadBootstrap();
+      set({ applying: false });
       if (pending.completeOnboarding) {
         set({ showWizard: false });
       }
+      pending.onApplied?.();
       get().addToast(
         "success",
         res.snapshotId
@@ -570,15 +643,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  saveSettings: async (next) => {
-    try {
-      const saved = await api.updateSettings(next);
-      set({ settings: saved });
-      const zh = resolveLocale(saved.language, get().systemLocale) === "zh";
-      get().addToast("success", zh ? "设置已保存" : "Settings saved");
-    } catch (err) {
-      get().addToast("error", parseBackendError(err).message);
-    }
+  saveSettings: (patch, opts) => {
+    const run = async (): Promise<boolean> => {
+      const next: AppSettings = {
+        ...get().settings,
+        ...patch,
+      };
+      try {
+        const saved = await api.updateSettings(next);
+        set({ settings: saved });
+        if (!opts?.silentToast) {
+          const zh = resolveLocale(saved.language, get().systemLocale) === "zh";
+          get().addToast("success", zh ? "设置已保存" : "Settings saved");
+        }
+        return true;
+      } catch (err) {
+        get().addToast("error", parseBackendError(err).message);
+        return false;
+      }
+    };
+    const resultPromise = settingsSaveQueue.then(run, run);
+    settingsSaveQueue = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return resultPromise;
   },
 
   testEndpoint: async (profileId, endpointId, targetHost) => {

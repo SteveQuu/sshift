@@ -52,6 +52,9 @@ export function TagInput({
           value={text}
           disabled={disabled}
           onChange={(e) => setText(e.target.value)}
+          onBlur={() => {
+            if (text.trim()) add();
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -70,6 +73,7 @@ export function TagInput({
           type="button"
           disabled={disabled || !text.trim()}
           onClick={() => add()}
+          aria-label={zh ? "添加标签" : "Add item"}
           className="inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-border bg-card px-2.5 text-[12px] font-medium text-foreground surface-control hover:bg-accent disabled:opacity-40 cursor-pointer transition-colors"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -97,6 +101,7 @@ export function TagInput({
                 <button
                   type="button"
                   onClick={() => onChange(values.filter((x) => x !== v))}
+                  aria-label={zh ? `移除 ${v}` : `Remove ${v}`}
                   className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                 >
                   <X className="h-3 w-3" />

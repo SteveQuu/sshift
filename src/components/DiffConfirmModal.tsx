@@ -6,6 +6,7 @@ import { useAppStore, useI18n } from "@/stores/appStore";
 export function DiffConfirmModal() {
   const { zh, t } = useI18n();
   const pending = useAppStore((s) => s.pendingDiff);
+  const committedProtectionMode = useAppStore((s) => s.committedConfig.protectionMode);
   const applying = useAppStore((s) => s.applying);
   const loading = useAppStore((s) => s.loading);
   const close = useAppStore((s) => s.closeDiffPreview);
@@ -15,6 +16,8 @@ export function DiffConfirmModal() {
   if (!pending) return null;
 
   const { preview, forced, reason, externalConflictPath } = pending;
+  const readOnlyLocked =
+    committedProtectionMode === "read_only" && pending.draftConfig.protectionMode === "read_only";
 
   return (
     <Modal
@@ -51,8 +54,14 @@ export function DiffConfirmModal() {
             ) : (
               <Button
                 variant="default"
-                disabled={applying || preview.hasErrors}
-                title={preview.hasErrors ? t.diffModal.cannotApplyErrors : undefined}
+                disabled={applying || preview.hasErrors || readOnlyLocked}
+                title={
+                  preview.hasErrors
+                    ? t.diffModal.cannotApplyErrors
+                    : readOnlyLocked
+                      ? t.protection.readOnlyBanner
+                      : undefined
+                }
                 onClick={() => void confirm()}
               >
                 {applying ? t.common.loading : t.common.confirmApply}

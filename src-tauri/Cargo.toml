@@ -1,6 +1,6 @@
 [package]
 name = "sshift"
-version = "0.1.2"
+version = "0.1.3"
 description = "SSHift — Git multi-account & SSH auto-routing manager"
 authors = ["SSHift Contributors"]
 edition = "2021"

@@ -62,11 +62,8 @@ pub fn check_key_permission(key_path: &Path) -> (bool, String, String) {
             .output();
         match output {
             Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_lowercase();
-                let risky = stdout.contains("everyone:")
-                    || stdout.contains("builtin\\users:")
-                    || stdout.contains("authenticated users:")
-                    || stdout.contains("(i)");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let risky = parse_windows_icacls_risky(&stdout, &key_path.to_string_lossy());
                 if risky {
                     (
                         false,
@@ -75,10 +72,30 @@ pub fn check_key_permission(key_path: &Path) -> (bool, String, String) {
                             .to_string(),
                     )
                 } else {
-                    (true, "Restricted ACL".to_string(), "Owner-restricted ACL".to_string())
+                    (
+                        true,
+                        "Restricted ACL".to_string(),
+                        "Owner-restricted ACL".to_string(),
+                    )
                 }
             }
-            _ => (true, "ACL".to_string(), "Unable to query icacls".to_string()),
+            Ok(out) => {
+                let detail = combine_command_output(&out.stdout, &out.stderr);
+                (
+                    false,
+                    "ACL (unverified)".to_string(),
+                    if detail.is_empty() {
+                        format!("icacls exited with status {:?}", out.status.code())
+                    } else {
+                        format!("Unable to verify ACL via icacls: {detail}")
+                    },
+                )
+            }
+            Err(e) => (
+                false,
+                "ACL (unverified)".to_string(),
+                format!("Unable to run icacls: {e}"),
+            ),
         }
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
@@ -139,12 +156,109 @@ pub fn fix_key_permission(ssh_dir: &Path, key_path: &Path) -> AppResult<()> {
 }
 
 #[cfg(target_os = "windows")]
+fn combine_command_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let out = String::from_utf8_lossy(stdout).trim().to_string();
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => out,
+        (true, false) => err,
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_whoami_sid(csv_output: &str) -> Option<String> {
+    let line = csv_output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (_, second) = line.rsplit_once(',')?;
+    let sid = second.trim().trim_matches('"').trim();
+    if sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_digit() || c == 'S' || c == '-') {
+        Some(sid.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_icacls_path_prefix<'a>(line: &'a str, key_path: &str) -> &'a str {
+    let trimmed_path = key_path.trim().trim_matches('"');
+    if !trimmed_path.is_empty() && line.len() >= trimmed_path.len() {
+        if let Some(prefix) = line.get(..trimmed_path.len()) {
+            if prefix.eq_ignore_ascii_case(trimmed_path) {
+                let rest = &line[trimmed_path.len()..];
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    return rest.trim_start();
+                }
+            }
+        }
+    }
+    line.trim_start()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_icacls_risky(stdout: &str, key_path: &str) -> bool {
+    for raw_line in stdout.lines() {
+        let rest = strip_icacls_path_prefix(raw_line, key_path).trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let Some((principal, perms)) = rest.split_once(':') else {
+            continue;
+        };
+        let principal_low = principal.trim().to_ascii_lowercase();
+        let perms_low = perms.trim().to_ascii_lowercase();
+        if matches!(
+            principal_low.as_str(),
+            "everyone" | "builtin\\users" | "authenticated users" | "nt authority\\authenticated users"
+        ) || perms_low.contains("(i)")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_principal() -> AppResult<String> {
+    if let Ok(out) = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(sid) = parse_whoami_sid(&stdout) {
+                return Ok(format!("*{sid}"));
+            }
+        }
+    }
+    let username = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::CommandFailed {
+            cmd: "icacls".to_string(),
+            detail: "Could not resolve current user SID or USERNAME environment variable"
+                .to_string(),
+        })?;
+    if let Some(domain) = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(format!("{domain}\\{username}"));
+    }
+    Ok(username)
+}
+
+#[cfg(target_os = "windows")]
 fn apply_windows_icacls(target: &Path) -> AppResult<()> {
-    let username = std::env::var("USERNAME").map_err(|_| AppError::CommandFailed {
-        cmd: "icacls".to_string(),
-        detail: "Could not resolve USERNAME environment variable".to_string(),
-    })?;
-    let grant = format!("{username}:(R,W)");
+    let principal = resolve_windows_principal()?;
+    let grant = if target.is_dir() {
+        format!("{principal}:(OI)(CI)F")
+    } else {
+        format!("{principal}:(F)")
+    };
     let out = std::process::Command::new("icacls")
         .arg(target)
         .arg("/inheritance:r")
@@ -153,10 +267,40 @@ fn apply_windows_icacls(target: &Path) -> AppResult<()> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if !out.status.success() {
+        let detail = combine_command_output(&out.stdout, &out.stderr);
         return Err(AppError::CommandFailed {
             cmd: "icacls".to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            detail: if detail.is_empty() {
+                format!("icacls exited with status {:?}", out.status.code())
+            } else {
+                detail
+            },
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_whoami_sid_csv() {
+        let csv = "\"ACME\\\\alice\",\"S-1-5-21-3623811015-3361044348-30300820-1013\"\r\n";
+        assert_eq!(
+            parse_whoami_sid(csv).as_deref(),
+            Some("S-1-5-21-3623811015-3361044348-30300820-1013")
+        );
+        assert_eq!(parse_whoami_sid("unexpected output"), None);
+    }
+
+    #[test]
+    fn strips_echoed_path_prefix_before_checking_icacls_flags() {
+        let key_path = r"C:\Users\alice (i)\.ssh\id_ed25519";
+        let safe = "C:\\Users\\alice (i)\\.ssh\\id_ed25519 ACME\\alice:(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n";
+        assert!(!parse_windows_icacls_risky(safe, key_path));
+
+        let inherited = "C:\\Users\\alice (i)\\.ssh\\id_ed25519 ACME\\alice:(I)(F)\r\n";
+        assert!(parse_windows_icacls_risky(inherited, key_path));
+    }
 }

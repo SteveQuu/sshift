@@ -58,7 +58,7 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - **Built-in Dual-GitHub Demo**: Switch to a read-only sample setup (auto-rewrite raw URL, default host, explicit alias, nested-folder override, and strict-mode block) without modifying any local config.
 - **Live route simulator / tracer**: Accepts either a remote URL (auto-appending a trailing `/` when only the host and owner prefix are entered) or a local Git repository directory (automatically reading `remote.*.url` from `.git/config` read-only) to show the winning rule, overridden hits, effective SSH channel, and final private key.
 
-### Local Repositories
+### Repositories
 - Scans multiple root directories and identifies each repo's effective identity source (auto rule, repo-only config, global config, or missing), remotes, resolved SSH key, and rule/key conflicts.
 - **Switch Account** (single or batch): Rewrite the remote host alias, write a repo-local override, or add a folder rule.
 - **Use Auto Rules**: Safely strips repo-local `user.name`, `user.email`, and `core.sshCommand` overrides from `.git/config` without touching code, commit history, or remote URLs.
@@ -79,7 +79,8 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - **Write strategy**: Balanced mode (routine saves snapshot and apply immediately; high-risk edits force Diff review) or Full Draft mode (stage edits and apply together).
 - **JSON Rule Pack Import / Export**: Sanitized profile templates and routing rules (no private keys or local paths) supporting merge and replace workflows for new machines or teams.
 - **Appearance & Language**: Light, Dark, and System themes, plus English and Simplified Chinese UI.
-- **Custom executable paths**: Optionally pin `git` and `ssh` binary paths (useful when multiple OpenSSH binaries exist on Windows).
+- **Custom executable paths**: Optionally pin `git`, `ssh`, `ssh-keygen`, and `ssh-add` binary paths (useful when multiple OpenSSH binaries exist on Windows).
+- **Signed in-app auto-updater**: Powered by `tauri-plugin-updater` and `tauri-plugin-process` under **Settings → Software Updates**. Checks GitHub Releases' `latest.json` quietly after launch by default (can be toggled off anytime) and verifies signatures before installing and relaunching.
 
 ## Download & Install
 
@@ -96,7 +97,7 @@ Grab the installer for your platform from GitHub [Releases](https://github.com/S
 ### Requirements
 - **Git**: `2.36+` recommended (required for native `hasconfig:remote.*.url:` remote URL rules; older versions still support folder-based `gitdir` routing).
 - **OpenSSH**: System OpenSSH or Git's bundled `ssh` / `ssh-keygen`.
-- **OS**: macOS 11.0+, or Windows 10 / 11 (with WebView2 Runtime).
+- **OS**: macOS 13.3+, or Windows 10 / 11 (with WebView2 Runtime).
 
 ### First-Launch Note (Unsigned Builds)
 Release binaries are currently unsigned and unnotarized, so OS security warnings are expected on first launch:
@@ -116,8 +117,8 @@ Release binaries are currently unsigned and unnotarized, so OS security warnings
    - **Secondary (`acme-org`)**: Set host to `github.com`, leave **Default for host** off, add an SSH alias (e.g. `github-acme`), add an Owner / Org scope for `acme-org`, and enable **Auto-rewrite URLs to alias**.
 3. **Verify your routing**: Open **Routing Rules → Flow Map** and paste a repository SSH URL or pick a local repo directory to confirm the winning profile, SSH channel, and key (or try the **Dual-GitHub Demo**).
 4. **Clone or publish repos**:
-   - Remote → Local: Click **Smart Clone** in the top bar or **Local Repositories** and paste the original URL.
-   - Local → Remote: Click **Publish Local** in **Local Repositories**, pick a folder, choose your account, paste an empty repo's SSH URL, and push.
+   - Remote → Local: Click **Smart Clone** in the top bar or **Repositories** and paste the original URL.
+   - Local → Remote: Click **Publish Local** in **Repositories**, pick a folder, choose your account, paste an empty repo's SSH URL, and push.
 
 ## How It Works
 
@@ -167,7 +168,7 @@ Hosts like GitHub treat usernames case-insensitively on the server, but Git's `h
 <details>
 <summary><strong>Does "Switch Account" redirect a repo to a repository under another username?</strong></summary>
 
-No. **Switch Account** changes the identity and SSH key used to interact with the *same* remote repository (by rewriting the host alias, writing repo-local identity settings, or adding a folder rule); it keeps the `owner/repo.git` path unchanged. To point a local repo to a new repository under a different account, use **Local Repositories → Publish Local** and check **Replace existing origin**.
+No. **Switch Account** changes the identity and SSH key used to interact with the *same* remote repository (by rewriting the host alias, writing repo-local identity settings, or adding a folder rule); it keeps the `owner/repo.git` path unchanged. To point a local repo to a new repository under a different account, use **Repositories → Publish Local** and check **Replace existing origin**.
 </details>
 
 ## Development & Building
@@ -217,6 +218,8 @@ sshift/
 │   │   └── onboarding/         # Initial read-only discovery wizard
 │   ├── lib/                    # Tauri IPC wrappers, i18n dictionary & utilities
 │   └── stores/                 # Zustand global state
+│       ├── appStore.ts         # Core config, keys, scan, and UI state
+│       └── updaterStore.ts     # In-app update check and install state
 ├── src-tauri/                  # Tauri 2 + Rust backend
 │   ├── src/core/               # Parsing, managed blocks, compilation, matching, diff & validation
 │   ├── src/infra/              # Atomic writes, snapshots, permission fixer & CLI runner
@@ -228,13 +231,15 @@ sshift/
 
 ### Releasing
 
-1. Bump the version consistently in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml`.
-2. Commit and push to `main`, then push the matching `v<version>` tag (or trigger **Actions → Release → Run workflow** manually):
+1. Configure the updater signing secrets under **Settings → Secrets and variables → Actions**: `TAURI_SIGNING_PRIVATE_KEY` (required) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (optional, if the signing key is passphrase-protected).
+2. Bump the version consistently in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml`.
+3. Commit and push to `main`, then push the matching `v<version>` tag (or trigger **Actions → Release → Run workflow** manually):
    ```zsh
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.1.2
+   git push origin v0.1.2
    ```
-3. Once CI uploads the macOS (Apple Silicon / Intel) and Windows (x64) packages to the draft release, review and click **Publish release**.
+4. Wait for CI to build the macOS (Apple Silicon / Intel) and Windows (x64) installers and sequentially upload the updater artifacts (`.app.tar.gz`, `.sig`, and `latest.json`) to the draft release.
+5. Review the assets and click **Publish release** so `releases/latest/download/latest.json` serves updates to clients.
 
 ## License
 

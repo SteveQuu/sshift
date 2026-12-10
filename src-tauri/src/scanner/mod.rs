@@ -9,8 +9,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::core::generator::{compile_rules, format_ssh_command_key_arg, normalize_gitdir_path, PathContext};
-use crate::core::matcher::wildmatch;
+use crate::core::generator::{
+    build_endpoint_ssh_command, compile_rules, contains_control_chars, normalize_gitdir_path,
+    PathContext,
+};
+use crate::core::matcher::{matches_gitdir_pattern, order_rules, wildmatch};
 use crate::core::parser::{contract_tilde, expand_tilde, sanitize_profile_id};
 use crate::error::{AppError, AppResult};
 use crate::infra::cli_runner::resolve_ssh_host;
@@ -79,6 +82,10 @@ fn resolve_git_bin(tool_paths: &ToolPaths) -> String {
 fn std_cmd(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", crate::infra::cli_runner::augmented_macos_path());
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -88,13 +95,146 @@ fn std_cmd(program: &str) -> Command {
 }
 
 fn tokio_cmd(program: &str) -> TokioCommand {
-    #[allow(unused_mut)]
     let mut cmd = TokioCommand::new(program);
+    cmd.kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", crate::infra::cli_runner::augmented_macos_path());
+    }
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Mask embedded HTTP(S) userinfo credentials (e.g. `https://user:token@host/repo` -> `https://***@host/repo`).
+pub fn mask_url_credentials(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let scheme_len = if rest.len() >= 8 && rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+            Some(8)
+        } else if rest.len() >= 7 && rest.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let auth_start = i + slen;
+            let after_scheme = &text[auth_start..];
+            let auth_len = after_scheme
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '/' | '?' | '#' | '\'' | '"' | ' ' | '\t' | '\r' | '\n' | ')' | '>' | ']'
+                    )
+                })
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_len];
+            out.push_str(&text[i..auth_start]);
+            if let Some(at_pos) = authority.rfind('@') {
+                out.push_str("***@");
+                out.push_str(&authority[at_pos + 1..]);
+            } else {
+                out.push_str(authority);
+            }
+            i = auth_start + auth_len;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn validate_remote_name(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let name = if trimmed.is_empty() { "origin" } else { trimmed };
+    if name.starts_with('-') || name.chars().any(char::is_whitespace) || contains_control_chars(name)
+    {
+        return Err(format!("Invalid Git remote name: {name}"));
+    }
+    Ok(name)
+}
+
+fn resolve_endpoint_ssh_command(
+    config: &ManagedConfig,
+    profile_id: Option<&str>,
+    endpoint_id: Option<&str>,
+) -> AppResult<String> {
+    let clean_pid = profile_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_eid = endpoint_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let profile = if let Some(pid) = clean_pid {
+        config
+            .profiles
+            .iter()
+            .find(|p| p.id == pid)
+            .ok_or_else(|| AppError::Validation(format!("Profile '{pid}' not found")))?
+    } else if let Some(eid) = clean_eid {
+        config
+            .profiles
+            .iter()
+            .find(|p| p.endpoints.iter().any(|e| e.id == eid))
+            .ok_or_else(|| AppError::Validation(format!("SSH endpoint '{eid}' not found")))?
+    } else {
+        return Err(AppError::Validation(
+            "A profileId is required when useSshCommand is enabled".to_string(),
+        ));
+    };
+
+    let ep = clean_eid
+        .and_then(|eid| profile.endpoints.iter().find(|e| e.id == eid))
+        .or_else(|| profile.endpoints.first())
+        .ok_or_else(|| {
+            AppError::Validation(format!("Profile '{}' has no SSH endpoint configured", profile.id))
+        })?;
+
+    build_endpoint_ssh_command(&ep.key_path, ep.port)
+}
+
+async fn stream_git_stderr<R, F>(mut reader: R, max_history: usize, mut on_line: F) -> Vec<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(String),
+{
+    let mut buf = [0u8; 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut last_lines: Vec<String> = Vec::new();
+
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\r' || b == b'\n') {
+            let raw_line: Vec<u8> = pending.drain(..pos).collect();
+            pending.remove(0);
+            let decoded = String::from_utf8_lossy(&raw_line);
+            let segment = mask_url_credentials(decoded.trim());
+            if !segment.is_empty() {
+                on_line(segment.clone());
+                last_lines.push(segment);
+                if last_lines.len() > max_history {
+                    last_lines.remove(0);
+                }
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let decoded = String::from_utf8_lossy(&pending);
+        let tail = mask_url_credentials(decoded.trim());
+        if !tail.is_empty() {
+            on_line(tail.clone());
+            last_lines.push(tail);
+        }
+    }
+    last_lines
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,7 +417,19 @@ pub fn discover_git_repos(
             if let Ok(meta) = fs::symlink_metadata(&dot_git) {
                 let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
                 if seen_canon.insert(canon) {
-                    let is_worktree = meta.is_file();
+                    let is_worktree = if meta.is_file() {
+                        fs::read_to_string(&dot_git)
+                            .ok()
+                            .and_then(|txt| {
+                                txt.lines()
+                                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                                    .map(|g| g.trim().replace('\\', "/"))
+                            })
+                            .map(|gitdir| !gitdir.split('/').any(|seg| seg == "modules"))
+                            .unwrap_or(true)
+                    } else {
+                        false
+                    };
                     found.push((dir, root_display.clone(), is_worktree));
                 }
                 // Stop descending once inside a Git repository root
@@ -360,16 +512,91 @@ fn parse_show_origin_line(raw: &str) -> (Option<String>, Option<String>) {
     }
 }
 
+fn split_posix_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                            chars.next();
+                            if next != '\n' {
+                                cur.push(next);
+                            }
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(next) = chars.next() {
+                    if next != '\n' {
+                        cur.push(next);
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
 fn extract_identity_from_ssh_command(cmd: &str) -> Option<String> {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let tokens = split_posix_shell_words(cmd);
     for (i, tok) in tokens.iter().enumerate() {
-        if *tok == "-i" {
+        if tok == "-i" {
             if let Some(next) = tokens.get(i + 1) {
-                return Some(next.trim_matches('"').trim_matches('\'').to_string());
+                if !next.is_empty() {
+                    return Some(next.clone());
+                }
             }
         } else if let Some(rest) = tok.strip_prefix("-i") {
             if !rest.is_empty() {
-                return Some(rest.trim_matches('"').trim_matches('\'').to_string());
+                return Some(rest.to_string());
             }
         }
     }
@@ -403,20 +630,63 @@ pub async fn inspect_single_repo(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| display_path.clone());
 
-    // Fetch remotes (`git remote -v`)
+    // Fetch raw literal remotes from repo config (unexpanded by `url.*.insteadOf`)
+    let literal_remotes_raw = run_git_capture(
+        &git_bin,
+        &repo_path,
+        &["config", "--local", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"],
+    )
+    .await
+    .unwrap_or_default();
+    let mut remote_map: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    for line in literal_remotes_raw.lines() {
+        let Some((key, val)) = line.split_once(' ') else {
+            continue;
+        };
+        let url = val.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let Some(after_prefix) = key
+            .strip_prefix("remote.")
+            .or_else(|| {
+                key.get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("remote."))
+                    .map(|_| &key[7..])
+            })
+        else {
+            continue;
+        };
+        let strip_ascii_suffix = |suffix: &str| -> Option<&str> {
+            let split = after_prefix.len().checked_sub(suffix.len())?;
+            after_prefix
+                .get(split..)
+                .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+                .map(|_| &after_prefix[..split])
+        };
+        if let Some(rname) = strip_ascii_suffix(".pushurl").filter(|s| !s.is_empty()) {
+            remote_map.entry(rname.to_string()).or_default().1 = Some(url.to_string());
+        } else if let Some(rname) = strip_ascii_suffix(".url").filter(|s| !s.is_empty()) {
+            remote_map.entry(rname.to_string()).or_default().0 = Some(url.to_string());
+        }
+    }
+
+    // Reserve `git remote -v` solely for effective URLs rewritten via `url.*.insteadOf`
     let remotes_raw = run_git_capture(&git_bin, &repo_path, &["remote", "-v"])
         .await
         .unwrap_or_default();
-    let mut remote_map: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut eff_fetch_map: BTreeMap<String, String> = BTreeMap::new();
     for line in remotes_raw.lines() {
         let Some((rname, rest)) = line.split_once('\t') else {
             continue;
         };
         let rname = rname.trim().to_string();
         if let Some(url) = rest.strip_suffix(" (fetch)") {
-            remote_map.entry(rname).or_default().0 = Some(url.trim().to_string());
-        } else if let Some(url) = rest.strip_suffix(" (push)") {
-            remote_map.entry(rname).or_default().1 = Some(url.trim().to_string());
+            let clean = url.trim().to_string();
+            if !clean.is_empty() {
+                eff_fetch_map.entry(rname.clone()).or_insert_with(|| clean.clone());
+                remote_map.entry(rname).or_default();
+            }
         }
     }
 
@@ -485,20 +755,18 @@ pub async fn inspect_single_repo(
         .as_deref()
         .and_then(extract_identity_from_ssh_command);
 
-    // Also fetch `git config --local --get remote.<name>.url` vs `git remote get-url <name>`
-    // (`remote get-url` reflects `url.<alias>.insteadOf` automatically, while raw remote URL matches `hasconfig:remote.*.url`)
+    // Combine literal repo remote URLs (matching Git `hasconfig:remote.*.url`) with effective rewritten URLs from `git remote -v`.
     let mut remote_entries: Vec<(String, String, Option<String>, String)> = Vec::new();
     for (rname, (fetch_opt, push_opt)) in remote_map {
-        let Some(raw_fetch) = fetch_opt.or_else(|| push_opt.clone()) else {
+        let eff_opt = eff_fetch_map.remove(&rname);
+        let Some(raw_fetch) = fetch_opt
+            .or_else(|| push_opt.clone())
+            .or_else(|| eff_opt.clone())
+        else {
             continue;
         };
         let push_diff = push_opt.filter(|p| p != &raw_fetch);
-        // `git remote get-url` resolves `url.*.insteadOf` locally without network!
-        let effective_url = run_git_capture(&git_bin, &repo_path, &["remote", "get-url", &rname])
-            .await
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| raw_fetch.clone());
+        let effective_url = eff_opt.unwrap_or_else(|| raw_fetch.clone());
         remote_entries.push((rname, raw_fetch, push_diff, effective_url));
     }
 
@@ -510,28 +778,16 @@ pub async fn inspect_single_repo(
         _ => a.0.cmp(&b.0),
     });
 
-    // Evaluate ordered rules (`external_rules` then `compiled_rules`) across gitdir + ALL remotes
-    let all_rules: Vec<&GitIncludeRule> = external_rules
-        .iter()
-        .chain(compiled_rules.iter())
-        .filter(|r| r.enabled)
-        .collect();
-    let norm_repo_dir = normalize_gitdir_path(&repo_path.to_string_lossy());
+    // Evaluate ordered rules (external before managed -> managed -> external after managed)
+    let all_rules = order_rules(compiled_rules, external_rules);
+    let repo_dir_str = repo_path.to_string_lossy().to_string();
 
     let mut repo_matched_rules: Vec<&GitIncludeRule> = Vec::new();
     for rule in &all_rules {
         let hit = match rule.kind {
             RuleKind::Gitdir => {
                 let ci = rule.condition.starts_with("gitdir/i:");
-                let exp = expand_tilde(&rule.pattern, &paths.home_dir);
-                let norm_pat = normalize_gitdir_path(&exp.to_string_lossy());
-                if ci {
-                    norm_repo_dir
-                        .to_lowercase()
-                        .starts_with(&norm_pat.to_lowercase())
-                } else {
-                    norm_repo_dir.starts_with(&norm_pat)
-                }
+                matches_gitdir_pattern(&rule.pattern, &repo_dir_str, &paths.home_dir, ci)
             }
             RuleKind::RemoteUrl => remote_entries
                 .iter()
@@ -559,9 +815,13 @@ pub async fn inspect_single_repo(
             .map(|p| p.host.clone());
 
         let ssh_cfg = if let Some(ref host_tok) = ssh_host_token {
-            let mut guard = ssh_cache.lock().await;
-            if let Some(cached) = guard.get(host_tok) {
-                cached.clone()
+            let cache_key = host_tok.to_lowercase();
+            let cached_opt = {
+                let guard = ssh_cache.lock().await;
+                guard.get(&cache_key).cloned()
+            };
+            if let Some(cached) = cached_opt {
+                cached
             } else {
                 let tp = tool_paths.clone();
                 let h = host_tok.clone();
@@ -571,7 +831,8 @@ pub async fn inspect_single_repo(
                         .await
                         .ok()
                         .flatten();
-                guard.insert(host_tok.clone(), resolved.clone());
+                let mut guard = ssh_cache.lock().await;
+                guard.insert(cache_key, resolved.clone());
                 resolved
             }
         } else {
@@ -955,10 +1216,25 @@ pub fn preview_rewrite_remotes(
     tool_paths: &ToolPaths,
 ) -> Vec<RewriteUrlPreview> {
     let git_bin = resolve_git_bin(tool_paths);
-    let rname = if remote_name.trim().is_empty() {
-        "origin"
-    } else {
-        remote_name.trim()
+    let rname = match validate_remote_name(remote_name) {
+        Ok(name) => name,
+        Err(reason) => {
+            return repo_paths
+                .iter()
+                .map(|rp| RewriteUrlPreview {
+                    repo_path: rp.clone(),
+                    repo_name: Path::new(rp)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| rp.clone()),
+                    remote_name: remote_name.trim().to_string(),
+                    old_url: String::new(),
+                    new_url: None,
+                    can_rewrite: false,
+                    reason: Some(reason.clone()),
+                })
+                .collect();
+        }
     };
 
     repo_paths
@@ -973,7 +1249,7 @@ pub fn preview_rewrite_remotes(
             let out = std_cmd(&git_bin)
                 .arg("-C")
                 .arg(p)
-                .args(["config", "--local", "--get", &format!("remote.{rname}.url")])
+                .args(["config", "--local", "--get", "--", &format!("remote.{rname}.url")])
                 .stdin(Stdio::null())
                 .output();
             let old_url = match out {
@@ -1029,10 +1305,25 @@ pub fn apply_repo_switch_batch(
     tool_paths: &ToolPaths,
 ) -> BatchRepoActionResult {
     let git_bin = resolve_git_bin(tool_paths);
-    let rname = if remote_name.trim().is_empty() {
-        "origin"
-    } else {
-        remote_name.trim()
+    let rname = match validate_remote_name(remote_name) {
+        Ok(name) => name,
+        Err(detail) => {
+            let items: Vec<BatchRepoActionItem> = repo_paths
+                .iter()
+                .map(|rp| BatchRepoActionItem {
+                    repo_path: rp.clone(),
+                    success: false,
+                    detail: detail.clone(),
+                })
+                .collect();
+            let total = items.len();
+            return BatchRepoActionResult {
+                total,
+                succeeded: 0,
+                failed: total,
+                items,
+            };
+        }
     };
     let mut items = Vec::with_capacity(repo_paths.len());
 
@@ -1054,7 +1345,7 @@ pub fn apply_repo_switch_batch(
                     std_cmd(&git_bin)
                         .arg("-C")
                         .arg(p)
-                        .args(["config", "--local", "--get", &format!("remote.{rname}.url")])
+                        .args(["config", "--local", "--get", "--", &format!("remote.{rname}.url")])
                         .output(),
                 ) {
                     (Some(ep), Ok(o)) if o.status.success() => {
@@ -1062,22 +1353,93 @@ pub fn apply_repo_switch_batch(
                         if let Some((new_url, _)) =
                             rewrite_url_for_endpoint(&old_url, ep, preferred_alias, prefer_ssh_scheme)
                         {
-                            match std_cmd(&git_bin)
-                                .arg("-C")
-                                .arg(p)
-                                .args(["remote", "set-url", rname, &new_url])
-                                .output()
-                            {
-                                Ok(set_out) if set_out.status.success() => {
-                                    Ok(format!("{rname}: {old_url} → {new_url}"))
+                            if new_url.starts_with('-') || contains_control_chars(&new_url) {
+                                Err("Rewritten remote URL is invalid".to_string())
+                            } else {
+                                match std_cmd(&git_bin)
+                                    .arg("-C")
+                                    .arg(p)
+                                    .args(["remote", "set-url", "--", rname, &new_url])
+                                    .output()
+                                {
+                                    Ok(set_out) if set_out.status.success() => {
+                                        let mut msg = format!("{rname}: {old_url} → {new_url}");
+                                        let push_out = std_cmd(&git_bin)
+                                            .arg("-C")
+                                            .arg(p)
+                                            .args([
+                                                "config",
+                                                "--local",
+                                                "--get",
+                                                "--",
+                                                &format!("remote.{rname}.pushurl"),
+                                            ])
+                                            .output();
+                                        if let Ok(po) = push_out {
+                                            if po.status.success() {
+                                                let old_push =
+                                                    String::from_utf8_lossy(&po.stdout).trim().to_string();
+                                                if !old_push.is_empty() && old_push != new_url {
+                                                    if let Some((new_push, _)) = rewrite_url_for_endpoint(
+                                                        &old_push,
+                                                        ep,
+                                                        preferred_alias,
+                                                        prefer_ssh_scheme,
+                                                    ) {
+                                                        if !new_push.starts_with('-')
+                                                            && !contains_control_chars(&new_push)
+                                                        {
+                                                            match std_cmd(&git_bin)
+                                                                .arg("-C")
+                                                                .arg(p)
+                                                                .args([
+                                                                    "remote",
+                                                                    "set-url",
+                                                                    "--push",
+                                                                    "--",
+                                                                    rname,
+                                                                    &new_push,
+                                                                ])
+                                                                .output()
+                                                            {
+                                                                Ok(ps) if ps.status.success() => {
+                                                                    msg.push_str(&format!(
+                                                                        " (pushurl → {new_push})"
+                                                                    ));
+                                                                }
+                                                                Ok(ps) => {
+                                                                    let err_txt =
+                                                                        String::from_utf8_lossy(&ps.stderr)
+                                                                            .trim()
+                                                                            .to_string();
+                                                                    msg.push_str(&format!(
+                                                                        " (warning: failed to update pushurl: {err_txt})"
+                                                                    ));
+                                                                }
+                                                                Err(e) => {
+                                                                    msg.push_str(&format!(
+                                                                        " (warning: failed to update pushurl: {e})"
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        msg.push_str(
+                                                            " (warning: distinct pushurl left unchanged)",
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(msg)
+                                    }
+                                    Ok(set_out) => {
+                                        Err(String::from_utf8_lossy(&set_out.stderr).trim().to_string())
+                                    }
+                                    Err(e) => Err(e.to_string()),
                                 }
-                                Ok(set_out) => {
-                                    Err(String::from_utf8_lossy(&set_out.stderr).trim().to_string())
-                                }
-                                Err(e) => Err(e.to_string()),
                             }
                         } else {
-                            let _ = ep;
                             Err(format!("Could not parse remote URL: {old_url}"))
                         }
                     }
@@ -1086,10 +1448,15 @@ pub fn apply_repo_switch_batch(
                 }
             }
             RepoSwitchMode::LocalOverride => (|| -> Result<String, String> {
+                let uname = profile.git_user_name.trim();
+                let uemail = profile.git_user_email.trim();
+                if contains_control_chars(uname) || contains_control_chars(uemail) {
+                    return Err("Profile Git user name or email contains invalid control characters".to_string());
+                }
                 let s1 = std_cmd(&git_bin)
                     .arg("-C")
                     .arg(p)
-                    .args(["config", "--local", "user.name", profile.git_user_name.trim()])
+                    .args(["config", "--local", "--", "user.name", uname])
                     .output()
                     .map_err(|e| e.to_string())?;
                 if !s1.status.success() {
@@ -1098,7 +1465,7 @@ pub fn apply_repo_switch_batch(
                 let s2 = std_cmd(&git_bin)
                     .arg("-C")
                     .arg(p)
-                    .args(["config", "--local", "user.email", profile.git_user_email.trim()])
+                    .args(["config", "--local", "--", "user.email", uemail])
                     .output()
                     .map_err(|e| e.to_string())?;
                 if !s2.status.success() {
@@ -1107,24 +1474,21 @@ pub fn apply_repo_switch_batch(
                 if write_ssh_command {
                     if let Some(ep) = endpoint {
                         if !ep.key_path.trim().is_empty() {
-                            let key_arg = format_ssh_command_key_arg(&ep.key_path);
-                            let mut cmd = format!("ssh -i {key_arg} -o IdentitiesOnly=yes");
-                            if ep.port != 22 {
-                                cmd.push_str(&format!(" -p {}", ep.port));
-                            }
-                            let _ = std_cmd(&git_bin)
+                            let cmd = build_endpoint_ssh_command(&ep.key_path, ep.port)
+                                .map_err(|e| e.to_string())?;
+                            let s3 = std_cmd(&git_bin)
                                 .arg("-C")
                                 .arg(p)
-                                .args(["config", "--local", "core.sshCommand", &cmd])
-                                .output();
+                                .args(["config", "--local", "--", "core.sshCommand", &cmd])
+                                .output()
+                                .map_err(|e| e.to_string())?;
+                            if !s3.status.success() {
+                                return Err(String::from_utf8_lossy(&s3.stderr).trim().to_string());
+                            }
                         }
                     }
                 }
-                Ok(format!(
-                    "Set local user: {} <{}>",
-                    profile.git_user_name.trim(),
-                    profile.git_user_email.trim()
-                ))
+                Ok(format!("Set local user: {uname} <{uemail}>"))
             })(),
         };
 
@@ -1182,7 +1546,7 @@ pub fn clear_local_override_batch(
             match std_cmd(&git_bin)
                 .arg("-C")
                 .arg(p)
-                .args(["config", "--local", "--unset-all", k])
+                .args(["config", "--local", "--unset-all", "--", k])
                 .output()
             {
                 Ok(o) if o.status.success() => removed.push(k),
@@ -1231,6 +1595,11 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
     let p = Path::new(repo_path);
     if !p.exists() {
         return Err(AppError::NotFound(repo_path.to_string()));
+    }
+    if !p.is_dir() {
+        return Err(AppError::Validation(format!(
+            "Repository path is not a directory: {repo_path}"
+        )));
     }
 
     #[cfg(target_os = "macos")]
@@ -1287,6 +1656,31 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+        let find_exe = |names: &[&str], rel_fallbacks: &[(&str, &str)]| -> Option<PathBuf> {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    for name in names {
+                        let cand = dir.join(name);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+            for (env_key, rel) in rel_fallbacks {
+                if let Some(base) = std::env::var_os(env_key).map(PathBuf::from) {
+                    let cand = base.join(rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+            None
+        };
+
         let res = match target {
             OpenTargetApp::FileManager => std_cmd("explorer").arg(p).spawn(),
             OpenTargetApp::Terminal => Command::new("wt")
@@ -1294,13 +1688,51 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
                 .arg(p)
                 .spawn()
                 .or_else(|_| {
-                    Command::new("cmd")
-                        .args(["/C", "start", "cmd.exe", "/K", "cd", "/d"])
-                        .arg(p)
+                    Command::new("cmd.exe")
+                        .current_dir(p)
+                        .creation_flags(CREATE_NEW_CONSOLE)
                         .spawn()
                 }),
-            OpenTargetApp::VsCode => std_cmd("cmd").args(["/C", "code"]).arg(p).spawn(),
-            OpenTargetApp::Idea => std_cmd("cmd").args(["/C", "idea64.exe"]).arg(p).spawn(),
+            OpenTargetApp::VsCode => {
+                let exe = find_exe(
+                    &["Code.exe", "code.exe"],
+                    &[
+                        ("LOCALAPPDATA", "Programs/Microsoft VS Code/Code.exe"),
+                        ("ProgramFiles", "Microsoft VS Code/Code.exe"),
+                    ],
+                )
+                .ok_or_else(|| AppError::NotFound("VS Code executable (Code.exe)".to_string()))?;
+                Command::new(exe).arg(p).spawn()
+            }
+            OpenTargetApp::Idea => {
+                let mut exe = find_exe(&["idea64.exe"], &[]);
+                if exe.is_none() {
+                    for (env_key, sub) in [("LOCALAPPDATA", "Programs"), ("ProgramFiles", "JetBrains")]
+                    {
+                        if let Some(root) = std::env::var_os(env_key).map(|v| PathBuf::from(v).join(sub)) {
+                            if let Ok(entries) = fs::read_dir(root) {
+                                for entry in entries.flatten() {
+                                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                                    if name.starts_with("intellij idea") {
+                                        let cand = entry.path().join("bin").join("idea64.exe");
+                                        if cand.is_file() {
+                                            exe = Some(cand);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if exe.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let exe = exe.ok_or_else(|| {
+                    AppError::NotFound("IntelliJ IDEA executable (idea64.exe)".to_string())
+                })?;
+                Command::new(exe).arg(p).spawn()
+            }
         };
         res.map_err(|e| AppError::CommandFailed {
             cmd: format!("{target:?}"),
@@ -1430,15 +1862,31 @@ pub async fn execute_smart_clone(
     req: SmartCloneRequest,
 ) -> AppResult<SmartCloneResult> {
     let url = req.clone_url.trim();
-    if url.is_empty() {
-        return Err(AppError::Validation("Clone URL cannot be empty".to_string()));
+    if url.is_empty() || url.starts_with('-') || contains_control_chars(url) {
+        return Err(AppError::Validation("Clone URL is empty or invalid".to_string()));
     }
     let folder = req.folder_name.trim();
-    if folder.is_empty() || folder.contains('/') || folder.contains('\\') || folder == ".." || folder == "." {
+    if folder.is_empty()
+        || folder.contains('/')
+        || folder.contains('\\')
+        || folder == ".."
+        || folder == "."
+        || contains_control_chars(folder)
+    {
         return Err(AppError::Validation(
             "Target folder name must be a single valid directory name".to_string(),
         ));
     }
+
+    let ssh_cmd_override = if req.use_ssh_command {
+        Some(resolve_endpoint_ssh_command(
+            config,
+            req.profile_id.as_deref(),
+            req.endpoint_id.as_deref(),
+        )?)
+    } else {
+        None
+    };
 
     let parent_path = expand_tilde(&req.parent_dir, &paths.home_dir);
     if !parent_path.exists() {
@@ -1454,18 +1902,20 @@ pub async fn execute_smart_clone(
 
     let git_bin = resolve_git_bin(tool_paths);
     let start = Instant::now();
+    let safe_url_display = mask_url_credentials(url);
 
     let mut cmd = tokio_cmd(&git_bin);
-    cmd.args(["clone", "--progress"]);
-    if let Some(ref ssh_cmd) = req.ssh_command_override {
-        if !ssh_cmd.trim().is_empty() {
-            cmd.args(["-c", &format!("core.sshCommand={}", ssh_cmd.trim())]);
-        }
+    // Place `-c core.sshCommand=...` BEFORE `clone` so Git does not persist it into `.git/config`.
+    if let Some(ref ssh_cmd) = ssh_cmd_override {
+        cmd.args(["-c", &format!("core.sshCommand={ssh_cmd}")]);
     }
-    cmd.arg(url)
+    cmd.args(["clone", "--progress", "--"])
+        .arg(url)
         .arg(&target_path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1473,65 +1923,45 @@ pub async fn execute_smart_clone(
     let _ = app.emit(
         "clone-progress",
         CloneProgressEvent {
-            line: format!("$ git clone --progress {url} {}", target_path.display()),
+            line: format!(
+                "$ git clone --progress {safe_url_display} {}",
+                target_path.display()
+            ),
             percent: Some(0),
         },
     );
 
     let mut child = cmd.spawn().map_err(|e| AppError::CommandFailed {
         cmd: git_bin.clone(),
-        detail: e.to_string(),
+        detail: mask_url_credentials(&e.to_string()),
     })?;
 
-    let mut last_lines: Vec<String> = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut buf = [0u8; 512];
-        let mut pending = String::new();
-        while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-            while let Some(pos) = pending.find(['\r', '\n']) {
-                let segment = pending[..pos].trim().to_string();
-                pending.drain(..=pos);
-                if !segment.is_empty() {
-                    let percent = extract_percent(&segment);
-                    let _ = app.emit(
-                        "clone-progress",
-                        CloneProgressEvent {
-                            line: segment.clone(),
-                            percent,
-                        },
-                    );
-                    last_lines.push(segment);
-                    if last_lines.len() > 15 {
-                        last_lines.remove(0);
-                    }
-                }
-            }
-        }
-        let tail = pending.trim().to_string();
-        if !tail.is_empty() {
+    let last_lines = if let Some(stderr) = child.stderr.take() {
+        stream_git_stderr(stderr, 15, |segment| {
+            let percent = extract_percent(&segment);
             let _ = app.emit(
                 "clone-progress",
                 CloneProgressEvent {
-                    line: tail.clone(),
-                    percent: extract_percent(&tail),
+                    line: segment,
+                    percent,
                 },
             );
-            last_lines.push(tail);
-        }
-    }
+        })
+        .await
+    } else {
+        Vec::new()
+    };
 
     let status = child.wait().await?;
     if !status.success() {
         return Err(AppError::CommandFailed {
             cmd: "git clone".to_string(),
-            detail: last_lines
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("Exited with status {:?}", status.code())),
+            detail: mask_url_credentials(
+                last_lines
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or(&format!("Exited with status {:?}", status.code())),
+            ),
         });
     }
 
@@ -1570,7 +2000,7 @@ pub async fn execute_smart_clone(
 
 fn validate_publish_inputs(remote_url: &str, branch: &str) -> AppResult<()> {
     let url = remote_url.trim();
-    if url.is_empty() || url.starts_with('-') {
+    if url.is_empty() || url.starts_with('-') || contains_control_chars(url) {
         return Err(AppError::Validation(
             "Remote repository URL is invalid or empty".to_string(),
         ));
@@ -1581,11 +2011,41 @@ fn validate_publish_inputs(remote_url: &str, branch: &str) -> AppResult<()> {
         || br.starts_with('/')
         || br.ends_with('/')
         || br.contains("..")
+        || br.contains('+')
+        || br.contains(':')
         || br.contains(char::is_whitespace)
+        || contains_control_chars(br)
     {
         return Err(AppError::Validation(format!("Invalid Git branch name: {br}")));
     }
     Ok(())
+}
+
+async fn run_git_step_status(
+    git_bin: &str,
+    dir: &Path,
+    args: &[&str],
+) -> AppResult<(Option<i32>, String, String)> {
+    let out = tokio_cmd(git_bin)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| AppError::CommandFailed {
+            cmd: git_bin.to_string(),
+            detail: mask_url_credentials(&e.to_string()),
+        })?;
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
 }
 
 async fn run_git_step_capture(
@@ -1593,31 +2053,16 @@ async fn run_git_step_capture(
     dir: &Path,
     args: &[&str],
 ) -> AppResult<(bool, String, String)> {
-    let out = tokio_cmd(git_bin)
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| AppError::CommandFailed {
-            cmd: git_bin.to_string(),
-            detail: e.to_string(),
-        })?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    ))
+    let (code, stdout, stderr) = run_git_step_status(git_bin, dir, args).await?;
+    Ok((code == Some(0), stdout, stderr))
 }
 
 fn emit_publish(app: &AppHandle, line: impl Into<String>, percent: Option<u8>) {
+    let raw = line.into();
     let _ = app.emit(
         "publish-progress",
         CloneProgressEvent {
-            line: line.into(),
+            line: mask_url_credentials(&raw),
             percent,
         },
     );
@@ -1673,11 +2118,15 @@ pub async fn inspect_local_dir(
     }
 
     let git_bin = resolve_git_bin(tool_paths);
-    let origin_url = run_git_step_capture(&git_bin, &expanded, &["remote", "get-url", "origin"])
-        .await
-        .ok()
-        .filter(|(ok, out, _)| *ok && !out.is_empty())
-        .map(|(_, out, _)| out);
+    let origin_url = run_git_step_capture(
+        &git_bin,
+        &expanded,
+        &["config", "--local", "--get", "--", "remote.origin.url"],
+    )
+    .await
+    .ok()
+    .filter(|(ok, out, _)| *ok && !out.is_empty())
+    .map(|(_, out, _)| out);
     let current_branch =
         run_git_step_capture(&git_bin, &expanded, &["symbolic-ref", "--short", "HEAD"])
             .await
@@ -1735,7 +2184,88 @@ pub async fn execute_publish_repo(
         .find(|p| p.id == req.profile_id)
         .ok_or_else(|| AppError::Validation("Selected account profile not found".to_string()))?;
 
+    let ssh_cmd_override = if req.use_ssh_command {
+        Some(resolve_endpoint_ssh_command(
+            config,
+            Some(&req.profile_id),
+            req.endpoint_id.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     let git_bin = resolve_git_bin(tool_paths);
+    let safe_url_display = mask_url_credentials(url);
+    let branch_ref = format!("refs/heads/{branch}");
+
+    // Preflight validations BEFORE calling `git init` or mutating `origin`
+    let is_existing_repo = dir.join(".git").exists();
+    let existing_origin = if is_existing_repo {
+        let (ok, out, _) = run_git_step_capture(
+            &git_bin,
+            &dir,
+            &["config", "--local", "--get", "--", "remote.origin.url"],
+        )
+        .await?;
+        let origin = if ok { out } else { String::new() };
+        if !origin.is_empty() && origin != url && !req.replace_origin {
+            return Err(AppError::Validation(format!(
+                "Remote 'origin' is already set to {}. Enable overwrite to replace it.",
+                mask_url_credentials(&origin)
+            )));
+        }
+        let has_commits_pre =
+            run_git_step_capture(&git_bin, &dir, &["rev-parse", "--verify", "HEAD"])
+                .await
+                .map(|(ok, _, _)| ok)
+                .unwrap_or(false);
+        let has_changes_pre = run_git_step_capture(&git_bin, &dir, &["status", "--porcelain"])
+            .await
+            .map(|(ok, out, _)| ok && !out.is_empty())
+            .unwrap_or(false);
+        let will_commit_pre =
+            !req.bind_only && (!has_commits_pre || (req.create_commit && has_changes_pre));
+        if will_commit_pre {
+            if req.commit_message.trim().is_empty() {
+                return Err(AppError::Validation(
+                    "Commit message cannot be empty".to_string(),
+                ));
+            }
+            if !has_commits_pre && !has_changes_pre {
+                return Err(AppError::Validation(
+                    "Directory has no files to commit".to_string(),
+                ));
+            }
+        } else if !req.bind_only {
+            let (branch_exists, _, _) =
+                run_git_step_capture(&git_bin, &dir, &["rev-parse", "--verify", "--end-of-options", &branch_ref])
+                    .await?;
+            if !branch_exists {
+                return Err(AppError::Validation(format!(
+                    "Local branch '{branch}' does not exist"
+                )));
+            }
+        }
+        origin
+    } else {
+        if !req.bind_only {
+            if req.commit_message.trim().is_empty() {
+                return Err(AppError::Validation(
+                    "Commit message cannot be empty".to_string(),
+                ));
+            }
+            let has_any_entry = fs::read_dir(&dir)?
+                .filter_map(Result::ok)
+                .any(|e| e.file_name() != ".git");
+            if !has_any_entry {
+                return Err(AppError::Validation(
+                    "Directory has no files to commit".to_string(),
+                ));
+            }
+        }
+        String::new()
+    };
+
     let start = Instant::now();
     let mut initialized = false;
     let mut committed = false;
@@ -1743,7 +2273,7 @@ pub async fn execute_publish_repo(
     let mut used_local_identity = false;
 
     // Step 1: git init if not yet a Git repository
-    if !dir.join(".git").exists() {
+    if !is_existing_repo {
         emit_publish(app, format!("$ git init -b {branch}"), Some(10));
         let (ok, stdout, stderr) = run_git_step_capture(&git_bin, &dir, &["init", "-b", branch]).await?;
         if !ok {
@@ -1752,16 +2282,15 @@ pub async fn execute_publish_repo(
             if !ok2 {
                 return Err(AppError::CommandFailed {
                     cmd: "git init".to_string(),
-                    detail: if err2.is_empty() { stderr } else { err2 },
+                    detail: mask_url_credentials(if err2.is_empty() { &stderr } else { &err2 }),
                 });
             }
-            let head_ref = format!("refs/heads/{branch}");
             let (ok3, _, err3) =
-                run_git_step_capture(&git_bin, &dir, &["symbolic-ref", "HEAD", &head_ref]).await?;
+                run_git_step_capture(&git_bin, &dir, &["symbolic-ref", "HEAD", &branch_ref]).await?;
             if !ok3 {
                 return Err(AppError::CommandFailed {
                     cmd: "git symbolic-ref".to_string(),
-                    detail: err3,
+                    detail: mask_url_credentials(&err3),
                 });
             }
         } else if !stdout.is_empty() {
@@ -1771,38 +2300,41 @@ pub async fn execute_publish_repo(
     }
 
     // Step 2: bind or update `origin` remote BEFORE commit so Git remote URL routing rules fire
-    let existing_origin =
-        run_git_step_capture(&git_bin, &dir, &["remote", "get-url", "origin"])
-            .await?
-            .1;
     if !existing_origin.is_empty() {
         if existing_origin != url {
-            if !req.replace_origin {
-                return Err(AppError::Validation(format!(
-                    "Remote 'origin' is already set to {existing_origin}. Enable overwrite to replace it."
-                )));
-            }
-            emit_publish(app, format!("$ git remote set-url origin {url}"), Some(25));
+            emit_publish(
+                app,
+                format!("$ git remote set-url origin {safe_url_display}"),
+                Some(25),
+            );
             let (ok, _, stderr) =
-                run_git_step_capture(&git_bin, &dir, &["remote", "set-url", "origin", "--", url])
+                run_git_step_capture(&git_bin, &dir, &["remote", "set-url", "--", "origin", url])
                     .await?;
             if !ok {
                 return Err(AppError::CommandFailed {
                     cmd: "git remote set-url".to_string(),
-                    detail: stderr,
+                    detail: mask_url_credentials(&stderr),
                 });
             }
         } else {
-            emit_publish(app, format!("Remote 'origin' already points to {url}"), Some(25));
+            emit_publish(
+                app,
+                format!("Remote 'origin' already points to {safe_url_display}"),
+                Some(25),
+            );
         }
     } else {
-        emit_publish(app, format!("$ git remote add origin {url}"), Some(25));
+        emit_publish(
+            app,
+            format!("$ git remote add origin {safe_url_display}"),
+            Some(25),
+        );
         let (ok, _, stderr) =
-            run_git_step_capture(&git_bin, &dir, &["remote", "add", "origin", "--", url]).await?;
+            run_git_step_capture(&git_bin, &dir, &["remote", "add", "--", "origin", url]).await?;
         if !ok {
             return Err(AppError::CommandFailed {
                 cmd: "git remote add".to_string(),
-                detail: stderr,
+                detail: mask_url_credentials(&stderr),
             });
         }
     }
@@ -1840,24 +2372,30 @@ pub async fn execute_publish_repo(
         );
     } else if req.write_local_identity_if_unmatched {
         if !expected_name.is_empty() {
-            let (ok, _, err) =
-                run_git_step_capture(&git_bin, &dir, &["config", "user.name", expected_name])
-                    .await?;
+            let (ok, _, err) = run_git_step_capture(
+                &git_bin,
+                &dir,
+                &["config", "--local", "--", "user.name", expected_name],
+            )
+            .await?;
             if !ok {
                 return Err(AppError::CommandFailed {
                     cmd: "git config user.name".to_string(),
-                    detail: err,
+                    detail: mask_url_credentials(&err),
                 });
             }
         }
         if !expected_email.is_empty() {
-            let (ok, _, err) =
-                run_git_step_capture(&git_bin, &dir, &["config", "user.email", expected_email])
-                    .await?;
+            let (ok, _, err) = run_git_step_capture(
+                &git_bin,
+                &dir,
+                &["config", "--local", "--", "user.email", expected_email],
+            )
+            .await?;
             if !ok {
                 return Err(AppError::CommandFailed {
                     cmd: "git config user.email".to_string(),
-                    detail: err,
+                    detail: mask_url_credentials(&err),
                 });
             }
         }
@@ -1919,9 +2457,19 @@ pub async fn execute_publish_repo(
                 });
             }
 
-            let (_, staged_check, _) =
-                run_git_step_capture(&git_bin, &dir, &["status", "--porcelain"]).await?;
-            if staged_check.is_empty() {
+            let (diff_code, _, diff_err) =
+                run_git_step_status(&git_bin, &dir, &["diff", "--cached", "--quiet"]).await?;
+            let has_staged = match diff_code {
+                Some(0) => false,
+                Some(1) => true,
+                _ => {
+                    return Err(AppError::CommandFailed {
+                        cmd: "git diff --cached --quiet".to_string(),
+                        detail: mask_url_credentials(&diff_err),
+                    });
+                }
+            };
+            if !has_staged {
                 if !has_commits {
                     return Err(AppError::Validation(
                         "Directory has no files to commit".to_string(),
@@ -1934,7 +2482,7 @@ pub async fn execute_publish_repo(
                 if !ok {
                     return Err(AppError::CommandFailed {
                         cmd: "git commit".to_string(),
-                        detail: if stderr.is_empty() { stdout } else { stderr },
+                        detail: mask_url_credentials(if stderr.is_empty() { &stdout } else { &stderr }),
                     });
                 }
                 if let Some(first_line) = stdout.lines().next() {
@@ -1944,64 +2492,46 @@ pub async fn execute_publish_repo(
             }
         }
 
-        let branch_ref = format!("refs/heads/{branch}");
         let (branch_exists, _, _) =
-            run_git_step_capture(&git_bin, &dir, &["rev-parse", "--verify", &branch_ref]).await?;
+            run_git_step_capture(&git_bin, &dir, &["rev-parse", "--verify", "--end-of-options", &branch_ref])
+                .await?;
         if !branch_exists {
             return Err(AppError::Validation(format!(
                 "Local branch '{branch}' does not exist"
             )));
         }
 
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let mut push_cmd = tokio_cmd(&git_bin);
         push_cmd.arg("-C").arg(&dir);
-        if let Some(ref ssh_cmd) = req.ssh_command_override {
-            if !ssh_cmd.trim().is_empty() {
-                push_cmd.args(["-c", &format!("core.sshCommand={}", ssh_cmd.trim())]);
-            }
+        if let Some(ref ssh_cmd) = ssh_cmd_override {
+            push_cmd.args(["-c", &format!("core.sshCommand={ssh_cmd}")]);
         }
         push_cmd
-            .args(["push", "--progress", "-u", "origin", branch])
+            .args(["push", "--progress", "-u", "origin", "--", &refspec])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("SSH_ASKPASS_REQUIRE", "never")
+            .env_remove("DISPLAY")
+            .env_remove("SSH_ASKPASS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        emit_publish(app, format!("$ git push -u origin {branch}"), Some(75));
+        emit_publish(app, format!("$ git push -u origin {refspec}"), Some(75));
 
         let mut child = push_cmd.spawn().map_err(|e| AppError::CommandFailed {
             cmd: git_bin.clone(),
-            detail: e.to_string(),
+            detail: mask_url_credentials(&e.to_string()),
         })?;
-        let mut last_lines: Vec<String> = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let mut buf = [0u8; 512];
-            let mut pending = String::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-                while let Some(pos) = pending.find(['\r', '\n']) {
-                    let segment = pending[..pos].trim().to_string();
-                    pending.drain(..=pos);
-                    if !segment.is_empty() {
-                        let mapped = extract_percent(&segment).map(|p| 75 + (p / 5));
-                        emit_publish(app, segment.clone(), mapped);
-                        last_lines.push(segment);
-                        if last_lines.len() > 20 {
-                            last_lines.remove(0);
-                        }
-                    }
-                }
-            }
-            let tail = pending.trim().to_string();
-            if !tail.is_empty() {
-                emit_publish(app, tail.clone(), Some(95));
-                last_lines.push(tail);
-            }
-        }
+        let last_lines = if let Some(stderr) = child.stderr.take() {
+            stream_git_stderr(stderr, 20, |segment| {
+                let mapped = extract_percent(&segment).map(|p| 75 + (p / 5));
+                emit_publish(app, segment, mapped);
+            })
+            .await
+        } else {
+            Vec::new()
+        };
         let status = child.wait().await?;
         if !status.success() {
             let detail = last_lines
@@ -2014,13 +2544,14 @@ pub async fn execute_publish_repo(
                 .rev()
                 .collect::<Vec<_>>()
                 .join(" | ");
+            let msg = if detail.is_empty() {
+                format!("Exited with status {:?}", status.code())
+            } else {
+                mask_url_credentials(&detail)
+            };
             return Err(AppError::CommandFailed {
                 cmd: "git push".to_string(),
-                detail: if detail.is_empty() {
-                    format!("Exited with status {:?}", status.code())
-                } else {
-                    detail
-                },
+                detail: msg,
             });
         }
         pushed = true;
@@ -2197,6 +2728,56 @@ mod tests {
         assert!(validate_publish_inputs("git@github.com:alice/demo.git", "-f").is_err());
         assert!(validate_publish_inputs("git@github.com:alice/demo.git", "a..b").is_err());
         assert!(validate_publish_inputs("git@github.com:alice/demo.git", "bad branch").is_err());
+        assert!(validate_publish_inputs("git@github.com:alice/demo.git", "+main").is_err());
+        assert!(validate_publish_inputs("git@github.com:alice/demo.git", "main:other").is_err());
+        assert!(validate_publish_inputs("https://example.com/a/b\nevil", "main").is_err());
+    }
+
+    #[test]
+    fn masks_https_credentials_and_parses_quoted_ssh_command_identity() {
+        assert_eq!(
+            mask_url_credentials(
+                "fatal: Authentication failed for 'https://alice:secret_tok@example.com/acme-org/repo.git/'"
+            ),
+            "fatal: Authentication failed for 'https://***@example.com/acme-org/repo.git/'"
+        );
+        assert_eq!(
+            mask_url_credentials("http://token-only@example.com/repo.git"),
+            "http://***@example.com/repo.git"
+        );
+        assert_eq!(
+            mask_url_credentials("git@github.com:acme-org/repo.git"),
+            "git@github.com:acme-org/repo.git"
+        );
+
+        assert_eq!(
+            extract_identity_from_ssh_command("ssh -i ~/'.ssh/my key' -o IdentitiesOnly=yes")
+                .as_deref(),
+            Some("~/.ssh/my key")
+        );
+        assert_eq!(
+            extract_identity_from_ssh_command(
+                "ssh -i '/Users/o'\\''neil/.ssh/id ed25519' -o IdentitiesOnly=yes"
+            )
+            .as_deref(),
+            Some("/Users/o'neil/.ssh/id ed25519")
+        );
+        assert_eq!(
+            extract_identity_from_ssh_command("ssh -i ~/\"my dir/id_rsa\" -p 2222").as_deref(),
+            Some("~/my dir/id_rsa")
+        );
+    }
+
+    #[test]
+    fn distinguishes_git_submodules_from_worktrees() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("code");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let (found, _) =
+            discover_git_repos(&[root.to_string_lossy().to_string()], 4, tmp.path());
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].2);
     }
 
     #[test]

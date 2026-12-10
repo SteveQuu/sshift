@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -21,22 +21,29 @@ import {
   X,
 } from "lucide-react";
 import { OverflowChipList } from "@/components/OverflowList";
-import { Badge, Button, Card, InfoTip, Input, Modal, Select } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  InfoTip,
+  Input,
+  Modal,
+  Select,
+  useTopOverlayEscape,
+} from "@/components/ui";
 import { PublishRepoModal } from "@/features/repos/PublishRepoModal";
 import { RepoSwitchModal } from "@/features/repos/RepoSwitchModal";
 import { api } from "@/lib/ipc";
-import { cn, isTauriRuntime, parseBackendError, pickDirectory, uid } from "@/lib/utils";
+import {
+  cn,
+  hasRepoIssue,
+  isTauriRuntime,
+  parseBackendError,
+  pickDirectory,
+  uid,
+} from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { OpenTargetApp, ParentMergeSuggestion, ScannedRepo } from "@/types/models";
-
-function hasRepoIssue(r: ScannedRepo): boolean {
-  return (
-    r.identitySource === "missing" ||
-    r.identitySource === "local_override" ||
-    r.hasConflict ||
-    r.sshIdentityMismatch
-  );
-}
 
 export function ReposPage() {
   const { zh, t } = useI18n();
@@ -45,6 +52,7 @@ export function ReposPage() {
   const keys = useAppStore((s) => s.keys);
   const scanResult = useAppStore((s) => s.scanResult);
   const scanning = useAppStore((s) => s.scanningRepos);
+  const scanError = useAppStore((s) => s.scanError);
   const filter = useAppStore((s) => s.repoFilter);
   const setFilter = useAppStore((s) => s.setRepoFilter);
   const scanRepos = useAppStore((s) => s.scanRepos);
@@ -67,6 +75,10 @@ export function ReposPage() {
   } | null>(null);
   const openMenuElRef = useRef<HTMLDivElement>(null);
   const openMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastAutoScanKeyRef = useRef<string | null>(null);
+  const closeOpenMenu = useCallback(() => setOpenMenu(null), []);
+
+  useTopOverlayEscape(openMenu !== null, closeOpenMenu);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -80,20 +92,12 @@ export function ReposPage() {
       }
       setOpenMenu(null);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpenMenu(null);
-      }
-    };
     const onDismiss = () => setOpenMenu(null);
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("scroll", onDismiss, true);
     window.addEventListener("resize", onDismiss);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("scroll", onDismiss, true);
       window.removeEventListener("resize", onDismiss);
     };
@@ -132,12 +136,19 @@ export function ReposPage() {
     return p.toLowerCase();
   };
 
-  // Auto-scan when entering Repos page if roots exist and no scan result cached yet
+  const autoScanKey = `${settings.scanRoots.join("\0")}:${settings.scanMaxDepth}`;
+
+  // Auto-scan at most once per roots/depth configuration when no cached scan result or error exists
   useEffect(() => {
-    if (settings.scanRoots.length > 0 && !scanResult && !scanning) {
-      void scanRepos();
+    if (settings.scanRoots.length === 0) {
+      lastAutoScanKeyRef.current = null;
+      return;
     }
-  }, [settings.scanRoots.length, scanResult, scanning, scanRepos]);
+    if (scanResult || scanning || scanError) return;
+    if (lastAutoScanKeyRef.current === autoScanKey) return;
+    lastAutoScanKeyRef.current = autoScanKey;
+    void scanRepos();
+  }, [settings.scanRoots.length, autoScanKey, scanResult, scanning, scanError, scanRepos]);
 
   // Reset stale filters if a scan root, profile, or key was removed
   useEffect(() => {
@@ -159,13 +170,15 @@ export function ReposPage() {
       const picked = await pickDirectory(t.repos.rootsLabel);
       if (!picked) return;
       const normPicked = normalizeRootPath(picked);
-      setFilter({ mode: "all", rootDir: "" });
       if (settings.scanRoots.some((r) => normalizeRootPath(r) === normPicked)) {
+        setFilter({ mode: "all", rootDir: "" });
         void scanRepos();
         return;
       }
       const nextRoots = [...settings.scanRoots, picked];
-      await saveSettings({ ...settings, scanRoots: nextRoots });
+      const ok = await saveSettings({ scanRoots: nextRoots });
+      if (!ok) return;
+      setFilter({ mode: "all", rootDir: "" });
       void scanRepos({ roots: nextRoots });
     } catch (err) {
       addToast("error", parseBackendError(err).message);
@@ -174,16 +187,18 @@ export function ReposPage() {
 
   const handleRemoveRoot = async (root: string) => {
     const nextRoots = settings.scanRoots.filter((r) => r !== root);
+    const ok = await saveSettings({ scanRoots: nextRoots });
+    if (!ok) return;
     if (filter.rootDir && normalizeRootPath(filter.rootDir) === normalizeRootPath(root)) {
       setFilter({ rootDir: "" });
     }
-    await saveSettings({ ...settings, scanRoots: nextRoots });
     setSelected({});
     void scanRepos({ roots: nextRoots });
   };
 
   const handleDepthChange = async (depth: number) => {
-    await saveSettings({ ...settings, scanMaxDepth: depth });
+    const ok = await saveSettings({ scanMaxDepth: depth });
+    if (!ok) return;
     if (settings.scanRoots.length > 0) {
       void scanRepos({ maxDepth: depth });
     }
@@ -672,6 +687,22 @@ export function ReposPage() {
               <RefreshCw className="mx-auto mb-2 h-6 w-6 animate-spin text-blue-500" />
               {t.repos.scanning}
             </Card>
+          ) : scanError && repos.length === 0 ? (
+            <Card className="px-6 py-10 text-center space-y-3">
+              <AlertCircle className="mx-auto h-6 w-6 text-red-500" />
+              <div className="space-y-1">
+                <p className="text-[13px] font-medium text-foreground">
+                  {zh ? "扫描本地仓库失败" : "Failed to scan local repositories"}
+                </p>
+                <p className="mx-auto max-w-md text-[12px] text-muted-foreground break-words">
+                  {scanError}
+                </p>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => void scanRepos()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                {zh ? "重试扫描" : "Retry Scan"}
+              </Button>
+            </Card>
           ) : filtered.length === 0 ? (
             <Card className="px-6 py-12 text-center text-[12.5px] text-muted-foreground">
               {t.repos.emptyFiltered}
@@ -720,6 +751,7 @@ export function ReposPage() {
                         <input
                           type="checkbox"
                           className="mt-1 rounded accent-primary cursor-pointer"
+                          aria-label={zh ? `选择仓库 ${repo.name}` : `Select repository ${repo.name}`}
                           checked={isChecked}
                           onChange={(e) =>
                             setSelected((prev) => ({
@@ -730,6 +762,16 @@ export function ReposPage() {
                         />
                         <button
                           type="button"
+                          aria-expanded={isOpen}
+                          aria-label={
+                            isOpen
+                              ? zh
+                                ? `收起 ${repo.name} 详情`
+                                : `Collapse ${repo.name} details`
+                              : zh
+                                ? `展开 ${repo.name} 详情`
+                                : `Expand ${repo.name} details`
+                          }
                           onClick={() =>
                             setExpanded((prev) => ({ ...prev, [repo.path]: !prev[repo.path] }))
                           }

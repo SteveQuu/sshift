@@ -24,10 +24,11 @@ import {
   cn,
   copyToClipboard,
   formatRelativeTime,
+  hasRepoIssue,
   parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { Profile, ScannedRepo, ValidationIssue } from "@/types/models";
+import type { Profile, SshEndpoint, ValidationIssue } from "@/types/models";
 
 function shortenSshVersion(raw: string | null | undefined): string {
   if (!raw) return "—";
@@ -40,12 +41,28 @@ function shortenPath(raw: string): string {
   return parts[parts.length - 1] || raw;
 }
 
-function isRepoIssue(r: ScannedRepo): boolean {
+function isEndpointCommitted(
+  committedProfiles: Profile[],
+  profile: Profile,
+  ep: SshEndpoint,
+): boolean {
+  const cp = committedProfiles.find((p) => p.id === profile.id);
+  if (!cp || !cp.enabled || cp.routeStrategy !== profile.routeStrategy) return false;
+  const cep = cp.endpoints.find((e) => e.id === ep.id);
+  if (!cep) return false;
   return (
-    r.identitySource === "missing" ||
-    r.identitySource === "local_override" ||
-    r.hasConflict ||
-    r.sshIdentityMismatch
+    cep.hostname === ep.hostname &&
+    cep.port === ep.port &&
+    cep.user === ep.user &&
+    cep.keyPath === ep.keyPath &&
+    cep.isDefaultHost === ep.isDefaultHost &&
+    cep.identitiesOnly === ep.identitiesOnly &&
+    cep.useKeychain === ep.useKeychain &&
+    cep.addKeysToAgent === ep.addKeysToAgent &&
+    (cep.proxyJump ?? "") === (ep.proxyJump ?? "") &&
+    (cep.proxyCommand ?? "") === (ep.proxyCommand ?? "") &&
+    cep.aliases.length === ep.aliases.length &&
+    cep.aliases.every((a, i) => a === ep.aliases[i])
   );
 }
 
@@ -95,6 +112,9 @@ export function DashboardPage({
   const readOnlyTip = zh
     ? "当前处于只读模式，请先前往设置切换防串号模式"
     : "Read-only mode active; switch guard mode in Settings";
+  const uncommittedTestTip = zh
+    ? "该连接存在未生效的草稿变更，请先应用后再测试"
+    : "Apply pending draft changes before testing this endpoint";
 
   const enabledProfiles = draft.profiles.filter((p) => p.enabled);
   const hasEnabledCommitted = committed.profiles.some((p) => p.enabled);
@@ -105,7 +125,7 @@ export function DashboardPage({
     scanResult !== null &&
     (scanResult.scannedRoots.length > 0 || scannedRepos.length > 0);
   const repoIssueCount = useMemo(
-    () => scannedRepos.filter(isRepoIssue).length,
+    () => scannedRepos.filter(hasRepoIssue).length,
     [scannedRepos],
   );
 
@@ -140,7 +160,7 @@ export function DashboardPage({
 
   const resolveIssueAction = (
     issue: ValidationIssue,
-  ): { onClick: () => void; label: string } | null => {
+  ): { onClick: () => void; label: string; disabled?: boolean; disabledTip?: string } | null => {
     if (issue.code === "KEY_PERMISSION_UNSAFE") {
       return { onClick: () => setPage("keys"), label: zh ? "去修复" : "Fix in Keys" };
     }
@@ -156,7 +176,12 @@ export function DashboardPage({
     if (issue.profileId) {
       const target = draft.profiles.find((p) => p.id === issue.profileId);
       if (target) {
-        return { onClick: () => onEditProfile(target), label: zh ? "编辑账号" : "Edit" };
+        return {
+          onClick: () => onEditProfile(target),
+          label: zh ? "编辑账号" : "Edit",
+          disabled: isReadOnly,
+          disabledTip: readOnlyTip,
+        };
       }
       return { onClick: () => setPage("profiles"), label: zh ? "前往账号" : "Profiles" };
     }
@@ -240,6 +265,8 @@ export function DashboardPage({
       severity: issue.severity,
       message: zh ? issue.messageZh : issue.messageEn,
       actionLabel: act?.label,
+      disabled: act?.disabled,
+      disabledTip: act?.disabledTip,
       onClick: act?.onClick,
     });
   });
@@ -266,6 +293,8 @@ export function DashboardPage({
             ? `账号「${p.name}」（${res.targetHost}）连接测试失败：${res.summary}`
             : `SSH check failed for "${p.name}" (${res.targetHost}): ${res.summary}`,
           actionLabel: zh ? "检查账号" : "Edit",
+          disabled: isReadOnly,
+          disabledTip: readOnlyTip,
           onClick: () => onEditProfile(p),
         });
       }
@@ -682,6 +711,7 @@ export function DashboardPage({
                     )
                   : undefined;
                 const pubKeyText = keyMeta?.publicKeyText?.trim() || "";
+                const epCommitted = ep ? isEndpointCommitted(committed.profiles, p, ep) : false;
                 const isCopiedPub = copiedPubRow === rowKey;
 
                 return (
@@ -704,9 +734,10 @@ export function DashboardPage({
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
                           <button
                             type="button"
+                            disabled={isReadOnly}
                             onClick={() => onEditProfile(p)}
-                            title={zh ? "点击编辑账号档案" : "Click to edit profile"}
-                            className="text-[13.5px] font-medium text-foreground truncate max-w-[240px] text-left hover:underline underline-offset-2 cursor-pointer"
+                            title={isReadOnly ? readOnlyTip : zh ? "点击编辑账号档案" : "Click to edit profile"}
+                            className="text-[13.5px] font-medium text-foreground truncate max-w-[240px] text-left enabled:hover:underline underline-offset-2 enabled:cursor-pointer disabled:cursor-default"
                           >
                             {p.name}
                           </button>
@@ -854,13 +885,15 @@ export function DashboardPage({
                         <Button
                           variant="outline"
                           size="xs"
-                          disabled={busy || !targetHost || !p.enabled}
+                          disabled={busy || !targetHost || !p.enabled || !epCommitted}
                           title={
                             !p.enabled
                               ? zh
                                 ? "账号已停用，启用后可测试连接"
                                 : "Enable profile to test connection"
-                              : undefined
+                              : !epCommitted
+                                ? uncommittedTestTip
+                                : undefined
                           }
                           onClick={() => void testEndpoint(p.id, ep.id, targetHost)}
                         >

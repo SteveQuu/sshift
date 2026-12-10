@@ -1,6 +1,13 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
-import type { BackendError, MatchScope, PlatformKind, Profile, SshEndpoint } from "@/types/models";
+import type {
+  BackendError,
+  MatchScope,
+  PlatformKind,
+  Profile,
+  ScannedRepo,
+  SshEndpoint,
+} from "@/types/models";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -8,6 +15,34 @@ export function cn(...inputs: ClassValue[]) {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function hasRepoIssue(repo: ScannedRepo): boolean {
+  return (
+    repo.identitySource === "missing" ||
+    repo.identitySource === "local_override" ||
+    repo.hasConflict ||
+    repo.sshIdentityMismatch
+  );
+}
+
+export function quotePosixShellArg(value: string): string {
+  if (!value) return "''";
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function quotePosixKeyPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith("~/")) {
+    return `~/${quotePosixShellArg(trimmed.slice(2))}`;
+  }
+  return quotePosixShellArg(trimmed);
+}
+
+export function buildSshCommandPreview(keyPath: string, port?: number | null): string {
+  if (!keyPath.trim()) return "";
+  return `ssh -i ${quotePosixKeyPath(keyPath)}${port && port !== 22 ? ` -p ${port}` : ""} -o IdentitiesOnly=yes`;
 }
 
 export const PROFILE_COLORS = [
@@ -145,13 +180,14 @@ function endpointMergeSignature(ep: SshEndpoint): string {
   const host = ep.hostname.trim().toLowerCase();
   const port = ep.port || 22;
   const user = (ep.user.trim() || "git").toLowerCase();
-  const keyStem = (
-    ep.keyPath.trim().split(/[\\/]/).pop() ||
-    ep.keyId.trim()
-  ).toLowerCase();
+  const normalizedKeyPath = ep.keyPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/");
+  const keyRef = (normalizedKeyPath || ep.keyId.trim()).toLowerCase();
   const jump = (ep.proxyJump ?? "").trim().toLowerCase();
   const proxy = (ep.proxyCommand ?? "").trim();
-  return `${host}|${port}|${user}|${keyStem}|${jump}|${proxy}`;
+  return `${host}|${port}|${user}|${keyRef}|${jump}|${proxy}`;
 }
 
 /** Count how many redundant endpoints in a profile can be merged losslessly into another endpoint. */
@@ -253,7 +289,7 @@ export function mergeDuplicateEndpoints(profile: Profile): {
   for (const sc of remappedScopes) {
     const vals = [...sc.values].map((v) => v.trim()).sort().join(",");
     const protos = [...sc.protocols].sort().join(",");
-    const sSig = `${sc.endpointId ?? "*"}|${sc.kind}|${vals}|${protos}|${sc.enabled}`;
+    const sSig = `${sc.endpointId ?? "*"}|${sc.kind}|${vals}|${protos}|${Boolean(sc.caseInsensitiveVariants)}|${Boolean(sc.autoRewriteUrl)}|${sc.enabled}`;
     if (scopeSigs.has(sSig)) continue;
     scopeSigs.add(sSig);
     uniqueScopes.push(sc);
@@ -377,9 +413,9 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
+      const copied = document.execCommand("copy");
       document.body.removeChild(ta);
-      return true;
+      return Boolean(copied);
     } catch {
       return false;
     }

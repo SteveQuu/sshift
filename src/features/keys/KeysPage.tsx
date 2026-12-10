@@ -47,6 +47,7 @@ export function KeysPage({
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const refreshKeys = useAppStore((s) => s.refreshKeys);
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
   const scanResult = useAppStore((s) => s.scanResult);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
@@ -124,8 +125,8 @@ export function KeysPage({
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
-    ? "当前处于只读模式，请先在总览或设置页切换防串号模式"
-    : "Read-only mode active; switch guard mode first";
+    ? "当前处于只读模式，请先前往设置页切换防串号模式"
+    : "Read-only mode active; switch guard mode in Settings";
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fixingId, setFixingId] = useState<string | null>(null);
@@ -186,7 +187,7 @@ export function KeysPage({
     setFixingId(k.id);
     try {
       await api.fixKeyPermissions(k.id);
-      await refreshKeys();
+      await loadBootstrap({ preserveDraft: true });
       addToast(
         "success",
         zh ? `已修复 ${k.filename} 权限` : `Fixed permissions on ${k.filename}`,

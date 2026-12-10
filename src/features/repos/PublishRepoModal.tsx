@@ -15,17 +15,20 @@ import {
 import { Badge, Button, InfoTip, Input, Label, Modal, Select } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
+  buildSshCommandPreview,
   cn,
   copyToClipboard,
   openExternalUrl,
   parseBackendError,
   pickDirectory,
+  quotePosixShellArg,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type {
   CloneUrlPreview,
   LocalDirStatus,
   PlatformKind,
+  Profile,
   PublishRepoResult,
   SshEndpoint,
 } from "@/types/models";
@@ -56,20 +59,21 @@ function newRepoUrlForPlatform(platform: PlatformKind | undefined, hostname: str
   return null;
 }
 
-function formatKeyArgForShell(rawPath: string): string {
-  const key = rawPath.trim().replace(/^"|"$/g, "").replace(/\\/g, "/");
-  if (!key.includes(" ")) return key;
-  if (key.startsWith("~/")) return `~/"${key.slice(2)}"`;
-  return `"${key}"`;
-}
-
-function buildSshCommandOverride(ep: SshEndpoint | undefined): string | null {
-  if (!ep) return null;
-  const key = ep.keyPath.trim();
-  if (!key) return null;
-  const parts = [`ssh -i ${formatKeyArgForShell(key)} -o IdentitiesOnly=yes`];
-  if (ep.port && ep.port !== 22) parts.push(`-p ${ep.port}`);
-  return parts.join(" ");
+function computeDefaultKeepOriginalUrl(
+  profile: Profile | undefined,
+  ep: SshEndpoint | undefined,
+): boolean {
+  return Boolean(
+    profile?.routeStrategy === "ssh_command" ||
+      ep?.isDefaultHost ||
+      (ep &&
+        profile?.scopes.some(
+          (s) =>
+            s.enabled &&
+            s.autoRewriteUrl &&
+            (s.endpointId === null || s.endpointId === ep.id),
+        )),
+  );
 }
 
 function keyBasename(path: string): string {
@@ -81,7 +85,6 @@ function keyBasename(path: string): string {
 export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const { zh, t } = useI18n();
   const committed = useAppStore((s) => s.committedConfig);
-  const draft = useAppStore((s) => s.draftConfig);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
   const saveSettings = useAppStore((s) => s.saveSettings);
@@ -90,9 +93,9 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
   const isReadOnly = committed.protectionMode === "read_only";
   const profiles = useMemo(() => {
-    const enabled = draft.profiles.filter((p) => p.enabled);
-    return enabled.length > 0 ? enabled : draft.profiles;
-  }, [draft.profiles]);
+    const enabled = committed.profiles.filter((p) => p.enabled);
+    return enabled.length > 0 ? enabled : committed.profiles;
+  }, [committed.profiles]);
 
   const [dirPath, setDirPath] = useState("");
   const [dirStatus, setDirStatus] = useState<LocalDirStatus | null>(null);
@@ -105,6 +108,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const [preferredAlias, setPreferredAlias] = useState("");
   const [keepOriginalUrl, setKeepOriginalUrl] = useState(false);
   const [preview, setPreview] = useState<CloneUrlPreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   const [branch, setBranch] = useState("main");
   const [branchManual, setBranchManual] = useState(false);
@@ -125,6 +129,14 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
   const dirSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
+  const branchManualRef = useRef(branchManual);
+  branchManualRef.current = branchManual;
+  const rawUrlRef = useRef(rawUrl);
+  rawUrlRef.current = rawUrl;
+  const profileManualRef = useRef(profileManual);
+  profileManualRef.current = profileManual;
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
   const logRef = useRef<HTMLPreElement | null>(null);
 
   const selectedProfile = profiles.find((p) => p.id === profileId) ?? profiles[0];
@@ -166,12 +178,16 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    dirSeqRef.current++;
+    previewSeqRef.current++;
     setDirPath("");
     setDirStatus(null);
+    setInspectingDir(false);
     setRawUrl("");
     setProfileManual(false);
     setKeepOriginalUrl(false);
     setPreview(null);
+    setPreviewing(false);
     setBranch("main");
     setBranchManual(false);
     setCommitMessage("feat: initial commit");
@@ -190,17 +206,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     setProfileId(first?.id ?? "");
     const ep = first?.endpoints[0];
     setEndpointId(ep?.id ?? "");
-    const preferOrig = Boolean(
-      first?.routeStrategy === "ssh_command" ||
-        ep?.isDefaultHost ||
-        (ep &&
-          first?.scopes.some(
-            (s) =>
-              s.enabled &&
-              s.autoRewriteUrl &&
-              (s.endpointId === null || s.endpointId === ep.id),
-          )),
-    );
+    const preferOrig = computeDefaultKeepOriginalUrl(first, ep);
     setKeepOriginalUrl(preferOrig);
     setPreferredAlias(
       preferOrig
@@ -240,9 +246,9 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
   // Debounced local directory inspection
   useEffect(() => {
-    if (!open) return;
     const trimmed = dirPath.trim();
-    if (!trimmed) {
+    if (!open || !trimmed) {
+      dirSeqRef.current++;
       setDirStatus(null);
       setInspectingDir(false);
       return;
@@ -256,11 +262,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
           if (seq !== dirSeqRef.current) return;
           setDirStatus(st);
           setReplaceOrigin(false);
-          if (!branchManual && st.currentBranch) {
+          if (!branchManualRef.current && st.currentBranch) {
             setBranch(st.currentBranch);
           }
-          if (!rawUrl.trim() && st.originUrl) {
-            setRawUrl(st.originUrl);
+          if (!rawUrlRef.current.trim() && st.originUrl) {
+            const detectedOrigin = st.originUrl;
+            setRawUrl((curr) => (curr.trim() ? curr : detectedOrigin));
           }
         })
         .catch(() => {
@@ -270,33 +277,42 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
           if (seq === dirSeqRef.current) setInspectingDir(false);
         });
     }, 160);
-    return () => window.clearTimeout(timer);
+    return () => {
+      dirSeqRef.current++;
+      window.clearTimeout(timer);
+    };
   }, [open, dirPath]);
+
+  const manualProfileId = profileManual ? selectedProfile?.id : undefined;
+  const manualEndpointId = profileManual ? selectedEp?.id : undefined;
+  const manualPreferredAlias = profileManual ? preferredAlias : undefined;
 
   // Debounced remote URL analysis reusing `previewSmartClone`
   useEffect(() => {
-    if (!open) return;
     const trimmed = rawUrl.trim();
-    if (!trimmed) {
+    if (!open || !trimmed) {
+      previewSeqRef.current++;
       setPreview(null);
+      setPreviewing(false);
       return;
     }
     const seq = ++previewSeqRef.current;
+    setPreviewing(true);
     const timer = window.setTimeout(() => {
       void api
         .previewSmartClone({
           rawUrl: trimmed,
-          profileId: profileManual ? selectedProfile?.id : undefined,
-          endpointId: profileManual ? selectedEp?.id : undefined,
-          preferredAlias: profileManual ? preferredAlias : undefined,
+          profileId: manualProfileId,
+          endpointId: manualEndpointId,
+          preferredAlias: manualPreferredAlias,
           preferSshScheme: false,
-          draftConfig: draft,
+          draftConfig: committed,
         })
         .then((pv) => {
           if (seq !== previewSeqRef.current) return;
           setPreview(pv);
-          if (!profileManual && pv.suggestedProfileId) {
-            const matched = profiles.find((p) => p.id === pv.suggestedProfileId);
+          if (!profileManualRef.current && pv.suggestedProfileId) {
+            const matched = profilesRef.current.find((p) => p.id === pv.suggestedProfileId);
             if (matched) {
               setProfileId(matched.id);
               const matchedEp =
@@ -310,20 +326,11 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 }) ?? matched.endpoints[0];
               if (matchedEp) {
                 setEndpointId(matchedEp.id);
-                const autoAlias =
-                  matched.routeStrategy === "ssh_command" || matchedEp.isDefaultHost
-                    ? matchedEp.hostname.trim()
-                    : matchedEp.aliases.find((a) => a.trim())?.trim() || matchedEp.hostname.trim();
+                const autoKeep = computeDefaultKeepOriginalUrl(matched, matchedEp);
+                const autoAlias = autoKeep
+                  ? matchedEp.hostname.trim()
+                  : matchedEp.aliases.find((a) => a.trim())?.trim() || matchedEp.hostname.trim();
                 setPreferredAlias(autoAlias);
-                const autoKeep =
-                  matched.routeStrategy === "ssh_command" ||
-                  matchedEp.isDefaultHost ||
-                  matched.scopes.some(
-                    (s) =>
-                      s.enabled &&
-                      s.autoRewriteUrl &&
-                      (s.endpointId === null || s.endpointId === matchedEp.id),
-                  );
                 setKeepOriginalUrl(autoKeep);
               }
             }
@@ -331,11 +338,20 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
         })
         .catch(() => {
           if (seq === previewSeqRef.current) setPreview(null);
+        })
+        .finally(() => {
+          if (seq === previewSeqRef.current) setPreviewing(false);
         });
     }, 130);
-    return () => window.clearTimeout(timer);
-  }, [open, rawUrl, profileManual, selectedProfile?.id, selectedEp?.id, preferredAlias, draft]);
+    return () => {
+      previewSeqRef.current++;
+      window.clearTimeout(timer);
+    };
+  }, [open, rawUrl, manualProfileId, manualEndpointId, manualPreferredAlias, committed]);
 
+  const previewFresh = Boolean(
+    !previewing && preview && preview.rawUrl.trim() === rawUrl.trim(),
+  );
   const isHttpRemote = /^https?:\/\//i.test(rawUrl.trim());
   const finalRemoteUrl = useMemo(() => {
     const trimmed = rawUrl.trim();
@@ -343,8 +359,15 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     if (isHttpRemote || keepOriginalUrl || selectedProfile?.routeStrategy === "ssh_command") {
       return trimmed;
     }
-    return preview?.rewrittenUrl?.trim() || trimmed;
-  }, [rawUrl, isHttpRemote, keepOriginalUrl, selectedProfile?.routeStrategy, preview?.rewrittenUrl]);
+    return previewFresh && preview?.rewrittenUrl?.trim() ? preview.rewrittenUrl.trim() : trimmed;
+  }, [
+    rawUrl,
+    isHttpRemote,
+    keepOriginalUrl,
+    selectedProfile?.routeStrategy,
+    previewFresh,
+    preview?.rewrittenUrl,
+  ]);
 
   const usingDistinctAlias = useMemo(() => {
     if (!selectedEp || !finalRemoteUrl || isHttpRemote) return false;
@@ -359,17 +382,18 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     );
   }, [selectedEp, finalRemoteUrl, isHttpRemote]);
 
-  // Pass temporary `core.sshCommand` on push whenever SSH would otherwise fall onto another account's default host key
-  const sshCommandOverride = useMemo(() => {
-    if (isHttpRemote || !selectedProfile || !selectedEp) return null;
-    if (selectedProfile.routeStrategy === "ssh_command") {
-      return buildSshCommandOverride(selectedEp);
-    }
-    if (!usingDistinctAlias && !selectedEp.isDefaultHost && !hasAutoRewriteForEp) {
-      return buildSshCommandOverride(selectedEp);
-    }
-    return null;
+  // Request backend `core.sshCommand` on push whenever SSH would otherwise fall onto another account's default host key
+  const useSshCommand = useMemo(() => {
+    if (isHttpRemote || !selectedProfile || !selectedEp?.keyPath.trim()) return false;
+    if (selectedProfile.routeStrategy === "ssh_command") return true;
+    if (!usingDistinctAlias && !selectedEp.isDefaultHost && !hasAutoRewriteForEp) return true;
+    return false;
   }, [isHttpRemote, selectedProfile, selectedEp, usingDistinctAlias, hasAutoRewriteForEp]);
+
+  const sshCommandPreview = useMemo(() => {
+    if (!useSshCommand || !selectedEp?.keyPath.trim()) return null;
+    return buildSshCommandPreview(selectedEp.keyPath, selectedEp.port);
+  }, [useSshCommand, selectedEp]);
 
   const originDiffers = Boolean(
     dirStatus?.hasOrigin &&
@@ -389,35 +413,39 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     const dir = dirPath.trim() || "/path/to/project";
     const url = finalRemoteUrl || "git@github.com:alice/my-project.git";
     const br = branch.trim() || "main";
-    const msg = commitMessage.trim().replace(/"/g, '\\"') || "feat: initial commit";
-    const lines = [`cd "${dir}"`];
+    const msg = commitMessage.trim() || "feat: initial commit";
+    const lines = [`cd ${quotePosixShellArg(dir)}`];
     if (!dirStatus?.isGitRepo) {
-      lines.push(`git init -b ${br}`);
+      lines.push(`git init -b ${quotePosixShellArg(br)}`);
     }
     if (dirStatus?.hasOrigin) {
-      if (originDiffers) lines.push(`git remote set-url origin ${url}`);
+      if (originDiffers) lines.push(`git remote set-url origin ${quotePosixShellArg(url)}`);
     } else {
-      lines.push(`git remote add origin ${url}`);
+      lines.push(`git remote add origin ${quotePosixShellArg(url)}`);
     }
     if (!bindOnly) {
       if (willCommit) {
         lines.push("git add -A");
-        lines.push(`git commit -m "${msg}"`);
+        lines.push(`git commit -m ${quotePosixShellArg(msg)}`);
       }
-      if (sshCommandOverride) {
-        lines.push(`git -c core.sshCommand="${sshCommandOverride}" push -u origin ${br}`);
+      if (sshCommandPreview) {
+        lines.push(
+          `git -c ${quotePosixShellArg(`core.sshCommand=${sshCommandPreview}`)} push -u origin ${quotePosixShellArg(br)}`,
+        );
       } else {
-        lines.push(`git push -u origin ${br}`);
+        lines.push(`git push -u origin ${quotePosixShellArg(br)}`);
       }
     }
     return lines.join("\n");
-  }, [dirPath, finalRemoteUrl, branch, commitMessage, dirStatus, originDiffers, bindOnly, willCommit, sshCommandOverride]);
+  }, [dirPath, finalRemoteUrl, branch, commitMessage, dirStatus, originDiffers, bindOnly, willCommit, sshCommandPreview]);
 
   const canSubmit = Boolean(
     !isReadOnly &&
       !running &&
       !inspectingDir &&
       dirStatus?.isDir &&
+      previewFresh &&
+      preview?.valid &&
       finalRemoteUrl &&
       selectedProfile &&
       branch.trim() &&
@@ -478,13 +506,14 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
         dirPath: dirPath.trim(),
         remoteUrl: finalRemoteUrl,
         profileId: selectedProfile.id,
+        endpointId: selectedEp?.id ?? null,
         branch: branch.trim(),
         commitMessage: commitMessage.trim(),
         bindOnly,
         createCommit,
         replaceOrigin,
         writeLocalIdentityIfUnmatched: writeLocalFallback,
-        sshCommandOverride,
+        useSshCommand,
       });
       setResult(res);
       setPercent(100);
@@ -517,7 +546,8 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     setAddingRoot(true);
     try {
       const nextRoots = [...settings.scanRoots, parentDirOfResult];
-      await saveSettings({ ...settings, scanRoots: nextRoots });
+      const ok = await saveSettings({ scanRoots: nextRoots }, { silentToast: true });
+      if (!ok) return;
       void scanRepos({ roots: nextRoots });
       addToast(
         "success",
@@ -673,19 +703,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
               setProfileId(e.target.value);
               const ep = next?.endpoints[0];
               setEndpointId(ep?.id ?? "");
-              setPreferredAlias(ep?.aliases[0]?.trim() || ep?.hostname.trim() || "");
-              setKeepOriginalUrl(
-                Boolean(
-                  next?.routeStrategy === "ssh_command" ||
-                    ep?.isDefaultHost ||
-                    (ep &&
-                      next?.scopes.some(
-                        (s) =>
-                          s.enabled &&
-                          s.autoRewriteUrl &&
-                          (s.endpointId === null || s.endpointId === ep.id),
-                      )),
-                ),
+              const preferOrig = computeDefaultKeepOriginalUrl(next, ep);
+              setKeepOriginalUrl(preferOrig);
+              setPreferredAlias(
+                preferOrig
+                  ? ep?.hostname.trim() || ""
+                  : ep?.aliases.find((a) => a.trim())?.trim() || ep?.hostname.trim() || "",
               );
             }}
           >
@@ -695,6 +718,35 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
               </option>
             ))}
           </Select>
+          {selectedProfile && selectedProfile.endpoints.length > 1 && (
+            <div className="space-y-1 pt-0.5">
+              <Label className="text-[11.5px]">{t.repos.targetEndpoint}</Label>
+              <Select
+                className="font-mono"
+                value={selectedEp?.id ?? ""}
+                disabled={running}
+                onChange={(e) => {
+                  const ep = selectedProfile.endpoints.find((x) => x.id === e.target.value);
+                  setProfileManual(true);
+                  setEndpointId(e.target.value);
+                  const preferOrig = computeDefaultKeepOriginalUrl(selectedProfile, ep);
+                  setKeepOriginalUrl(preferOrig);
+                  setPreferredAlias(
+                    preferOrig
+                      ? ep?.hostname.trim() || ""
+                      : ep?.aliases.find((a) => a.trim())?.trim() || ep?.hostname.trim() || "",
+                  );
+                }}
+              >
+                {selectedProfile.endpoints.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.hostname}
+                    {ep.port !== 22 ? `:${ep.port}` : ""}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
           {selectedProfile && selectedEp && (
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground px-0.5">
               <span className="inline-flex items-center gap-1.5">
@@ -745,7 +797,11 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
             }}
             placeholder="git@github.com:alice/my-project.git"
           />
-          {finalRemoteUrl && finalRemoteUrl !== rawUrl.trim() ? (
+          {rawUrl.trim().length > 4 && previewFresh && preview && !preview.valid ? (
+            <p className="text-[11px] text-red-600 dark:text-red-400 px-0.5">
+              {t.clone.invalidUrl}
+            </p>
+          ) : finalRemoteUrl && finalRemoteUrl !== rawUrl.trim() ? (
             <p className="font-mono text-[10.5px] text-muted-foreground break-all px-0.5">
               {zh ? "将使用别名地址：" : "Using alias URL: "}
               <span className="text-foreground/90">{finalRemoteUrl}</span>
@@ -818,14 +874,14 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 <ChevronRight className="h-3.5 w-3.5" />
               )}
               <span>{zh ? "高级选项与命令预览" : "Advanced & commands"}</span>
-              {(bindOnly || writeLocalFallback || sshCommandOverride) && (
+              {(bindOnly || writeLocalFallback || useSshCommand) && (
                 <span className="h-1.5 w-1.5 rounded-full bg-primary" />
               )}
             </button>
             <div className="flex items-center gap-2.5 text-[10.5px] text-muted-foreground">
               {!isHttpRemote && selectedEp && (
                 <span className="hidden sm:inline font-mono">
-                  {selectedProfile?.routeStrategy === "ssh_command" || sshCommandOverride
+                  {selectedProfile?.routeStrategy === "ssh_command" || useSshCommand
                     ? zh
                       ? "指定私钥推送"
                       : "Pinned key"

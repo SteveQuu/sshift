@@ -1,12 +1,15 @@
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 
-use crate::core::generator::PathContext;
+use crate::core::generator::{contains_control_chars, contains_private_key_header, PathContext};
 use crate::core::parser::{contract_tilde, expand_tilde};
 use crate::error::{AppError, AppResult};
 use crate::infra::perm_fixer::{
@@ -20,9 +23,27 @@ use crate::models::{
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn augmented_macos_path() -> OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"))
+}
+
 fn std_cmd(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", augmented_macos_path());
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -32,8 +53,12 @@ fn std_cmd(program: &str) -> Command {
 }
 
 fn tokio_cmd(program: &str) -> TokioCommand {
-    #[allow(unused_mut)]
     let mut cmd = TokioCommand::new(program);
+    cmd.kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", augmented_macos_path());
+    }
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -51,24 +76,26 @@ fn resolve_bin(override_path: &Option<String>, default_name: &str) -> String {
 }
 
 fn locate_executable(bin: &str) -> Option<String> {
-    let p = Path::new(bin);
-    if p.is_absolute() && p.exists() {
-        return Some(p.to_string_lossy().to_string());
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || contains_control_chars(trimmed) {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return p.is_file().then(|| p.to_string_lossy().to_string());
     }
     #[cfg(target_os = "windows")]
-    let finder = "where";
+    let out = std_cmd("where").arg(trimmed).output().ok()?;
     #[cfg(not(target_os = "windows"))]
-    let finder = "which";
+    let out = std_cmd("which").arg("--").arg(trimmed).output().ok()?;
 
-    let out = std_cmd(finder).arg(bin).output().ok()?;
     if !out.status.success() {
         return None;
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .next()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty() && Path::new(s).is_file())
 }
 
 pub fn parse_git_version(raw: &str) -> Option<(String, bool)> {
@@ -90,18 +117,14 @@ pub fn parse_git_version(raw: &str) -> Option<(String, bool)> {
     None
 }
 
-pub fn probe_environment(paths: &PathContext, tool_paths: &ToolPaths) -> EnvironmentHealth {
+fn probe_git_version_only(tool_paths: &ToolPaths) -> (bool, Option<String>, bool) {
     let git_bin = resolve_bin(&tool_paths.git, "git");
-    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
-    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
-    let add_bin = resolve_bin(&tool_paths.ssh_add, "ssh-add");
-
     #[cfg(target_os = "windows")]
     let null_dev = "NUL";
     #[cfg(not(target_os = "windows"))]
     let null_dev = "/dev/null";
 
-    let (git_available, git_version, git_version_supported) = match std_cmd(&git_bin)
+    match std_cmd(&git_bin)
         .arg("--version")
         .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -115,7 +138,39 @@ pub fn probe_environment(paths: &PathContext, tool_paths: &ToolPaths) -> Environ
             }
         }
         _ => (false, None, false),
-    };
+    }
+}
+
+/// Lightweight Git-version probe used during `preview_apply` and `apply_changes` to avoid
+/// spawning `ssh -V`, `ssh-add -l`, and executable lookup subprocesses on every preview.
+pub fn probe_git_health(paths: &PathContext, tool_paths: &ToolPaths) -> EnvironmentHealth {
+    let (git_available, git_version, git_version_supported) = probe_git_version_only(tool_paths);
+    EnvironmentHealth {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        home_dir: paths.home_dir.to_string_lossy().to_string(),
+        ssh_dir: paths.ssh_dir.to_string_lossy().to_string(),
+        git_available,
+        git_version,
+        git_version_supported,
+        git_path: None,
+        ssh_available: true,
+        ssh_version: None,
+        ssh_path: None,
+        ssh_keygen_available: true,
+        ssh_agent_available: false,
+        ssh_dir_permission_ok: true,
+        ssh_dir_permission_mode: String::new(),
+    }
+}
+
+pub fn probe_environment(paths: &PathContext, tool_paths: &ToolPaths) -> EnvironmentHealth {
+    let git_bin = resolve_bin(&tool_paths.git, "git");
+    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
+    let add_bin = resolve_bin(&tool_paths.ssh_add, "ssh-add");
+
+    let (git_available, git_version, git_version_supported) = probe_git_version_only(tool_paths);
 
     let (ssh_available, ssh_version) = match std_cmd(&ssh_bin).arg("-V").output() {
         Ok(out) => {
@@ -240,13 +295,38 @@ fn is_non_key_filename(name: &str) -> bool {
         || lower.ends_with("-cert.pub")
 }
 
+type PassphraseCacheKey = (PathBuf, u128, u64);
+
+fn passphrase_cache() -> &'static Mutex<HashMap<PassphraseCacheKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<PassphraseCacheKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Checks if a private key requires a passphrase without ever reading key bytes into Rust.
 fn probe_key_has_passphrase(keygen_bin: &str, key_path: &Path) -> Option<bool> {
+    let cache_key = fs::metadata(key_path).ok().and_then(|meta| {
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((key_path.to_path_buf(), mtime_nanos, meta.len()))
+    });
+    if let Some(ref key) = cache_key {
+        if let Ok(guard) = passphrase_cache().lock() {
+            if let Some(&cached) = guard.get(key) {
+                return Some(cached);
+            }
+        }
+    }
+
     let status = std_cmd(keygen_bin)
         .args(["-y", "-P", "", "-f"])
         .arg(key_path)
         .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("DISPLAY", "")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -254,7 +334,35 @@ fn probe_key_has_passphrase(keygen_bin: &str, key_path: &Path) -> Option<bool> {
         .ok()?;
     // Exit 0 means unlocked with empty passphrase -> no passphrase.
     // Non-zero means encrypted with passphrase (or invalid format).
-    Some(!status.success())
+    let has_pass = !status.success();
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = passphrase_cache().lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(key, has_pass);
+        }
+    }
+    Some(has_pass)
+}
+
+fn key_lookup_name(name: &str) -> String {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn strip_pub_suffix(name: &str) -> &str {
+    name.len()
+        .checked_sub(4)
+        .and_then(|split| {
+            name.get(split..)
+                .filter(|tail| tail.eq_ignore_ascii_case(".pub"))
+                .map(|_| &name[..split])
+        })
+        .unwrap_or(name)
 }
 
 fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<String, Vec<KeyReference>> {
@@ -290,13 +398,36 @@ fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<Str
             } else {
                 format!("{} → {}", alias_list.join(", "), host_with_port)
             };
-            map.entry(normalized_name).or_default().push(KeyReference {
-                profile_id: profile.id.clone(),
-                profile_name: profile.name.clone(),
-                profile_color: profile.color.clone(),
-                endpoint_id: ep.id.clone(),
-                endpoint_label,
-            });
+            map.entry(key_lookup_name(&normalized_name))
+                .or_default()
+                .push(KeyReference {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    profile_color: profile.color.clone(),
+                    endpoint_id: ep.id.clone(),
+                    endpoint_label,
+                });
+        }
+
+        if let Some(ref raw_signing) = profile.signing_key_path {
+            let trimmed = raw_signing.trim();
+            if !trimmed.is_empty() {
+                let p = expand_tilde(trimmed, home_dir);
+                if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                    let base = strip_pub_suffix(&fname);
+                    if !base.is_empty() {
+                        map.entry(key_lookup_name(base))
+                            .or_default()
+                            .push(KeyReference {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                profile_color: profile.color.clone(),
+                                endpoint_id: format!("{}:signing", profile.id),
+                                endpoint_label: "Commit signing key".to_string(),
+                            });
+                    }
+                }
+            }
         }
     }
     map
@@ -320,12 +451,19 @@ pub fn scan_ssh_keys(
 
     for entry in fs::read_dir(&paths.ssh_dir)? {
         let entry = entry?;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let path = entry.path();
-        let meta = match entry.metadata() {
+        let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
         };
-        if !meta.is_file() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -349,25 +487,32 @@ pub fn scan_ssh_keys(
     let mut keys = Vec::new();
     for (name, (priv_opt, pub_opt)) in base_names {
         let has_private = priv_opt.is_some();
+        let lookup = key_lookup_name(&name);
         let likely_key_name = name.starts_with("id_")
             || name.ends_with(".pem")
             || name.ends_with(".key")
             || name.contains("ed25519")
             || name.contains("rsa")
             || name.contains("ecdsa")
-            || refs_map.contains_key(&name);
+            || refs_map.contains_key(&lookup);
 
         // Only inspect .pub-less files if they look like a key or pass `ssh-keygen -lf`
         if pub_opt.is_none() && !likely_key_name {
             continue;
         }
 
-        // Read ONLY `.pub` text, NEVER private key bytes!
+        // Read ONLY regular non-symlink `.pub` text, refusing any file with a private key header.
         let public_key_text = pub_opt
             .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|p| {
+                let m = fs::symlink_metadata(p).ok()?;
+                if m.file_type().is_symlink() || !m.is_file() || m.len() > 65_536 {
+                    return None;
+                }
+                fs::read_to_string(p).ok()
+            })
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && !contains_private_key_header(s));
 
         let fingerprint_target = pub_opt.as_ref().or(priv_opt.as_ref());
         let (mut bits, mut fingerprint_sha256, mut algorithm, mut comment) =
@@ -379,6 +524,8 @@ pub fn scan_ssh_keys(
                 .arg(target)
                 .args(["-E", "sha256"])
                 .env("SSH_ASKPASS_REQUIRE", "never")
+                .env_remove("DISPLAY")
+                .env_remove("SSH_ASKPASS")
                 .stdin(Stdio::null())
                 .output()
             {
@@ -412,7 +559,7 @@ pub fn scan_ssh_keys(
         }
 
         // Skip unrecognized non-key files that have neither a valid `.pub` nor fingerprint
-        if pub_opt.is_none() && fingerprint_sha256.is_none() && !refs_map.contains_key(&name) {
+        if pub_opt.is_none() && fingerprint_sha256.is_none() && !refs_map.contains_key(&lookup) {
             continue;
         }
 
@@ -441,7 +588,7 @@ pub fn scan_ssh_keys(
             .and_then(|m| m.modified().ok())
             .map(|st| DateTime::<Utc>::from(st).to_rfc3339());
 
-        let referenced_by = refs_map.get(&name).cloned().unwrap_or_default();
+        let referenced_by = refs_map.get(&lookup).cloned().unwrap_or_default();
 
         keys.push(SshKeyMeta {
             id: name.clone(),
@@ -564,6 +711,8 @@ pub fn generate_ssh_key(
         add_cmd
             .arg(&target_path)
             .env("SSH_ASKPASS_REQUIRE", "never")
+            .env_remove("DISPLAY")
+            .env_remove("SSH_ASKPASS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -590,7 +739,7 @@ pub fn delete_ssh_key_to_trash(
     }
 
     let refs = build_key_references(config, &paths.home_dir);
-    if let Some(list) = refs.get(&filename) {
+    if let Some(list) = refs.get(&key_lookup_name(&filename)) {
         if !list.is_empty() {
             let names: Vec<String> = list
                 .iter()
@@ -739,10 +888,36 @@ pub async fn test_ssh_connection(
     endpoint_id: String,
     target_host: String,
     ssh_config_override: Option<&Path>,
+    read_only: bool,
 ) -> SshTestResult {
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
     let start = Instant::now();
     let tested_at = Utc::now().to_rfc3339();
+    let trimmed_host = target_host.trim();
+    if trimmed_host.is_empty()
+        || trimmed_host.starts_with('-')
+        || trimmed_host.chars().any(char::is_whitespace)
+        || contains_control_chars(trimmed_host)
+    {
+        return SshTestResult {
+            endpoint_id,
+            profile_id,
+            target_host,
+            success: false,
+            authenticated_user: None,
+            exit_code: None,
+            latency_ms: 0,
+            summary: "Invalid SSH target host".to_string(),
+            raw_output: "Refusing SSH test for empty, whitespace, or option-like host".to_string(),
+            tested_at,
+        };
+    }
+
+    let host_key_opt = if read_only {
+        "StrictHostKeyChecking=yes"
+    } else {
+        "StrictHostKeyChecking=accept-new"
+    };
 
     let mut cmd = tokio_cmd(&ssh_bin);
     cmd.args([
@@ -752,7 +927,7 @@ pub async fn test_ssh_connection(
         "-o",
         "ConnectTimeout=8",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        host_key_opt,
         "-o",
         "NumberOfPasswordPrompts=0",
     ]);
@@ -761,8 +936,11 @@ pub async fn test_ssh_connection(
             cmd.arg("-F").arg(cfg_path);
         }
     }
-    cmd.arg(&target_host)
+    cmd.arg("--")
+        .arg(trimmed_host)
         .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -827,6 +1005,7 @@ pub async fn test_ssh_connection(
 /// WITHOUT reading private key bytes and WITHOUT saving `~/.ssh/config` first.
 /// Uses `-F none` so existing `Host github.com` entries in `~/.ssh/config` can never cause a
 /// false-positive fallback to another account's key.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_ssh_identity(
     paths: &PathContext,
     tool_paths: &ToolPaths,
@@ -836,18 +1015,23 @@ pub async fn probe_ssh_identity(
     key_path: &str,
     proxy_jump: Option<&str>,
     proxy_command: Option<&str>,
+    read_only: bool,
 ) -> AppResult<SshTestResult> {
     let hn = hostname.trim();
     let usr = if user.trim().is_empty() { "git" } else { user.trim() };
     let kp = key_path.trim();
 
-    if hn.is_empty() || hn.starts_with('-') || hn.chars().any(char::is_whitespace) {
+    if hn.is_empty()
+        || hn.starts_with('-')
+        || hn.chars().any(char::is_whitespace)
+        || contains_control_chars(hn)
+    {
         return Err(AppError::Validation("Invalid hostname for SSH probe".to_string()));
     }
-    if usr.starts_with('-') || usr.chars().any(char::is_whitespace) {
+    if usr.starts_with('-') || usr.chars().any(char::is_whitespace) || contains_control_chars(usr) {
         return Err(AppError::Validation("Invalid SSH user".to_string()));
     }
-    if kp.is_empty() {
+    if kp.is_empty() || contains_control_chars(kp) {
         return Err(AppError::Validation("Please select an SSH private key first".to_string()));
     }
 
@@ -865,6 +1049,11 @@ pub async fn probe_ssh_identity(
     } else {
         hn.to_string()
     };
+    let host_key_opt = if read_only {
+        "StrictHostKeyChecking=yes"
+    } else {
+        "StrictHostKeyChecking=accept-new"
+    };
 
     let mut cmd = tokio_cmd(&ssh_bin);
     cmd.args([
@@ -878,7 +1067,7 @@ pub async fn probe_ssh_identity(
         "-o",
         "ConnectTimeout=8",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        host_key_opt,
         "-o",
         "NumberOfPasswordPrompts=0",
         "-i",
@@ -888,16 +1077,24 @@ pub async fn probe_ssh_identity(
     if port != 22 && port != 0 {
         cmd.arg("-p").arg(port.to_string());
     }
-    if let Some(pj) = proxy_jump.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+    if let Some(pj) = proxy_jump.map(str::trim).filter(|s| !s.is_empty()) {
+        if contains_control_chars(pj) {
+            return Err(AppError::Validation("Invalid ProxyJump value".to_string()));
+        }
         cmd.arg("-o").arg(format!("ProxyJump={pj}"));
     }
-    if let Some(pc) = proxy_command.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+    if let Some(pc) = proxy_command.map(str::trim).filter(|s| !s.is_empty()) {
+        if contains_control_chars(pc) {
+            return Err(AppError::Validation("Invalid ProxyCommand value".to_string()));
+        }
         cmd.arg("-o").arg(format!("ProxyCommand={pc}"));
     }
 
     cmd.arg("--")
         .arg(&target)
         .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -965,7 +1162,11 @@ pub fn resolve_ssh_host(
     ssh_config_override: Option<&Path>,
 ) -> Option<SshResolvedConfig> {
     let trimmed = host.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || contains_control_chars(trimmed)
+    {
         return None;
     }
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
@@ -976,7 +1177,12 @@ pub fn resolve_ssh_host(
             cmd.arg("-F").arg(cfg_path);
         }
     }
-    cmd.arg(trimmed).stdin(Stdio::null());
+    cmd.arg("--")
+        .arg(trimmed)
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::null());
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;

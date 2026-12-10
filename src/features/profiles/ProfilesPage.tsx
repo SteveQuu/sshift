@@ -27,9 +27,34 @@ import {
   mergeDuplicateEndpoints,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { PlatformKind, Profile } from "@/types/models";
+import type { PlatformKind, Profile, SshEndpoint } from "@/types/models";
 
 const FILTER_AUTO_THRESHOLD = 5;
+
+function isEndpointCommitted(
+  committedProfiles: Profile[],
+  profile: Profile,
+  ep: SshEndpoint,
+): boolean {
+  const cp = committedProfiles.find((p) => p.id === profile.id);
+  if (!cp || !cp.enabled || cp.routeStrategy !== profile.routeStrategy) return false;
+  const cep = cp.endpoints.find((e) => e.id === ep.id);
+  if (!cep) return false;
+  return (
+    cep.hostname === ep.hostname &&
+    cep.port === ep.port &&
+    cep.user === ep.user &&
+    cep.keyPath === ep.keyPath &&
+    cep.isDefaultHost === ep.isDefaultHost &&
+    cep.identitiesOnly === ep.identitiesOnly &&
+    cep.useKeychain === ep.useKeychain &&
+    cep.addKeysToAgent === ep.addKeysToAgent &&
+    (cep.proxyJump ?? "") === (ep.proxyJump ?? "") &&
+    (cep.proxyCommand ?? "") === (ep.proxyCommand ?? "") &&
+    cep.aliases.length === ep.aliases.length &&
+    cep.aliases.every((a, i) => a === ep.aliases[i])
+  );
+}
 
 export function ProfilesPage({
   onCreateProfile,
@@ -47,6 +72,7 @@ export function ProfilesPage({
   const lastTests = useAppStore((s) => s.lastTests);
   const testingEndpoints = useAppStore((s) => s.testingEndpoints);
   const testingAll = useAppStore((s) => s.testingAll);
+  const applying = useAppStore((s) => s.applying);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
   const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
@@ -141,6 +167,12 @@ export function ProfilesPage({
   const readOnlyTip = zh
     ? "当前处于只读模式，请先切换防串号模式"
     : "Read-only mode active; switch guard mode first";
+  const applyingTip = zh ? "正在应用配置，请稍候" : "Applying changes, please wait";
+  const mutateDisabled = isReadOnly || applying;
+  const mutateTip = isReadOnly ? readOnlyTip : applying ? applyingTip : undefined;
+  const uncommittedTestTip = zh
+    ? "该账号存在未生效的草稿变更，请先应用后再测试"
+    : "Apply pending draft changes before testing this profile";
   const hasEnabledCommitted = committed.profiles.some((p) => p.enabled);
 
   const findPubKeyForProfile = (profile: Profile) => {
@@ -170,6 +202,7 @@ export function ProfilesPage({
   }, [draft.profiles]);
 
   const mergeAllRedundant = async () => {
+    if (applying) return;
     const next = structuredClone(draft);
     let mergedEp = 0;
     let mergedSc = 0;
@@ -216,6 +249,7 @@ export function ProfilesPage({
   };
 
   const toggleEnabled = async (profile: Profile, enabled: boolean) => {
+    if (applying) return;
     const next = structuredClone(draft);
     const target = next.profiles.find((p) => p.id === profile.id);
     if (!target) return;
@@ -227,6 +261,7 @@ export function ProfilesPage({
   };
 
   const deleteProfile = async (profile: Profile) => {
+    if (applying) return;
     const next = structuredClone(draft);
     const prefix = `${profile.id}::`;
     next.profiles = next.profiles.filter((p) => p.id !== profile.id);
@@ -305,8 +340,8 @@ export function ProfilesPage({
             {testingAll ? t.dashboard.testingAll : t.profiles.testAll}
           </Button>
           <Button
-            disabled={isReadOnly}
-            title={isReadOnly ? readOnlyTip : undefined}
+            disabled={mutateDisabled}
+            title={mutateTip}
             onClick={onCreateProfile}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -347,6 +382,8 @@ export function ProfilesPage({
             size="xs"
             variant="default"
             className="shrink-0"
+            disabled={applying}
+            title={applying ? applyingTip : undefined}
             onClick={() => void mergeAllRedundant()}
           >
             <GitMerge className="h-3 w-3" />
@@ -436,8 +473,8 @@ export function ProfilesPage({
           </p>
           <Button
             className="mt-5"
-            disabled={isReadOnly}
-            title={isReadOnly ? readOnlyTip : undefined}
+            disabled={mutateDisabled}
+            title={mutateTip}
             onClick={onCreateProfile}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -463,6 +500,12 @@ export function ProfilesPage({
             const isFallback =
               draft.protectionMode === "default_fallback" && draft.defaultProfileId === p.id;
             const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+            const allEndpointsCommitted =
+              p.endpoints.length > 0 &&
+              p.endpoints.every((e) => isEndpointCommitted(committed.profiles, p, e));
+            const issueTooltip = pIssues
+              .map((i) => (zh ? i.messageZh : i.messageEn))
+              .join("\n");
 
             return (
               <Card
@@ -502,6 +545,7 @@ export function ProfilesPage({
                                   ? "destructive"
                                   : "warning"
                               }
+                              title={issueTooltip || undefined}
                             >
                               <AlertTriangle className="h-3 w-3" />
                               {t.profiles.conflictBadge}
@@ -520,8 +564,8 @@ export function ProfilesPage({
                     </div>
                     <Switch
                       checked={p.enabled}
-                      disabled={isReadOnly}
-                      title={isReadOnly ? readOnlyTip : p.enabled ? t.common.disable : t.common.enable}
+                      disabled={mutateDisabled}
+                      title={mutateTip ?? (p.enabled ? t.common.disable : t.common.enable)}
                       aria-label={`${p.name} ${p.enabled ? t.common.enabled : t.common.disabled}`}
                       onCheckedChange={(v) => void toggleEnabled(p, v)}
                     />
@@ -691,7 +735,12 @@ export function ProfilesPage({
                     <Button
                       variant="outline"
                       size="xs"
-                      disabled={anyTesting || !p.enabled || p.endpoints.length === 0}
+                      disabled={
+                        anyTesting ||
+                        !p.enabled ||
+                        p.endpoints.length === 0 ||
+                        !allEndpointsCommitted
+                      }
                       title={
                         !p.enabled
                           ? zh
@@ -701,7 +750,9 @@ export function ProfilesPage({
                             ? zh
                               ? "尚未配置 SSH 连接"
                               : "No SSH endpoint configured"
-                            : undefined
+                            : !allEndpointsCommitted
+                              ? uncommittedTestTip
+                              : undefined
                       }
                       onClick={() => runProfileTest(p)}
                     >
@@ -723,8 +774,8 @@ export function ProfilesPage({
                     <Button
                       variant="ghost"
                       size="xs"
-                      disabled={isReadOnly}
-                      title={isReadOnly ? readOnlyTip : undefined}
+                      disabled={mutateDisabled}
+                      title={mutateTip}
                       onClick={() => onEditProfile(p)}
                     >
                       <Pencil className="h-3 w-3" />
@@ -733,11 +784,11 @@ export function ProfilesPage({
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      disabled={isReadOnly}
+                      disabled={mutateDisabled}
                       className="text-muted-foreground enabled:hover:text-red-500"
                       onClick={() => void deleteProfile(p)}
                       aria-label={t.common.delete}
-                      title={isReadOnly ? readOnlyTip : t.common.delete}
+                      title={mutateTip ?? t.common.delete}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
@@ -815,6 +866,9 @@ export function ProfilesPage({
                       ? `${distinctKeys[0]}${distinctKeys.length > 1 ? ` (+${distinctKeys.length - 1})` : ""}`
                       : "";
                   const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+                  const allEndpointsCommitted =
+                    p.endpoints.length > 0 &&
+                    p.endpoints.every((e) => isEndpointCommitted(committed.profiles, p, e));
                   const primaryTest = ep ? lastTests[ep.id] : undefined;
                   const primaryKeyMeta = ep
                     ? keys.find(
@@ -911,8 +965,8 @@ export function ProfilesPage({
                         <div className="inline-flex items-center justify-center">
                           <Switch
                             checked={p.enabled}
-                            disabled={isReadOnly}
-                            title={isReadOnly ? readOnlyTip : p.enabled ? t.common.disable : t.common.enable}
+                            disabled={mutateDisabled}
+                            title={mutateTip ?? (p.enabled ? t.common.disable : t.common.enable)}
                             aria-label={`${p.name} ${p.enabled ? t.common.enabled : t.common.disabled}`}
                             onCheckedChange={(v) => void toggleEnabled(p, v)}
                           />
@@ -923,7 +977,12 @@ export function ProfilesPage({
                           <Button
                             variant="ghost"
                             size="xs"
-                            disabled={anyTesting || !p.enabled || p.endpoints.length === 0}
+                            disabled={
+                              anyTesting ||
+                              !p.enabled ||
+                              p.endpoints.length === 0 ||
+                              !allEndpointsCommitted
+                            }
                             title={
                               !p.enabled
                                 ? zh
@@ -933,9 +992,11 @@ export function ProfilesPage({
                                   ? zh
                                     ? "尚未配置 SSH 连接"
                                     : "No SSH endpoint"
-                                  : primaryTest
-                                    ? `${primaryTest.success ? `${primaryTest.latencyMs}ms · ` : ""}${primaryTest.summary}`
-                                    : undefined
+                                  : !allEndpointsCommitted
+                                    ? uncommittedTestTip
+                                    : primaryTest
+                                      ? `${primaryTest.success ? `${primaryTest.latencyMs}ms · ` : ""}${primaryTest.summary}`
+                                      : undefined
                             }
                             onClick={() => runProfileTest(p)}
                           >
@@ -952,8 +1013,8 @@ export function ProfilesPage({
                           <Button
                             variant="ghost"
                             size="xs"
-                            disabled={isReadOnly}
-                            title={isReadOnly ? readOnlyTip : undefined}
+                            disabled={mutateDisabled}
+                            title={mutateTip}
                             onClick={() => onEditProfile(p)}
                           >
                             {t.common.edit}
@@ -961,9 +1022,9 @@ export function ProfilesPage({
                           <Button
                             variant="ghost"
                             size="icon-sm"
-                            disabled={isReadOnly}
+                            disabled={mutateDisabled}
                             aria-label={t.common.delete}
-                            title={isReadOnly ? readOnlyTip : t.common.delete}
+                            title={mutateTip ?? t.common.delete}
                             onClick={() => void deleteProfile(p)}
                             className="text-muted-foreground enabled:hover:text-red-500"
                           >

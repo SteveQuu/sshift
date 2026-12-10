@@ -72,6 +72,29 @@ pub fn contract_tilde(path: &Path, home_dir: &Path) -> String {
         } else {
             format!("~/{rel_str}")
         }
+    } else if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let home_comps: Vec<String> = home_dir
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let path_comps: Vec<_> = path.components().collect();
+        if !home_comps.is_empty()
+            && path_comps.len() >= home_comps.len()
+            && home_comps
+                .iter()
+                .zip(path_comps.iter())
+                .all(|(h, p)| h == &p.as_os_str().to_string_lossy().to_lowercase())
+        {
+            let rest: PathBuf = path_comps[home_comps.len()..].iter().collect();
+            let rel_str = rest.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_str}")
+            }
+        } else {
+            path.to_string_lossy().replace('\\', "/")
+        }
     } else {
         path.to_string_lossy().replace('\\', "/")
     }
@@ -395,17 +418,97 @@ fn parse_ini_section_header(line: &str) -> Option<(String, Option<String>)> {
     if !trimmed.starts_with('[') {
         return None;
     }
-    let close = trimmed.rfind(']')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (i, ch) in trimmed.char_indices().skip(1) {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                ']' => {
+                    close_idx = Some(i);
+                    break;
+                }
+                '#' | ';' => return None,
+                _ => {}
+            }
+        }
+    }
+    let close = close_idx?;
+    let trailing = strip_git_inline_comment(&trimmed[close + 1..]).trim();
+    if !trailing.is_empty() {
+        return None;
+    }
     let inside = trimmed[1..close].trim();
     if let Some(q_start) = inside.find('"') {
         let section = inside[..q_start].trim().to_lowercase();
-        let after_q = &inside[q_start + 1..];
-        let q_end = after_q.rfind('"')?;
-        let subsection = after_q[..q_end].replace("\\\"", "\"").replace("\\\\", "\\");
+        let mut subsection = String::new();
+        let mut esc = false;
+        let mut closed = false;
+        let mut chars = inside[q_start + 1..].chars();
+        for ch in chars.by_ref() {
+            if esc {
+                subsection.push(ch);
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                subsection.push(ch);
+            }
+        }
+        if !closed || !chars.as_str().trim().is_empty() {
+            return None;
+        }
         Some((section, Some(subsection)))
+    } else if inside.is_empty() {
+        None
     } else {
         Some((inside.to_lowercase(), None))
     }
+}
+
+fn unescape_git_ini_value(s: &str) -> String {
+    let t = s.trim();
+    if !(t.contains('"') || t.contains('\\')) {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut in_quotes = false;
+    let mut chars = t.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    if !in_quotes {
+                        out.push('\\');
+                    }
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_ini_kv(line: &str) -> Option<(String, String)> {
@@ -417,7 +520,7 @@ fn parse_ini_kv(line: &str) -> Option<(String, String)> {
     let key = trimmed[..eq].trim().to_lowercase();
     let raw_val = trimmed[eq + 1..].trim();
     let val = strip_git_inline_comment(raw_val).trim();
-    Some((key, unquote(val)))
+    Some((key, unescape_git_ini_value(val)))
 }
 
 fn strip_git_inline_comment(s: &str) -> &str {
@@ -485,6 +588,9 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
             (Some(s), Some(e)) => idx >= s && idx <= e,
             _ => false,
         }
+    };
+    let is_after_managed = |idx: usize| -> bool {
+        split.end_line.is_some_and(|e| idx > e)
     };
 
     let mut cur_section = String::new();
@@ -587,7 +693,12 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
                 }
             } else if cur_section == "includeif" && k == "path" {
                 if let Some(cond) = cur_sub.clone() {
-                    let target_path = expand_tilde(&v, home_dir);
+                    let expanded = expand_tilde(&v, home_dir);
+                    let target_path = if expanded.is_relative() {
+                        home_dir.join(expanded)
+                    } else {
+                        expanded
+                    };
                     let id_info = std::fs::read_to_string(&target_path)
                         .ok()
                         .map(|txt| parse_identity_file(&txt))
@@ -601,6 +712,7 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
                         resolved_email: id_info.email,
                         resolved_ssh_command: id_info.ssh_command,
                         in_managed_block: in_m,
+                        after_managed_block: is_after_managed(cur_sec_start),
                         line_range: LineRange {
                             start: cur_sec_start,
                             end: idx,
@@ -783,23 +895,26 @@ pub fn recover_managed_config(
             custom_key_settings_url: None,
         };
 
-        // Match profile by includeIf host reference if possible
-        let matched_pid = parsed_git
-            .include_ifs
-            .iter()
-            .filter(|i| i.in_managed_block)
-            .find_map(|i| {
-                let ref_host = extract_host_from_remote_pattern(&i.condition)?;
-                if ref_host.eq_ignore_ascii_case(&hostname)
-                    || aliases.iter().any(|a| a.eq_ignore_ascii_case(&ref_host))
-                {
-                    Path::new(&i.path)
-                        .file_name()
-                        .map(|n| sanitize_profile_id(&n.to_string_lossy()))
-                } else {
-                    None
-                }
-            });
+        // Match profile by distinct alias first before falling back to shared hostname
+        let match_by = |predicate: &dyn Fn(&str) -> bool| -> Option<String> {
+            parsed_git
+                .include_ifs
+                .iter()
+                .filter(|i| i.in_managed_block)
+                .find_map(|i| {
+                    let ref_host = extract_host_from_remote_pattern(&i.condition)?;
+                    if predicate(&ref_host) {
+                        Path::new(&i.path)
+                            .file_name()
+                            .map(|n| sanitize_profile_id(&n.to_string_lossy()))
+                    } else {
+                        None
+                    }
+                })
+        };
+        let matched_pid =
+            match_by(&|ref_host| aliases.iter().any(|a| a.eq_ignore_ascii_case(ref_host)))
+                .or_else(|| match_by(&|ref_host| ref_host.eq_ignore_ascii_case(&hostname)));
 
         if let Some(pid) = matched_pid {
             if let Some(prof) = profiles_map.get_mut(&pid) {

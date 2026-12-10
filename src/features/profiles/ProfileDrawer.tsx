@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -248,7 +248,9 @@ export function ProfileDrawer({
   ) => void;
 }) {
   const { zh, t } = useI18n();
+  const committedConfig = useAppStore((s) => s.committedConfig);
   const draftConfig = useAppStore((s) => s.draftConfig);
+  const applying = useAppStore((s) => s.applying);
   const settings = useAppStore((s) => s.settings);
   const keys = useAppStore((s) => s.keys);
   const externalHosts = useAppStore((s) => s.externalHosts);
@@ -257,6 +259,17 @@ export function ProfileDrawer({
   const addToast = useAppStore((s) => s.addToast);
 
   const isEdit = Boolean(initialProfile);
+  const isReadOnly = committedConfig.protectionMode === "read_only";
+  const actionBlocked = isReadOnly || applying;
+  const blockedTip = isReadOnly
+    ? zh
+      ? "当前处于只读模式，请先前往设置切换防串号模式"
+      : "Read-only mode active; switch guard mode in Settings"
+    : applying
+      ? zh
+        ? "正在应用配置，请稍候"
+        : "Applying changes, please wait"
+      : undefined;
 
   const [activeTab, setActiveTab] = useState<DrawerTab>("identity");
   const [form, setForm] = useState<Profile>(() => {
@@ -283,14 +296,36 @@ export function ProfileDrawer({
   const [expandedEpAdv, setExpandedEpAdv] = useState<Record<string, boolean>>({});
   const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>({});
   const [expandedScopeMore, setExpandedScopeMore] = useState<Record<string, boolean>>({});
+  const [portDrafts, setPortDrafts] = useState<Record<string, string>>({});
   const [detectingScopeId, setDetectingScopeId] = useState<string | null>(null);
+  const drawerSessionRef = useRef(0);
+  const detectSeqRef = useRef(0);
+  const formRef = useRef(form);
+  formRef.current = form;
+
+  const deduplicateProfileId = (raw: string): string => {
+    const base = slugifyId(raw);
+    const taken = new Set(draftConfig.profiles.map((p) => p.id.toLowerCase()));
+    let candidate = base;
+    let n = 2;
+    while (taken.has(candidate.toLowerCase())) {
+      candidate = `${base}-${n++}`;
+    }
+    return candidate;
+  };
 
   useEffect(() => {
-    if (!open) return;
+    drawerSessionRef.current++;
+    detectSeqRef.current++;
+    if (!open) {
+      setDetectingScopeId(null);
+      return;
+    }
     setActiveTab("identity");
     setExpandedHostFields({});
     setExpandedEpAdv({});
     setExpandedScopeMore({});
+    setPortDrafts({});
     setDetectingScopeId(null);
 
     if (initialProfile) {
@@ -451,6 +486,10 @@ export function ProfileDrawer({
       setExpandedScopes({ [initialScope.id]: true });
       setManualKeyMode({});
     }
+    return () => {
+      drawerSessionRef.current++;
+      detectSeqRef.current++;
+    };
   }, [open, initialProfile, prefill]);
 
   const mergeableCount = useMemo(() => countMergeableEndpoints(form), [form]);
@@ -554,6 +593,12 @@ export function ProfileDrawer({
       user: preset.user,
       ...(kind !== "custom" ? { isDefaultHost: !claimed } : {}),
     });
+    setPortDrafts((prev) => {
+      if (!(epId in prev)) return prev;
+      const next = { ...prev };
+      delete next[epId];
+      return next;
+    });
     setExpandedHostFields((prev) => ({ ...prev, [epId]: kind === "custom" }));
   };
 
@@ -587,7 +632,10 @@ export function ProfileDrawer({
       return;
     }
 
-    setDetectingScopeId(scope.id);
+    const session = drawerSessionRef.current;
+    const seq = ++detectSeqRef.current;
+    const scopeId = scope.id;
+    setDetectingScopeId(scopeId);
     try {
       const res = await api.detectSshOwner({
         hostname: targetEp.hostname.trim(),
@@ -597,34 +645,51 @@ export function ProfileDrawer({
         proxyJump: targetEp.proxyJump,
         proxyCommand: targetEp.proxyCommand,
       });
+      if (session !== drawerSessionRef.current || seq !== detectSeqRef.current) return;
 
       if (res.success && res.authenticatedUser) {
         const owner = res.authenticatedUser.trim();
-        const exactIdx = scope.values.findIndex((v) => v === owner);
-        const ciIdx = scope.values.findIndex((v) => v.toLowerCase() === owner.toLowerCase());
+        const latestScope = formRef.current.scopes.find((s) => s.id === scopeId);
+        if (!latestScope) return;
+        const exactIdx = latestScope.values.findIndex((v) => v === owner);
+        const ciIdx = latestScope.values.findIndex(
+          (v) => v.toLowerCase() === owner.toLowerCase(),
+        );
         if (exactIdx >= 0) {
           addToast(
             "info",
             zh ? `检测到账号「${owner}」（已在列表中）` : `Detected "${owner}" (already listed)`,
           );
-        } else if (ciIdx >= 0) {
-          const nextVals = [...scope.values];
-          nextVals[ciIdx] = owner;
-          updateScope(scope.id, { values: nextVals });
-          addToast(
-            "success",
-            zh
-              ? `已更新为平台精确大小写：${owner}`
-              : `Updated casing to exact platform handle: ${owner}`,
-          );
         } else {
-          updateScope(scope.id, { values: [...scope.values, owner] });
-          addToast(
-            "success",
-            zh
-              ? `已自动填入账号「${owner}」（第三方组织/群组请手动补充）`
-              : `Added detected account "${owner}" (add organizations manually if needed)`,
-          );
+          setForm((prev) => ({
+            ...prev,
+            scopes: prev.scopes.map((s) => {
+              if (s.id !== scopeId) return s;
+              if (s.values.some((v) => v === owner)) return s;
+              const idx = s.values.findIndex((v) => v.toLowerCase() === owner.toLowerCase());
+              if (idx >= 0) {
+                const nextVals = [...s.values];
+                nextVals[idx] = owner;
+                return { ...s, values: nextVals };
+              }
+              return { ...s, values: [...s.values, owner] };
+            }),
+          }));
+          if (ciIdx >= 0) {
+            addToast(
+              "success",
+              zh
+                ? `已更新为平台精确大小写：${owner}`
+                : `Updated casing to exact platform handle: ${owner}`,
+            );
+          } else {
+            addToast(
+              "success",
+              zh
+                ? `已自动填入账号「${owner}」（第三方组织/群组请手动补充）`
+                : `Added detected account "${owner}" (add organizations manually if needed)`,
+            );
+          }
         }
       } else if (res.success) {
         addToast(
@@ -647,16 +712,36 @@ export function ProfileDrawer({
         );
       }
     } catch (err) {
-      addToast("error", parseBackendError(err).message);
+      if (session === drawerSessionRef.current && seq === detectSeqRef.current) {
+        addToast("error", parseBackendError(err).message);
+      }
     } finally {
-      setDetectingScopeId(null);
+      if (session === drawerSessionRef.current && seq === detectSeqRef.current) {
+        setDetectingScopeId(null);
+      }
     }
   };
 
+  const resolveClampedPort = (epId: string, fallbackPort: number): number => {
+    const raw = portDrafts[epId];
+    const source = raw !== undefined ? raw.trim() : String(fallbackPort);
+    if (!source) return 22;
+    const parsed = Math.floor(Number(source));
+    if (!Number.isFinite(parsed)) return 22;
+    if (parsed < 1) return raw !== undefined ? 1 : 22;
+    return Math.min(65535, parsed);
+  };
+
   const buildNextConfig = (): typeof draftConfig => {
+    const resolvedId =
+      isEdit || idTouched
+        ? slugifyId(form.id || form.name || form.gitUserName)
+        : form.id.trim()
+          ? deduplicateProfileId(form.id)
+          : deduplicateProfileId(form.name || form.gitUserName);
     const cleaned: Profile = {
       ...form,
-      id: slugifyId(form.id || form.name || form.gitUserName),
+      id: resolvedId,
       name: form.name.trim() || form.id.trim() || "Profile",
       gitUserName: form.gitUserName.trim(),
       gitUserEmail: form.gitUserEmail.trim(),
@@ -664,7 +749,7 @@ export function ProfileDrawer({
         ...e,
         hostname: e.hostname.trim(),
         user: e.user.trim() || "git",
-        port: Number(e.port) || 22,
+        port: resolveClampedPort(e.id, e.port),
         aliases: e.aliases.map((a) => a.trim()).filter(Boolean),
         keyPath: e.keyPath.trim(),
       })),
@@ -677,8 +762,21 @@ export function ProfileDrawer({
       } else {
         next.profiles.push(cleaned);
       }
-      if (next.defaultProfileId === initialProfile.id) {
-        next.defaultProfileId = cleaned.id;
+      if (cleaned.id !== initialProfile.id) {
+        const oldPrefix = `${initialProfile.id}::`;
+        const newPrefix = `${cleaned.id}::`;
+        if (next.defaultProfileId === initialProfile.id) {
+          next.defaultProfileId = cleaned.id;
+        }
+        next.customRules = next.customRules.map((r) =>
+          r.profileId === initialProfile.id ? { ...r, profileId: cleaned.id } : r,
+        );
+        next.disabledRuleConditions = next.disabledRuleConditions.map((c) =>
+          c.startsWith(oldPrefix) ? `${newPrefix}${c.slice(oldPrefix.length)}` : c,
+        );
+        next.ruleOrder = next.ruleOrder.map((k) =>
+          k.startsWith(oldPrefix) ? `${newPrefix}${k.slice(oldPrefix.length)}` : k,
+        );
       }
     } else {
       next.profiles.push(cleaned);
@@ -693,6 +791,7 @@ export function ProfileDrawer({
   const canSubmit = identityReady;
 
   const handleSave = async () => {
+    if (actionBlocked || !canSubmit) return;
     const next = buildNextConfig();
     const ok = await commitOrStage({
       nextConfig: next,
@@ -702,10 +801,15 @@ export function ProfileDrawer({
   };
 
   const handlePreview = async () => {
+    if (actionBlocked || !canSubmit) return;
+    const session = drawerSessionRef.current;
     const next = buildNextConfig();
     await openDiffPreview({
       config: next,
       reason: `${isEdit ? t.profiles.saveReason : t.profiles.createReason}: ${form.name.trim()}`,
+      onApplied: () => {
+        if (session === drawerSessionRef.current) onClose();
+      },
     });
   };
 
@@ -786,10 +890,27 @@ export function ProfileDrawer({
                   type="number"
                   min={1}
                   max={65535}
-                  value={ep.port}
-                  onChange={(e) =>
-                    updateEndpoint(ep.id, { port: Number(e.target.value) || 22 })
-                  }
+                  value={portDrafts[ep.id] ?? String(ep.port)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setPortDrafts((prev) => ({ ...prev, [ep.id]: raw }));
+                    if (raw.trim() !== "") {
+                      const n = Math.floor(Number(raw));
+                      if (Number.isFinite(n) && n >= 1 && n <= 65535) {
+                        updateEndpoint(ep.id, { port: n });
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    if (portDrafts[ep.id] === undefined) return;
+                    const clamped = resolveClampedPort(ep.id, ep.port);
+                    updateEndpoint(ep.id, { port: clamped });
+                    setPortDrafts((prev) => {
+                      const next = { ...prev };
+                      delete next[ep.id];
+                      return next;
+                    });
+                  }}
                 />
               </div>
               <div className="sm:col-span-3">
@@ -829,12 +950,17 @@ export function ProfileDrawer({
                 <Button
                   variant="subtle"
                   size="xs"
-                  onClick={() =>
+                  disabled={actionBlocked}
+                  title={blockedTip}
+                  onClick={() => {
+                    const session = drawerSessionRef.current;
+                    const epId = ep.id;
                     onOpenNewKeyModal(form.gitUserEmail, (keyId, displayPath) => {
-                      updateEndpoint(ep.id, { keyId, keyPath: displayPath });
-                      setManualKeyMode((prev) => ({ ...prev, [ep.id]: false }));
-                    })
-                  }
+                      if (session !== drawerSessionRef.current) return;
+                      updateEndpoint(epId, { keyId, keyPath: displayPath });
+                      setManualKeyMode((prev) => ({ ...prev, [epId]: false }));
+                    });
+                  }}
                 >
                   <KeyRound className="h-3 w-3" />
                   {t.profiles.quickNewKey}
@@ -931,6 +1057,13 @@ export function ProfileDrawer({
           </div>
           <Switch
             checked={ep.isDefaultHost}
+            aria-label={
+              ep.hostname.trim()
+                ? zh
+                  ? `设为 ${ep.hostname.trim()} 默认账号`
+                  : `Default account for ${ep.hostname.trim()}`
+                : t.profiles.defaultHostToggle
+            }
             onCheckedChange={(v) => updateEndpoint(ep.id, { isDefaultHost: v })}
           />
         </div>
@@ -960,6 +1093,7 @@ export function ProfileDrawer({
                 </div>
                 <Switch
                   checked={ep.identitiesOnly}
+                  aria-label={t.profiles.identitiesOnly}
                   onCheckedChange={(v) => updateEndpoint(ep.id, { identitiesOnly: v })}
                 />
               </div>
@@ -969,6 +1103,7 @@ export function ProfileDrawer({
                 </span>
                 <Switch
                   checked={ep.addKeysToAgent}
+                  aria-label={t.profiles.addKeysToAgent}
                   onCheckedChange={(v) => updateEndpoint(ep.id, { addKeysToAgent: v })}
                 />
               </div>
@@ -978,6 +1113,7 @@ export function ProfileDrawer({
                 </span>
                 <Switch
                   checked={ep.useKeychain}
+                  aria-label={t.profiles.useKeychain}
                   onCheckedChange={(v) => updateEndpoint(ep.id, { useKeychain: v })}
                 />
               </div>
@@ -1044,10 +1180,12 @@ export function ProfileDrawer({
                   <div className="flex items-center gap-1.5">
                     <Switch
                       checked={sc.enabled}
+                      aria-label={sc.enabled ? t.common.disable : t.common.enable}
                       onCheckedChange={(v) => updateScope(sc.id, { enabled: v })}
                     />
                     <button
                       type="button"
+                      aria-label={zh ? "删除匹配规则" : "Remove match scope"}
                       title={t.common.delete}
                       onClick={() =>
                         setForm((prev) => ({
@@ -1216,13 +1354,29 @@ export function ProfileDrawer({
                   <Button
                     variant="outline"
                     size="default"
+                    aria-label={t.profiles.pickDir}
+                    title={t.profiles.pickDir}
                     onClick={async () => {
-                      const picked = await pickDirectory(t.profiles.pickDir);
-                      if (picked) {
+                      const session = drawerSessionRef.current;
+                      const scopeId = sc.id;
+                      try {
+                        const picked = await pickDirectory(t.profiles.pickDir);
+                        if (!picked || session !== drawerSessionRef.current) return;
                         const clean = picked.replace(/\\/g, "/");
                         const norm = clean.endsWith("/") ? clean : `${clean}/`;
-                        if (!sc.values.some((v) => v.toLowerCase() === norm.toLowerCase())) {
-                          updateScope(sc.id, { values: [...sc.values, norm] });
+                        setForm((prev) => ({
+                          ...prev,
+                          scopes: prev.scopes.map((s) => {
+                            if (s.id !== scopeId) return s;
+                            if (s.values.some((v) => v.toLowerCase() === norm.toLowerCase())) {
+                              return s;
+                            }
+                            return { ...s, values: [...s.values, norm] };
+                          }),
+                        }));
+                      } catch (err) {
+                        if (session === drawerSessionRef.current) {
+                          addToast("error", parseBackendError(err).message);
                         }
                       }
                     }}
@@ -1284,6 +1438,7 @@ export function ProfileDrawer({
             <Switch
               disabled={!hasAlias && !sc.autoRewriteUrl}
               checked={Boolean(sc.autoRewriteUrl)}
+              aria-label={t.profiles.autoRewriteUrl}
               onCheckedChange={(v) => updateScope(sc.id, { autoRewriteUrl: v })}
             />
           </div>
@@ -1356,6 +1511,7 @@ export function ProfileDrawer({
                     </div>
                     <Switch
                       checked={sc.caseInsensitiveVariants}
+                      aria-label={t.profiles.caseInsensitive}
                       onCheckedChange={(v) =>
                         updateScope(sc.id, { caseInsensitiveVariants: v })
                       }
@@ -1409,7 +1565,8 @@ export function ProfileDrawer({
             <Button
               variant="outline"
               size="sm"
-              disabled={!canSubmit}
+              disabled={!canSubmit || actionBlocked}
+              title={blockedTip}
               onClick={() => void handlePreview()}
             >
               <FileDiff className="h-3.5 w-3.5" />
@@ -1430,7 +1587,12 @@ export function ProfileDrawer({
                 {t.common.cancel}
               </Button>
             )}
-            <Button size="sm" disabled={!canSubmit} onClick={() => void handleSave()}>
+            <Button
+              size="sm"
+              disabled={!canSubmit || actionBlocked}
+              title={blockedTip}
+              onClick={() => void handleSave()}
+            >
               {settings.writeMode === "draft" ? t.common.saveDraft : t.common.saveAndApply}
             </Button>
           </div>
@@ -1453,7 +1615,13 @@ export function ProfileDrawer({
         )}
         <div className="flex items-center gap-2">
           {canSubmit && (
-            <Button variant="outline" size="sm" onClick={() => void handleSave()}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={actionBlocked}
+              title={blockedTip}
+              onClick={() => void handleSave()}
+            >
               {zh ? "直接保存" : "Save now"}
             </Button>
           )}
@@ -1505,7 +1673,7 @@ export function ProfileDrawer({
                   setForm((prev) => ({
                     ...prev,
                     name: v,
-                    id: idTouched ? prev.id : slugifyId(v),
+                    id: idTouched || isEdit ? prev.id : v.trim() ? deduplicateProfileId(v) : "",
                   }));
                 }}
               />
@@ -1540,6 +1708,8 @@ export function ProfileDrawer({
                   <button
                     key={c}
                     type="button"
+                    aria-label={zh ? `选择标签颜色 ${c}` : `Select badge color ${c}`}
+                    aria-pressed={form.color === c}
                     onClick={() => setForm((prev) => ({ ...prev, color: c }))}
                     className={cn(
                       "h-5 w-5 rounded-full transition-transform cursor-pointer",
@@ -1623,6 +1793,7 @@ export function ProfileDrawer({
                       <div className="flex items-center justify-between gap-2 px-3 py-2.5">
                         <button
                           type="button"
+                          aria-expanded={isOpen}
                           onClick={() =>
                             setExpandedEndpoints((prev) => ({ ...prev, [ep.id]: !prev[ep.id] }))
                           }
@@ -1667,6 +1838,7 @@ export function ProfileDrawer({
                           variant="ghost"
                           size="icon-sm"
                           className="shrink-0 text-muted-foreground hover:text-destructive"
+                          aria-label={`${t.profiles.removeEndpoint} #${idx + 1}`}
                           title={`${t.profiles.removeEndpoint} #${idx + 1}`}
                           onClick={() =>
                             setForm((prev) => ({
@@ -1800,6 +1972,7 @@ export function ProfileDrawer({
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <button
                           type="button"
+                          aria-expanded={isOpen}
                           onClick={() =>
                             setExpandedScopes((prev) => ({ ...prev, [sc.id]: !prev[sc.id] }))
                           }
@@ -1832,11 +2005,14 @@ export function ProfileDrawer({
                         <div className="flex shrink-0 items-center gap-1">
                           <Switch
                             checked={sc.enabled}
+                            aria-label={zh ? `切换规则 ${shortKindLabel}` : `Toggle ${shortKindLabel} scope`}
                             onCheckedChange={(v) => updateScope(sc.id, { enabled: v })}
                           />
                           <Button
                             variant="ghost"
                             size="icon-sm"
+                            aria-label={zh ? `删除规则 ${shortKindLabel}` : `Remove ${shortKindLabel} scope`}
+                            title={t.common.delete}
                             className="text-muted-foreground hover:text-destructive"
                             onClick={() =>
                               setForm((prev) => ({
@@ -1937,6 +2113,7 @@ export function ProfileDrawer({
                 </div>
                 <Switch
                   checked={Boolean(form.signCommits)}
+                  aria-label={t.profiles.signCommits}
                   onCheckedChange={(v) => setForm((prev) => ({ ...prev, signCommits: v }))}
                 />
               </div>

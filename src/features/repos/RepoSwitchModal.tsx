@@ -39,6 +39,7 @@ export function RepoSwitchModal({
   const [remoteName, setRemoteName] = useState("origin");
   const [preferSshScheme, setPreferSshScheme] = useState(false);
   const [writeSshCmd, setWriteSshCmd] = useState(false);
+  const [writeSshCmdManual, setWriteSshCmdManual] = useState(false);
   const [previews, setPreviews] = useState<RewriteUrlPreview[]>([]);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -87,6 +88,7 @@ export function RepoSwitchModal({
     setPreferredAlias(ep?.aliases[0] ?? ep?.hostname ?? "");
     setRemoteName("origin");
     setPreferSshScheme(false);
+    setWriteSshCmdManual(false);
     setWriteSshCmd(initialProf?.routeStrategy === "ssh_command");
   }, [open, repos]);
 
@@ -102,8 +104,10 @@ export function RepoSwitchModal({
         setPreferredAlias(candidate);
       }
     }
-    setWriteSshCmd(selectedProfile.routeStrategy === "ssh_command");
-  }, [selectedProfile?.id, endpointId]);
+    if (!writeSshCmdManual) {
+      setWriteSshCmd(selectedProfile.routeStrategy === "ssh_command");
+    }
+  }, [selectedProfile?.id, endpointId, writeSshCmdManual]);
 
   useEffect(() => {
     if (!open || strategy !== "rewrite_remote" || !selectedProfile || !selectedEp || repos.length === 0) {
@@ -185,6 +189,7 @@ export function RepoSwitchModal({
           ? `为 ${repos.length} 个仓库绑定目录规则 → ${selectedProfile.name}`
           : `Bind folder rule for ${repos.length} repo(s) → ${selectedProfile.name}`,
         forced: true,
+        onApplied: onCompleted,
       });
       return;
     }
@@ -271,7 +276,16 @@ export function RepoSwitchModal({
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <Label>{t.repos.targetProfile}</Label>
-                <Select value={profileId} onChange={(e) => setProfileId(e.target.value)}>
+                <Select
+                  value={profileId}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    const nextProf = allProfiles.find((p) => p.id === pid);
+                    setProfileId(pid);
+                    setWriteSshCmdManual(false);
+                    setWriteSshCmd(nextProf?.routeStrategy === "ssh_command");
+                  }}
+                >
                   {allProfiles.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.gitUserEmail})
@@ -322,7 +336,11 @@ export function RepoSwitchModal({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setStrategy(opt.id)}
+                  onClick={() => {
+                    setStrategy(opt.id);
+                    setWriteSshCmdManual(false);
+                    setWriteSshCmd(selectedProfile?.routeStrategy === "ssh_command");
+                  }}
                   className={cn(
                     "w-full rounded-[9px] border p-3 text-left transition-all cursor-pointer",
                     strategy === opt.id
@@ -448,7 +466,10 @@ export function RepoSwitchModal({
                       type="checkbox"
                       className="rounded accent-primary"
                       checked={writeSshCmd}
-                      onChange={(e) => setWriteSshCmd(e.target.checked)}
+                      onChange={(e) => {
+                        setWriteSshCmdManual(true);
+                        setWriteSshCmd(e.target.checked);
+                      }}
                     />
                     <span>
                       {t.repos.alsoWriteSshCmd} (<code>{selectedEp.keyPath}</code>)

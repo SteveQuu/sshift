@@ -32,7 +32,7 @@
 
 ## 核心功能
 
-### 纵览
+### 总览
 - 集中展示全局状态、账号档案 / SSH 密钥 / 生效规则 / 本地仓库数量以及异常提醒折叠列表。
 - 单行列出各账号 SSH 连通性，支持一键复制公钥、单账号测试与快捷跳转到关联密钥。
 - 自动探测本机 Git 版本、OpenSSH 版本、`~/.ssh` 目录权限及跳过托管的非 Git 主机数量。
@@ -79,7 +79,8 @@
 - **写入策略**：支持「折中方案」（日常保存即自动备份写入，高风险操作强制 Diff）与「全草稿模式」（暂存全部改动后统一预览应用）。
 - **JSON 规则包导入 / 导出**：仅包含脱敏后的账号模板与路由规则（绝不含私钥与本机路径），支持合并或替换模式，适合换机或团队分发。
 - **外观与语言**：支持浅色 / 暗黑 / 跟随系统主题，以及简体中文 / English 双语切换。
-- **自定义工具路径**：可在设置中显式指定 `git` 与 `ssh` 可执行文件路径。
+- **自定义工具路径**：可在设置中显式指定 `git`、`ssh`、`ssh-keygen` 与 `ssh-add` 可执行文件路径。
+- **签名应用内自动更新**：基于 `tauri-plugin-updater` 与 `tauri-plugin-process`，可在 **设置 → 软件更新** 中检查、下载并重启安装带签名校验的更新。应用默认在启动后静默请求 GitHub Releases 的 `latest.json` 检查新版本，可随时在设置中关闭。
 
 ## 下载与安装
 
@@ -96,7 +97,7 @@
 ### 环境要求
 - **Git**：推荐 `2.36` 及以上（原生支持 `hasconfig:remote.*.url:` 按远程地址自动匹配；更低版本仍可使用按本地目录匹配）。
 - **OpenSSH**：系统自带或 Git 附带的 `ssh` / `ssh-keygen`。
-- **操作系统**：macOS 11.0+，或 Windows 10 / 11（需 WebView2 运行时）。
+- **操作系统**：macOS 13.3+，或 Windows 10 / 11（需 WebView2 运行时）。
 
 ### 首次打开提示（未签名构建）
 当前 Release 构建暂未配置商业代码签名证书，首次启动时系统可能会弹出安全拦截：
@@ -207,7 +208,7 @@ sshift/
 ├── src/                        # React 19 + TypeScript + Tailwind CSS v4 + Zustand 前端
 │   ├── components/             # 通用基础组件、应用壳层、Diff 查看器、弹窗与溢出折叠
 │   ├── features/
-│   │   ├── dashboard/          # 纵览页
+│   │   ├── dashboard/          # 总览页
 │   │   ├── profiles/           # 账号档案页与编辑抽屉
 │   │   ├── keys/               # SSH 密钥管理页与生成抽屉
 │   │   ├── rules/              # 路由规则列表、交互式链路图与双 GitHub 示例
@@ -217,6 +218,8 @@ sshift/
 │   │   └── onboarding/         # 首次只读探测与导入向导
 │   ├── lib/                    # Tauri IPC 封装、双语词典与工具函数
 │   └── stores/                 # Zustand 全局状态
+│       ├── appStore.ts         # 配置、密钥、扫描与界面主状态
+│       └── updaterStore.ts     # 应用内更新检查与安装状态
 ├── src-tauri/                  # Tauri 2 + Rust 后端
 │   ├── src/core/               # 配置解析、托管区块、规则编译、路由匹配、Diff 与校验
 │   ├── src/infra/              # 原子落盘、快照管理、权限修复与外部 CLI 调用
@@ -228,13 +231,15 @@ sshift/
 
 ### 发版流程
 
-1. 同步更新三处版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。
-2. 提交并推送到 `main`，然后推送对应 `v<版本号>` 标签（或在 GitHub `Actions → Release` 手动点击 **Run workflow**）：
+1. 提前在仓库 **Settings → Secrets and variables → Actions** 中配置更新签名密钥：`TAURI_SIGNING_PRIVATE_KEY`（必填）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（可选，私钥设密时填写）。
+2. 同步更新三处版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。
+3. 提交并推送到 `main`，然后推送对应 `v<版本号>` 标签（或在 GitHub `Actions → Release` 手动点击 **Run workflow**）：
    ```zsh
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.1.2
+   git push origin v0.1.2
    ```
-3. 等待 CI 构建 macOS（Apple Silicon / Intel）与 Windows（x64）产物上传至 Draft Release，确认后点击 **Publish release**。
+4. 等待 CI 构建 macOS（Apple Silicon / Intel）与 Windows（x64）安装包，并按顺序上传更新产物（`.app.tar.gz`、`.sig` 与 `latest.json`）至 Draft Release。
+5. 核对产物无误后务必点击 **Publish release** 正式发布，确保 `releases/latest/download/latest.json` 可正常向客户端提供更新。
 
 ## 许可证
 

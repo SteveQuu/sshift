@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -59,7 +60,7 @@ export function OnboardingWizard() {
   const [gitEmail, setGitEmail] = useState("");
   const [platform, setPlatform] = useState<PlatformKind>("github");
   const [hostname, setHostname] = useState("github.com");
-  const [port, setPort] = useState(22);
+  const [portDraft, setPortDraft] = useState("22");
   const [ownerOrOrg, setOwnerOrOrg] = useState("");
   const [selectedKeyId, setSelectedKeyId] = useState("");
   const [selectedKeyPath, setSelectedKeyPath] = useState("");
@@ -91,6 +92,9 @@ export function OnboardingWizard() {
   const [hostDecisions, setHostDecisions] = useState<Record<string, "import" | "keep">>({});
   const [incDecisions, setIncDecisions] = useState<Record<string, "import" | "keep">>({});
   const [cMode, setCMode] = useState<ProtectionMode>("strict");
+  const initializedForOpenRef = useRef(false);
+
+  const privateKeys = useMemo(() => keys.filter((k) => k.hasPrivateKey), [keys]);
 
   const externalGitHosts = useMemo(
     () =>
@@ -112,20 +116,25 @@ export function OnboardingWizard() {
   );
 
   useEffect(() => {
-    if (!open || !discovery) return;
+    if (!open) {
+      initializedForOpenRef.current = false;
+      return;
+    }
+    if (!discovery || initializedForOpenRef.current) return;
+    initializedForOpenRef.current = true;
     setStep(0);
     setName("");
     setPlatform("github");
     setHostname("github.com");
-    setPort(22);
+    setPortDraft("22");
     setOwnerOrOrg("");
     setGeneratedPub(null);
     setNewKeyTouched(false);
     setGitName(discovery.globalUser?.name ?? "");
     setGitEmail(discovery.globalUser?.email ?? "");
-    if (keys[0]) {
-      setSelectedKeyId(keys[0].id);
-      setSelectedKeyPath(keys[0].displayPath);
+    if (discovery.scenario === "blank" && privateKeys[0]) {
+      setSelectedKeyId(privateKeys[0].id);
+      setSelectedKeyPath(privateKeys[0].displayPath);
     } else {
       setSelectedKeyId("");
       setSelectedKeyPath("");
@@ -142,7 +151,7 @@ export function OnboardingWizard() {
       iDec[inc.id] = "import";
     }
     setIncDecisions(iDec);
-  }, [open, discovery]);
+  }, [open, discovery, privateKeys, externalGitHosts, externalIncludeIfs]);
 
   useEffect(() => {
     if (!open || newKeyTouched) return;
@@ -158,6 +167,53 @@ export function OnboardingWizard() {
   const nextWizardKey = wizardKeyDuplicate
     ? deduplicateKeyFilename(trimmedWizardKey, existingKeyNames)
     : null;
+
+  const isValidEmail = (v?: string | null) => Boolean(v?.trim().includes("@"));
+
+  const scenarioCNeedsFallbackIdentity = useMemo(() => {
+    if (scenario !== "complex_existing") return false;
+    const selectedHosts = externalGitHosts.filter((h) => hostDecisions[h.id] === "import");
+    const selectedIncs = externalIncludeIfs.filter((i) => incDecisions[i.id] === "import");
+    const fallbackComplete = Boolean(
+      (discovery?.globalUser?.name ?? "").trim() &&
+        isValidEmail(discovery?.globalUser?.email),
+    );
+    if (fallbackComplete) return false;
+    if (selectedIncs.some((inc) => !inc.resolvedName?.trim() || !isValidEmail(inc.resolvedEmail))) {
+      return true;
+    }
+    if (selectedHosts.length === 0) return false;
+    const matchedIncHosts = new Set<string>();
+    for (const inc of selectedIncs) {
+      if (inc.condition.startsWith("hasconfig:remote.*.url:")) {
+        const pat = inc.condition.slice("hasconfig:remote.*.url:".length).trim();
+        const m = pat.match(/^(?:https?:\/\/|ssh:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/i);
+        if (m?.[1] && inc.resolvedName?.trim() && isValidEmail(inc.resolvedEmail)) {
+          matchedIncHosts.add(m[1].toLowerCase());
+        }
+      }
+    }
+    for (const r of committed.customRules) {
+      if (r.kind !== "remote_url") continue;
+      const prof = committed.profiles.find((p) => p.id === r.profileId);
+      if (!prof?.gitUserName.trim() || !isValidEmail(prof.gitUserEmail)) continue;
+      const m = r.pattern.trim().match(/^(?:https?:\/\/|ssh:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/i);
+      if (m?.[1]) matchedIncHosts.add(m[1].toLowerCase());
+    }
+    return selectedHosts.some((h) => {
+      const hn = h.hostname || h.patterns[0] || "";
+      return ![hn, ...h.patterns].some((tok) => tok && matchedIncHosts.has(tok.toLowerCase()));
+    });
+  }, [
+    scenario,
+    externalGitHosts,
+    externalIncludeIfs,
+    hostDecisions,
+    incDecisions,
+    discovery,
+    committed.customRules,
+    committed.profiles,
+  ]);
 
   if (!open || !discovery) return null;
 
@@ -194,7 +250,10 @@ export function OnboardingWizard() {
     while (existingIds.has(pid)) {
       pid = `${basePid}-${suffix++}`;
     }
-    const clampedPort = Math.min(65535, Math.max(1, Math.floor(Number(port) || 22)));
+    const parsedPort = portDraft.trim() === "" ? 22 : Math.floor(Number(portDraft));
+    const clampedPort = Number.isFinite(parsedPort)
+      ? Math.min(65535, Math.max(1, parsedPort))
+      : 22;
     const epId = uid("ep");
     const owners = ownerOrOrg
       .split(",")
@@ -274,8 +333,8 @@ export function OnboardingWizard() {
     const selectedIncs = externalIncludeIfs.filter((i) => incDecisions[i.id] === "import");
 
     if (selectedHosts.length === 0 && selectedIncs.length === 0) {
-      await saveSettings({ ...settings, onboardingCompleted: true });
-      setShowWizard(false);
+      const ok = await saveSettings({ onboardingCompleted: true });
+      if (ok) setShowWizard(false);
       return;
     }
 
@@ -288,7 +347,25 @@ export function OnboardingWizard() {
     };
 
     const profileMap = new Map<string, Profile>();
-    for (const p of next.profiles) profileMap.set(p.id, p);
+    const takenIdsLower = new Set<string>();
+    const existingProfileIds = new Set<string>();
+    for (const p of next.profiles) {
+      profileMap.set(p.id, p);
+      takenIdsLower.add(p.id.toLowerCase());
+      existingProfileIds.add(p.id);
+    }
+    const allocateUniquePid = (raw: string) => {
+      const base = slugifyId(raw);
+      let candidate = base;
+      let idx = 2;
+      while (takenIdsLower.has(candidate.toLowerCase())) {
+        candidate = `${base}-${idx++}`;
+      }
+      takenIdsLower.add(candidate.toLowerCase());
+      return candidate;
+    };
+    const fallbackName = gitName.trim();
+    const fallbackEmail = gitEmail.trim();
     let colorIdx = next.profiles.length;
 
     // 1. Group selected includeIf rules by normalized full target identity file path (prevents merging ~/work/.gitconfig and ~/personal/.gitconfig)
@@ -302,24 +379,24 @@ export function OnboardingWizard() {
       const strippedStem = fileStem.replace(/^\.gitconfig[-_.]?/, "");
       const labelSource = strippedStem || (parentDir && parentDir !== "~" ? parentDir : fileStem);
       if (!pid) {
-        const base = slugifyId(labelSource);
-        pid = base;
-        let idx = 2;
-        while (profileMap.has(pid)) {
-          pid = `${base}-${idx++}`;
-        }
+        pid = allocateUniquePid(labelSource);
         pathToPid.set(normIncPath, pid);
       }
       let prof = profileMap.get(pid);
       if (!prof) {
+        const resolvedUserName = inc.resolvedName?.trim() || fallbackName;
+        const resolvedUserEmail = isValidEmail(inc.resolvedEmail)
+          ? inc.resolvedEmail!.trim()
+          : fallbackEmail;
+        const identityValid = Boolean(resolvedUserName && isValidEmail(resolvedUserEmail));
         prof = {
           id: pid,
           name: labelSource || pid,
           color: PROFILE_COLORS[colorIdx++ % PROFILE_COLORS.length],
-          gitUserName: inc.resolvedName || discovery.globalUser?.name || "",
-          gitUserEmail: inc.resolvedEmail || discovery.globalUser?.email || "",
+          gitUserName: resolvedUserName,
+          gitUserEmail: resolvedUserEmail,
           routeStrategy: inc.resolvedSshCommand ? "ssh_command" : "ssh_alias",
-          enabled: true,
+          enabled: identityValid,
           endpoints: [],
           scopes: [],
           notes: null,
@@ -435,40 +512,51 @@ export function OnboardingWizard() {
         continue;
       }
 
-      const pid = slugifyId(aliases[0] || hn || "git");
-      let prof = profileMap.get(pid);
-      if (!prof) {
-        prof = {
-          id: pid,
-          name: aliases[0] || hn || pid,
-          color: PROFILE_COLORS[colorIdx++ % PROFILE_COLORS.length],
-          gitUserName: discovery.globalUser?.name || "Your Name",
-          gitUserEmail: discovery.globalUser?.email || "you@example.com",
-          routeStrategy: "ssh_alias",
-          enabled: true,
-          endpoints: [],
-          scopes: [
-            {
-              id: uid("sc"),
-              endpointId: epId,
-              kind: isDefault ? "all_host" : "alias_only",
-              values: [],
-              protocols: isDefault ? ["ssh", "scp", "https"] : ["ssh", "scp"],
-              caseInsensitiveVariants: false,
-              autoRewriteUrl: false,
-              enabled: true,
-            },
-          ],
-          notes: null,
-        };
-        profileMap.set(pid, prof);
-      }
+      const pid = allocateUniquePid(aliases[0] || hn || "git");
+      const hostIdentityValid = Boolean(fallbackName.trim() && isValidEmail(fallbackEmail));
+      const prof: Profile = {
+        id: pid,
+        name: aliases[0] || hn || pid,
+        color: PROFILE_COLORS[colorIdx++ % PROFILE_COLORS.length],
+        gitUserName: fallbackName,
+        gitUserEmail: fallbackEmail,
+        routeStrategy: "ssh_alias",
+        enabled: hostIdentityValid,
+        endpoints: [],
+        scopes: [
+          {
+            id: uid("sc"),
+            endpointId: epId,
+            kind: isDefault ? "all_host" : "alias_only",
+            values: [],
+            protocols: isDefault ? ["ssh", "scp", "https"] : ["ssh", "scp"],
+            caseInsensitiveVariants: false,
+            autoRewriteUrl: false,
+            enabled: true,
+          },
+        ],
+        notes: null,
+      };
+      profileMap.set(pid, prof);
       mergeOrPushEndpoint(prof, endpoint);
     }
 
     next.profiles = Array.from(profileMap.values());
     if (cMode === "default_fallback" && !next.defaultProfileId) {
-      next.defaultProfileId = next.profiles[0]?.id ?? null;
+      next.defaultProfileId =
+        next.profiles.find((p) => p.enabled)?.id ?? next.profiles[0]?.id ?? null;
+    }
+
+    const importedMissingIdentity = next.profiles.some(
+      (p) => !existingProfileIds.has(p.id) && (!p.gitUserName.trim() || !isValidEmail(p.gitUserEmail)),
+    );
+    if (importedMissingIdentity) {
+      addToast(
+        "warning",
+        zh
+          ? "部分导入账号缺少有效的 Git 姓名或邮箱，已先置为停用状态；可在「账号档案」补全后启用"
+          : "Some imported profile(s) lack a valid Git name or email and were staged as disabled; complete and enable them in Profiles",
+      );
     }
 
     await openDiffPreview({
@@ -531,8 +619,8 @@ export function OnboardingWizard() {
               <Button
                 size="sm"
                 onClick={async () => {
-                  await saveSettings({ ...settings, onboardingCompleted: true });
-                  setShowWizard(false);
+                  const ok = await saveSettings({ onboardingCompleted: true });
+                  if (ok) setShowWizard(false);
                 }}
               >
                 {t.wizard.enterDirect}
@@ -758,8 +846,15 @@ export function OnboardingWizard() {
                         variant="outline"
                         size="xs"
                         onClick={async () => {
-                          await copyToClipboard(generatedPub);
-                          addToast("success", t.common.copied);
+                          const ok = await copyToClipboard(generatedPub);
+                          addToast(
+                            ok ? "success" : "error",
+                            ok
+                              ? t.common.copied
+                              : zh
+                                ? "复制失败，请重试"
+                                : "Failed to copy to clipboard",
+                          );
                         }}
                       >
                         <Copy className="h-3 w-3" />
@@ -781,7 +876,7 @@ export function OnboardingWizard() {
                       onClick={() => {
                         setPlatform(pk);
                         setHostname(PLATFORM_PRESETS[pk].hostname);
-                        setPort(PLATFORM_PRESETS[pk].port);
+                        setPortDraft(String(PLATFORM_PRESETS[pk].port));
                       }}
                       className={cn(
                         "inline-flex items-center gap-1.5 rounded-[7px] border px-3 py-1.5 text-[12px] font-medium cursor-pointer transition-colors",
@@ -811,15 +906,18 @@ export function OnboardingWizard() {
                       type="number"
                       min={1}
                       max={65535}
-                      value={port}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        if (raw === "") {
-                          setPort(22);
+                      value={portDraft}
+                      onChange={(e) => setPortDraft(e.target.value)}
+                      onBlur={() => {
+                        const raw = portDraft.trim();
+                        if (!raw) {
+                          setPortDraft("22");
                           return;
                         }
                         const n = Math.floor(Number(raw));
-                        if (!Number.isNaN(n)) setPort(Math.min(65535, Math.max(1, n)));
+                        setPortDraft(
+                          Number.isFinite(n) ? String(Math.min(65535, Math.max(1, n))) : "22",
+                        );
                       }}
                     />
                   </div>
@@ -923,6 +1021,38 @@ export function OnboardingWizard() {
                   onChange={(e) => setGitEmail(e.target.value)}
                 />
               </div>
+              {privateKeys.length > 0 && (
+                <div className="sm:col-span-2">
+                  <Label>
+                    {t.profiles.sshKey} ({t.common.optional})
+                  </Label>
+                  <Select
+                    className="font-mono"
+                    value={selectedKeyId}
+                    onChange={(e) => {
+                      const found = privateKeys.find((k) => k.id === e.target.value);
+                      if (found) {
+                        setSelectedKeyId(found.id);
+                        setSelectedKeyPath(found.displayPath);
+                      } else {
+                        setSelectedKeyId("");
+                        setSelectedKeyPath("");
+                      }
+                    }}
+                  >
+                    <option value="">
+                      {zh
+                        ? "暂不绑定私钥（稍后在账号档案中选择）"
+                        : "None (assign later in Profiles)"}
+                    </option>
+                    {privateKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.filename} ({k.algorithm.toUpperCase()})
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -944,6 +1074,39 @@ export function OnboardingWizard() {
                 ]}
               />
             </div>
+
+            {scenarioCNeedsFallbackIdentity && (
+              <div className="space-y-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-[11.5px]">
+                <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {zh
+                      ? "部分待导入账号未检测到有效的 Git 姓名或邮箱。可在此先填写默认署名；若留空，这些账号将以停用状态导入，方便稍后在「账号档案」逐一补全并启用。"
+                      : "Some selected items lack a valid Git name or email. Enter a default identity below, or leave blank to import them as disabled so you can complete and enable each profile afterward."}
+                  </span>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <Label>{t.profiles.gitUserName}</Label>
+                    <Input
+                      value={gitName}
+                      placeholder="Alice"
+                      onChange={(e) => setGitName(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <Label>{t.profiles.gitUserEmail}</Label>
+                    <Input
+                      className="font-mono"
+                      type="email"
+                      value={gitEmail}
+                      placeholder="alice@example.com"
+                      onChange={(e) => setGitEmail(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
 
             {externalGitHosts.length > 0 && (
               <div className="space-y-2">

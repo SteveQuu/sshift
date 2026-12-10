@@ -1,7 +1,7 @@
 {
   "name": "sshift",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Git multi-account & SSH auto-routing manager driven by native Git/OpenSSH config files",
   "type": "module",
   "scripts": {
@@ -13,9 +13,7 @@
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.14",
-    "@radix-ui/react-slot": "^1.2.3",
     "@radix-ui/react-switch": "^1.2.5",
-    "@radix-ui/react-tabs": "^1.1.12",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.2",
     "@tauri-apps/plugin-opener": "^2.2.7",

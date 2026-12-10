@@ -401,6 +401,7 @@ export interface BootstrapPayload {
   baseHashes: FileHashes;
   lastTests: Record<string, SshTestResult>;
   systemLocale: string;
+  corruptStoreBackup?: string | null;
 }
 
 export interface BackendError {
@@ -516,7 +517,9 @@ export interface SmartCloneRequest {
   cloneUrl: string;
   parentDir: string;
   folderName: string;
-  sshCommandOverride: string | null;
+  profileId: string | null;
+  endpointId: string | null;
+  useSshCommand: boolean;
 }
 
 export interface CloneProgressEvent {
@@ -550,13 +553,14 @@ export interface PublishRepoRequest {
   dirPath: string;
   remoteUrl: string;
   profileId: string;
+  endpointId: string | null;
   branch: string;
   commitMessage: string;
   bindOnly: boolean;
   createCommit: boolean;
   replaceOrigin: boolean;
   writeLocalIdentityIfUnmatched: boolean;
-  sshCommandOverride: string | null;
+  useSshCommand: boolean;
 }
 
 export interface PublishRepoResult {

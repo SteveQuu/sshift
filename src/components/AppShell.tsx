@@ -16,7 +16,7 @@ import { SshiftLogo } from "@/components/PlatformIcon";
 import { Badge, Button, Modal, StatusDot } from "@/components/ui";
 import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
-import { cn, isTauriRuntime } from "@/lib/utils";
+import { cn, hasRepoIssue, isTauriRuntime } from "@/lib/utils";
 import type { NavPage } from "@/types/models";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -52,9 +52,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const activeRulesCount = compiledRules.filter((r) => r.enabled).length;
   const badKeysCount = keys.filter((k) => k.hasPrivateKey && !k.permissionOk).length;
   const scannedReposCount = scanResult ? scanResult.repos.length : undefined;
-  const anomalyReposCount = (scanResult?.repos ?? []).filter(
-    (r) => r.identitySource === "missing" || r.hasConflict || r.sshIdentityMismatch,
-  ).length;
+  const anomalyReposCount = (scanResult?.repos ?? []).filter(hasRepoIssue).length;
   const isReadOnly = committed.protectionMode === "read_only";
 
   const primaryNav: Array<{
@@ -348,7 +346,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="truncate">{t.protection.readOnlyBanner}</span>
                 </span>
-                {page !== "dashboard" && page !== "settings" && (
+                {page !== "settings" && (
                   <button
                     type="button"
                     onClick={() => setPage("settings")}

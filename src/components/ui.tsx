@@ -1,5 +1,6 @@
 import * as React from "react";
 import { createPortal } from "react-dom";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as SwitchPrimitive from "@radix-ui/react-switch";
 import { cva, type VariantProps } from "class-variance-authority";
 import { ChevronDown, HelpCircle, X } from "lucide-react";
@@ -23,9 +24,9 @@ export function useTopOverlayEscape(open: boolean, onClose?: () => void) {
       e.stopImmediatePropagation();
       onCloseRef.current?.();
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       const idx = overlayEscapeStack.lastIndexOf(id);
       if (idx !== -1) overlayEscapeStack.splice(idx, 1);
     };
@@ -161,9 +162,12 @@ export function SegmentedControl<T extends string>({
   className?: string;
   fullWidth?: boolean;
 }) {
+  const itemRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIndex = options.findIndex((opt) => opt.value === value);
+
   return (
     <div
-      role="tablist"
+      role="radiogroup"
       className={cn(
         "inline-flex items-center rounded-[8px] bg-track p-[2.5px] select-none border border-black/[0.03] dark:border-white/[0.04]",
         fullWidth && "flex w-full",
@@ -171,18 +175,40 @@ export function SegmentedControl<T extends string>({
         className,
       )}
     >
-      {options.map((opt) => {
+      {options.map((opt, index) => {
         const Icon = opt.icon;
         const active = opt.value === value;
+        const isTabStop = active || (activeIndex === -1 && index === 0);
         return (
           <button
             key={opt.value}
-            role="tab"
+            ref={(el) => {
+              itemRefs.current[index] = el;
+            }}
+            role="radio"
             type="button"
             disabled={disabled}
-            aria-selected={active}
+            aria-checked={active}
+            tabIndex={disabled ? -1 : isTabStop ? 0 : -1}
             onClick={() => {
               if (!disabled) onChange(opt.value);
+            }}
+            onKeyDown={(e) => {
+              if (disabled || options.length === 0) return;
+              let nextIndex = -1;
+              if (e.key === "ArrowRight") {
+                nextIndex = (index + 1) % options.length;
+              } else if (e.key === "ArrowLeft") {
+                nextIndex = (index - 1 + options.length) % options.length;
+              } else if (e.key === "Home") {
+                nextIndex = 0;
+              } else if (e.key === "End") {
+                nextIndex = options.length - 1;
+              }
+              if (nextIndex === -1) return;
+              e.preventDefault();
+              onChange(options[nextIndex].value);
+              itemRefs.current[nextIndex]?.focus();
             }}
             className={cn(
               "inline-flex items-center justify-center gap-1.5 rounded-[6px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed",
@@ -380,6 +406,8 @@ export function InfoTip({
     setPos(null);
   }, []);
 
+  useTopOverlayEscape(pos !== null, hide);
+
   React.useEffect(() => {
     if (!pos) return;
     const onMove = () => updatePos();
@@ -421,7 +449,7 @@ export function InfoTip({
         }}
         aria-label={ariaLabel ?? (typeof content === "string" ? content : "Info")}
         className={cn(
-          "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground/65 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:text-foreground cursor-help",
+          "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground/65 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:text-foreground cursor-help",
           className,
         )}
       >
@@ -500,12 +528,16 @@ export function Switch({
         className={cn(
           "pointer-events-none block h-[14px] w-[14px] rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.28)] transition-transform duration-150",
           checked
-            ? "translate-x-[15px] bg-white"
+            ? "translate-x-[15px] bg-primary-foreground"
             : "translate-x-[1px] bg-white dark:bg-zinc-200",
         )}
       />
     </SwitchPrimitive.Root>
   );
+}
+
+function isFloatingOverlayTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest("[data-sshift-floating]"));
 }
 
 export function Drawer({
@@ -518,48 +550,71 @@ export function Drawer({
   children,
 }: {
   open: boolean;
-  onClose: () => void;
+  onClose?: () => void;
   title: string;
   subtitle?: string;
   widthClass?: string;
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  useTopOverlayEscape(open, onClose);
-
-  if (!open) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={title}>
-      <div
-        className="fixed inset-0 bg-black/30 backdrop-blur-[2px] animate-fade-in"
-        onClick={onClose}
-      />
-      <div
-        className={cn(
-          "relative z-10 flex h-full w-full flex-col border-l border-border bg-card surface-overlay animate-drawer-in",
-          widthClass,
-        )}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0 flex-1">
-            <h2 className="text-[15px] font-semibold tracking-[-0.015em] truncate">{title}</h2>
-            {subtitle && (
-              <p className="mt-0.5 font-mono text-[11px] text-muted-foreground break-all">{subtitle}</p>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose?.();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px] animate-fade-in" />
+        <Dialog.Content
+          onEscapeKeyDown={(e) => {
+            if (!onClose) e.preventDefault();
+          }}
+          onPointerDownOutside={(e) => {
+            if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
+          }}
+          onInteractOutside={(e) => {
+            if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
+          }}
+          className={cn(
+            "fixed inset-y-0 right-0 z-50 flex h-full w-full flex-col border-l border-border bg-card surface-overlay animate-drawer-in focus:outline-none",
+            widthClass,
+          )}
+        >
+          <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+            <div className="min-w-0 flex-1">
+              <Dialog.Title className="text-[15px] font-semibold tracking-[-0.015em] truncate">
+                {title}
+              </Dialog.Title>
+              {subtitle ? (
+                <Dialog.Description className="mt-0.5 font-mono text-[11px] text-muted-foreground break-all">
+                  {subtitle}
+                </Dialog.Description>
+              ) : (
+                <Dialog.Description className="sr-only">{title}</Dialog.Description>
+              )}
+            </div>
+            {onClose && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0"
+                onClick={onClose}
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </Button>
             )}
           </div>
-          <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={onClose} aria-label="Close">
-            <X className="h-4 w-4" />
-          </Button>
-        </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
-        {footer && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
-            {footer}
-          </div>
-        )}
-      </div>
-    </div>
+          <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+          {footer && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
+              {footer}
+            </div>
+          )}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -582,45 +637,68 @@ export function Modal({
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  useTopOverlayEscape(open, onClose);
-
-  if (!open) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <div
-        className="fixed inset-0 bg-black/40 backdrop-blur-[3px] animate-fade-in"
-        onClick={onClose}
-      />
-      <div
-        className={cn(
-          "relative z-10 flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[13px] border border-border bg-card surface-overlay animate-modal-in",
-          widthClass,
-        )}
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-[15px] font-semibold tracking-[-0.015em]">{title}</h2>
-              {badge}
-            </div>
-            {subtitle && (
-              <p className="mt-0.5 text-[12px] text-muted-foreground break-words">{subtitle}</p>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose?.();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[3px] animate-fade-in" />
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4">
+          <Dialog.Content
+            onEscapeKeyDown={(e) => {
+              if (!onClose) e.preventDefault();
+            }}
+            onPointerDownOutside={(e) => {
+              if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
+            }}
+            onInteractOutside={(e) => {
+              if (!onClose || isFloatingOverlayTarget(e.target)) e.preventDefault();
+            }}
+            className={cn(
+              "pointer-events-auto relative flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[13px] border border-border bg-card surface-overlay animate-modal-in focus:outline-none",
+              widthClass,
             )}
-          </div>
-          {onClose && (
-            <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={onClose} aria-label="Close">
-              <X className="h-4 w-4" />
-            </Button>
-          )}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Dialog.Title className="text-[15px] font-semibold tracking-[-0.015em]">
+                    {title}
+                  </Dialog.Title>
+                  {badge}
+                </div>
+                {subtitle ? (
+                  <Dialog.Description className="mt-0.5 text-[12px] text-muted-foreground break-words">
+                    {subtitle}
+                  </Dialog.Description>
+                ) : (
+                  <Dialog.Description className="sr-only">{title}</Dialog.Description>
+                )}
+              </div>
+              {onClose && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  onClick={onClose}
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              )}
+            </div>
+            <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+            {footer && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
+                {footer}
+              </div>
+            )}
+          </Dialog.Content>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
-        {footer && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
-            {footer}
-          </div>
-        )}
-      </div>
-    </div>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

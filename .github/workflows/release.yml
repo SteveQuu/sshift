@@ -21,6 +21,9 @@ concurrency:
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-create
+      cancel-in-progress: false
     outputs:
       release_id: ${{ steps.release.outputs.release_id }}
       tag: ${{ steps.release.outputs.tag }}
@@ -65,10 +68,21 @@ jobs:
             exit 1
           fi
 
-          EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
-          if [ -n "$EXISTING_ID" ]; then
-            RELEASE_ID="$EXISTING_ID"
-            echo "Reusing existing release id=${RELEASE_ID} for ${TAG}"
+          EXISTING_JSON="$(TAG="$TAG" gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | TAG="$TAG" node -e '
+            const fs = require("node:fs");
+            const pages = JSON.parse(fs.readFileSync(0, "utf8"));
+            const releases = Array.isArray(pages) ? pages.flat() : [];
+            const match = releases.find((r) => r && r.tag_name === process.env.TAG);
+            if (match) console.log(JSON.stringify({ id: match.id, draft: Boolean(match.draft) }));
+          ')"
+          if [ -n "$EXISTING_JSON" ]; then
+            RELEASE_ID="$(EXISTING_JSON="$EXISTING_JSON" node -p "JSON.parse(process.env.EXISTING_JSON).id")"
+            IS_DRAFT="$(EXISTING_JSON="$EXISTING_JSON" node -p "JSON.parse(process.env.EXISTING_JSON).draft")"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Release ${TAG} (id=${RELEASE_ID}) is already published (draft=${IS_DRAFT}); refusing to overwrite assets" >&2
+              exit 1
+            fi
+            echo "Reusing existing draft release id=${RELEASE_ID} for ${TAG}"
           else
             BODY_FILE="$(mktemp)"
             cat <<EOF > "$BODY_FILE"
@@ -216,6 +230,9 @@ jobs:
   publish-updater-manifest:
     needs: [create-release, build-tauri]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-${{ needs.create-release.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -270,7 +287,29 @@ jobs:
             if (!uploadRes.ok) {
               throw new Error(`Failed to upload ${fileName}: ${uploadRes.status} ${await uploadRes.text()}`);
             }
-            console.log(`Uploaded ${fileName} (${body.byteLength} bytes)`);
+            const uploaded = await uploadRes.json();
+            if (!uploaded || typeof uploaded.name !== "string" || !uploaded.name) {
+              throw new Error(`Upload response for ${fileName} is missing asset name`);
+            }
+            console.log(`Uploaded ${uploaded.name} (${body.byteLength} bytes)`);
+            return uploaded;
+          }
+
+          async function listAllReleaseAssets() {
+            const all = [];
+            for (let page = 1; ; page += 1) {
+              const assetsRes = await fetch(
+                `https://api.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?per_page=100&page=${page}`,
+                { headers: apiHeaders },
+              );
+              if (!assetsRes.ok) {
+                throw new Error(`Failed to list release assets (page ${page}): ${assetsRes.status} ${await assetsRes.text()}`);
+              }
+              const batch = await assetsRes.json();
+              all.push(...batch);
+              if (batch.length < 100) break;
+            }
+            return all;
           }
 
           async function main() {
@@ -281,25 +320,23 @@ jobs:
               throw new Error(`Failed to fetch release ${RELEASE_ID}: ${relRes.status} ${await relRes.text()}`);
             }
             const release = await relRes.json();
-
-            const assetsRes = await fetch(
-              `https://api.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?per_page=100`,
-              { headers: apiHeaders },
-            );
-            if (!assetsRes.ok) {
-              throw new Error(`Failed to list release assets: ${assetsRes.status} ${await assetsRes.text()}`);
+            if (release.draft !== true) {
+              throw new Error(`Release ${TAG} (id=${RELEASE_ID}) is already published (draft=${release.draft}); refusing to overwrite assets`);
             }
-            const existingByName = new Map((await assetsRes.json()).map((a) => [a.name, a]));
+
+            const existingByName = new Map((await listAllReleaseAssets()).map((a) => [a.name, a]));
 
             const files = fs
               .readdirSync(ARTIFACTS_DIR)
               .filter((name) => fs.statSync(path.join(ARTIFACTS_DIR, name)).isFile() && name !== "latest.json")
               .sort();
 
+            const uploadedByName = new Map();
             for (const fileName of files) {
               const body = fs.readFileSync(path.join(ARTIFACTS_DIR, fileName));
               const contentType = fileName.endsWith(".sig") ? "text/plain; charset=utf-8" : "application/octet-stream";
-              await replaceAsset(existingByName, fileName, body, contentType);
+              const uploaded = await replaceAsset(existingByName, fileName, body, contentType);
+              uploadedByName.set(fileName, uploaded);
             }
 
             const targets = [
@@ -326,9 +363,10 @@ jobs:
               if (!signature) {
                 throw new Error(`Empty signature file: ${sigName}`);
               }
+              const uploadedBundle = uploadedByName.get(bundle);
               platforms[target.key] = {
                 signature,
-                url: `https://github.com/${REPO}/releases/download/${encodeURIComponent(TAG)}/${encodeURIComponent(bundle)}`,
+                url: `https://github.com/${REPO}/releases/download/${encodeURIComponent(TAG)}/${encodeURIComponent(uploadedBundle.name)}`,
               };
             }
 
@@ -339,7 +377,19 @@ jobs:
               platforms,
             };
             const payload = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
-            await replaceAsset(existingByName, "latest.json", payload, "application/json");
+            const uploadedManifest = await replaceAsset(existingByName, "latest.json", payload, "application/json");
+            const keepNames = new Set([
+              ...Array.from(uploadedByName.values(), (a) => a.name),
+              uploadedManifest.name,
+            ]);
+            for (const [oldName, oldAsset] of existingByName.entries()) {
+              if (keepNames.has(oldName)) continue;
+              const delRes = await fetch(oldAsset.url, { method: "DELETE", headers: apiHeaders });
+              if (!delRes.ok && delRes.status !== 404) {
+                throw new Error(`Failed to remove stale draft asset ${oldName}: ${delRes.status} ${await delRes.text()}`);
+              }
+              console.log(`Removed stale draft asset ${oldName}`);
+            }
             console.log(`Manifest ready for ${TAG}:`, Object.keys(platforms).join(", "));
           }
 

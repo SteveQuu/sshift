@@ -6,7 +6,6 @@ mod models;
 mod scanner;
 mod tray;
 
-use std::path::PathBuf;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::commands::AppState;
@@ -22,7 +21,12 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let home_dir = dirs::home_dir().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Could not determine the current user's home directory",
+                )
+            })?;
             let app_data_dir = app
                 .path()
                 .app_data_dir()

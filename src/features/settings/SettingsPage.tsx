@@ -41,7 +41,7 @@ import {
   pickOpenJsonFile,
   pickSaveJsonFile,
 } from "@/lib/utils";
-import { useAppStore, useI18n } from "@/stores/appStore";
+import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import { RELEASES_URL, useUpdaterStore } from "@/stores/updaterStore";
 import type {
   AppSettings,
@@ -51,6 +51,7 @@ import type {
   RulePackImportMode,
   RulePackImportPlan,
   ThemeMode,
+  ToolPaths,
   WriteMode,
 } from "@/types/models";
 
@@ -91,8 +92,10 @@ export function SettingsPage() {
     ? "当前处于只读模式，请先切换上方防串号模式"
     : "Read-only mode active; switch guard mode above first";
 
-  const [form, setForm] = useState<AppSettings>(() => structuredClone(settings));
+  const [toolPaths, setToolPaths] = useState<ToolPaths>(() => ({ ...settings.toolPaths }));
   const [savingPaths, setSavingPaths] = useState(false);
+  const [confirmReadOnlyOpen, setConfirmReadOnlyOpen] = useState(false);
+  const [enteringReadOnly, setEnteringReadOnly] = useState(false);
 
   // Rule pack import modal state
   const [importOpen, setImportOpen] = useState(false);
@@ -102,10 +105,22 @@ export function SettingsPage() {
   const [importPlan, setImportPlan] = useState<RulePackImportPlan | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const importSeqRef = useRef(0);
+  const importModeRef = useRef<RulePackImportMode>(importMode);
+  importModeRef.current = importMode;
+
+  const closeImportModal = () => {
+    importSeqRef.current++;
+    setImportBusy(false);
+    setImportOpen(false);
+  };
+
+  const settingsToolPathsKey = JSON.stringify(settings.toolPaths);
+  const displayVersion = currentVersion ?? __APP_VERSION__;
+  const pendingDraftCount = countDraftChanges(committed, draft);
 
   useEffect(() => {
-    setForm(structuredClone(settings));
-  }, [settings]);
+    setToolPaths({ ...settings.toolPaths });
+  }, [settingsToolPathsKey]);
 
   useEffect(() => {
     void initUpdaterMeta();
@@ -123,22 +138,24 @@ export function SettingsPage() {
 
   // Only persist the changed preference so unsaved/half-typed toolPaths are not committed silently.
   const applyImmediate = (patch: Partial<AppSettings>) => {
-    setForm((prev) => ({ ...prev, ...patch }));
-    void saveSettings({ ...settings, ...patch });
+    void saveSettings(patch);
   };
 
-  const trimmedToolPaths = {
-    git: form.toolPaths.git?.trim() || null,
-    ssh: form.toolPaths.ssh?.trim() || null,
-    sshKeygen: form.toolPaths.sshKeygen?.trim() || null,
-    sshAdd: form.toolPaths.sshAdd?.trim() || null,
+  const trimmedToolPaths: ToolPaths = {
+    git: toolPaths.git?.trim() || null,
+    ssh: toolPaths.ssh?.trim() || null,
+    sshKeygen: toolPaths.sshKeygen?.trim() || null,
+    sshAdd: toolPaths.sshAdd?.trim() || null,
   };
-  const dirtyPaths =
-    JSON.stringify(trimmedToolPaths) !== JSON.stringify(settings.toolPaths);
+  const dirtyPaths = JSON.stringify(trimmedToolPaths) !== settingsToolPathsKey;
 
   const switchProtection = async (mode: ProtectionMode) => {
     if (mode === draft.protectionMode) return;
     if (mode === "read_only") {
+      if (countDraftChanges(committed, draft) > 0) {
+        setConfirmReadOnlyOpen(true);
+        return;
+      }
       await enterReadOnly(false);
       return;
     }
@@ -210,31 +227,36 @@ export function SettingsPage() {
   };
 
   const handlePickImportFile = async () => {
+    if (importBusy) return;
+    const pickSeq = importSeqRef.current;
     try {
       if (isTauriRuntime()) {
         const picked = await pickOpenJsonFile(t.settings.pickJsonFile);
-        if (!picked) return;
+        if (!picked || pickSeq !== importSeqRef.current) return;
         setImportFilePath(picked);
         setImportJson("");
         setImportPlan(null);
-        await runParseImport({ rawJson: "", filePath: picked, mode: importMode });
+        await runParseImport({ rawJson: "", filePath: picked, mode: importModeRef.current });
       } else {
         const input = document.createElement("input");
         input.type = "file";
         input.accept = ".json,application/json";
         input.onchange = async () => {
           const file = input.files?.[0];
-          if (!file) return;
+          if (!file || pickSeq !== importSeqRef.current) return;
           const txt = await file.text();
+          if (pickSeq !== importSeqRef.current) return;
           setImportJson(txt);
           setImportFilePath(file.name);
           setImportPlan(null);
-          await runParseImport({ rawJson: txt, filePath: null, mode: importMode });
+          await runParseImport({ rawJson: txt, filePath: null, mode: importModeRef.current });
         };
         input.click();
       }
     } catch (err) {
-      addToast("error", parseBackendError(err).message);
+      if (pickSeq === importSeqRef.current) {
+        addToast("error", parseBackendError(err).message);
+      }
     }
   };
 
@@ -331,7 +353,7 @@ export function SettingsPage() {
           }
         >
           <SegmentedControl<ThemeMode>
-            value={form.theme}
+            value={settings.theme}
             onChange={(theme) => applyImmediate({ theme })}
             options={[
               { value: "system", label: t.settings.themeSystem, icon: Monitor },
@@ -348,7 +370,7 @@ export function SettingsPage() {
           }
         >
           <SegmentedControl<LanguageMode>
-            value={form.language}
+            value={settings.language}
             onChange={(language) => applyImmediate({ language })}
             options={[
               { value: "system", label: t.settings.langSystem },
@@ -438,18 +460,18 @@ export function SettingsPage() {
         <InsetRow
           title={t.settings.closeBehavior}
           description={
-            form.closeBehavior === "tray"
+            settings.closeBehavior === "tray"
               ? t.settings.closeTrayDesc
               : t.settings.closeExitDesc
           }
           badge={
-            form.closeBehavior === "tray" ? (
+            settings.closeBehavior === "tray" ? (
               <Badge variant="outline">{t.common.recommended}</Badge>
             ) : undefined
           }
         >
           <SegmentedControl<CloseBehavior>
-            value={form.closeBehavior}
+            value={settings.closeBehavior}
             onChange={(closeBehavior) => applyImmediate({ closeBehavior })}
             options={[
               { value: "tray", label: t.settings.closeTrayTitle },
@@ -461,18 +483,18 @@ export function SettingsPage() {
         <InsetRow
           title={t.settings.writeMode}
           description={
-            form.writeMode === "compromise"
+            settings.writeMode === "compromise"
               ? t.settings.writeCompromiseDesc
               : t.settings.writeDraftDesc
           }
           badge={
-            form.writeMode === "compromise" ? (
+            settings.writeMode === "compromise" ? (
               <Badge variant="outline">{t.common.recommended}</Badge>
             ) : undefined
           }
         >
           <SegmentedControl<WriteMode>
-            value={form.writeMode}
+            value={settings.writeMode}
             onChange={(writeMode) => applyImmediate({ writeMode })}
             options={[
               { value: "compromise", label: t.settings.writeCompromiseTitle },
@@ -509,6 +531,8 @@ export function SettingsPage() {
               disabled={isReadOnly}
               title={isReadOnly ? readOnlyTip : undefined}
               onClick={() => {
+                importSeqRef.current++;
+                setImportBusy(false);
                 setImportMode("merge");
                 setImportJson("");
                 setImportFilePath(null);
@@ -535,10 +559,11 @@ export function SettingsPage() {
               onClick={async () => {
                 setSavingPaths(true);
                 try {
-                  const next = { ...settings, toolPaths: trimmedToolPaths };
-                  setForm(next);
-                  await saveSettings(next);
-                  await loadBootstrap({ preserveDraft: true });
+                  const ok = await saveSettings({ toolPaths: trimmedToolPaths });
+                  if (ok) {
+                    setToolPaths(trimmedToolPaths);
+                    await loadBootstrap({ preserveDraft: true });
+                  }
                 } finally {
                   setSavingPaths(false);
                 }
@@ -563,15 +588,12 @@ export function SettingsPage() {
               <Label className="font-mono text-[11px]">{item.label}</Label>
               <Input
                 className="font-mono text-[12px]"
-                value={form.toolPaths[item.key] ?? ""}
+                value={toolPaths[item.key] ?? ""}
                 placeholder={item.ph}
                 onChange={(e) =>
-                  setForm((prev) => ({
+                  setToolPaths((prev) => ({
                     ...prev,
-                    toolPaths: {
-                      ...prev.toolPaths,
-                      [item.key]: e.target.value === "" ? null : e.target.value,
-                    },
+                    [item.key]: e.target.value === "" ? null : e.target.value,
                   }))
                 }
               />
@@ -586,7 +608,11 @@ export function SettingsPage() {
         action={
           <button
             type="button"
-            onClick={() => void openExternalUrl(RELEASES_URL)}
+            onClick={() =>
+              void openExternalUrl(RELEASES_URL).catch((err) =>
+                addToast("error", parseBackendError(err).message),
+              )
+            }
             className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
           >
             <span>GitHub Releases</span>
@@ -596,7 +622,7 @@ export function SettingsPage() {
       >
         <InsetRow
           icon={<SshiftLogo size={20} />}
-          title={`SSHift v${currentVersion ?? "0.1.0"}`}
+          title={`SSHift v${displayVersion}`}
           badge={
             updateStatus === "available" && availableVersion ? (
               <Badge variant="success">
@@ -721,7 +747,7 @@ export function SettingsPage() {
           }
         >
           <Switch
-            checked={form.autoCheckUpdates}
+            checked={settings.autoCheckUpdates}
             onCheckedChange={(autoCheckUpdates) => applyImmediate({ autoCheckUpdates })}
             aria-label={zh ? "启动时静默检查更新" : "Check for updates on launch"}
           />
@@ -751,13 +777,62 @@ export function SettingsPage() {
       {/* Discreet signature footer */}
       <div className="flex items-center justify-center gap-2 pt-2 text-[11px] text-muted-foreground/75">
         <SshiftLogo size={15} />
-        <span>{t.settings.aboutPrivacy}</span>
+        <span>{`SSHift v${displayVersion} · ${t.settings.aboutPrivacy}`}</span>
       </div>
+
+      {/* Confirm discarding staged draft changes when entering read-only mode */}
+      <Modal
+        open={confirmReadOnlyOpen}
+        onClose={enteringReadOnly ? undefined : () => setConfirmReadOnlyOpen(false)}
+        title={zh ? "切换为只读观察模式" : "Switch to Read-Only Mode"}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={enteringReadOnly}
+                onClick={() => setConfirmReadOnlyOpen(false)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={enteringReadOnly}
+                onClick={async () => {
+                  setEnteringReadOnly(true);
+                  try {
+                    await enterReadOnly(false);
+                    setConfirmReadOnlyOpen(false);
+                  } finally {
+                    setEnteringReadOnly(false);
+                  }
+                }}
+              >
+                {enteringReadOnly
+                  ? t.common.loading
+                  : zh
+                    ? "放弃草稿并切换"
+                    : "Discard & Switch"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+          {zh
+            ? `当前有 ${pendingDraftCount} 项尚未应用的草稿变更。切换为只读观察模式会放弃这些暂存草稿，确定继续吗？`
+            : `You have ${pendingDraftCount} staged draft change(s) that have not been applied. Switching to Read-Only mode will discard them. Continue?`}
+        </p>
+      </Modal>
 
       {/* Rule Pack Import Modal */}
       <Modal
         open={importOpen}
-        onClose={importBusy ? undefined : () => setImportOpen(false)}
+        onClose={importBusy ? undefined : closeImportModal}
         title={t.settings.importModalTitle}
         subtitle={t.settings.importModalSub}
         badge={<Badge variant="warning">{t.diffModal.forcedTag}</Badge>}
@@ -772,7 +847,7 @@ export function SettingsPage() {
                 variant="outline"
                 size="sm"
                 disabled={importBusy}
-                onClick={() => setImportOpen(false)}
+                onClick={closeImportModal}
               >
                 {t.common.cancel}
               </Button>
@@ -803,7 +878,9 @@ export function SettingsPage() {
               fullWidth
               value={importMode}
               onChange={(mode) => {
+                if (mode === importMode) return;
                 importSeqRef.current++;
+                setImportBusy(false);
                 setImportMode(mode);
                 setImportPlan(null);
                 if (importJson.trim() || importFilePath) {
@@ -821,7 +898,12 @@ export function SettingsPage() {
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <Button variant="outline" size="sm" onClick={() => void handlePickImportFile()}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={importBusy}
+              onClick={() => void handlePickImportFile()}
+            >
               <FolderOpen className="h-3.5 w-3.5" />
               {t.settings.pickJsonFile}
             </Button>
@@ -834,15 +916,17 @@ export function SettingsPage() {
 
           <textarea
             value={importJson}
+            disabled={importBusy}
             onChange={(e) => {
               importSeqRef.current++;
+              setImportBusy(false);
               setImportJson(e.target.value);
               if (e.target.value.trim()) setImportFilePath(null);
               setImportPlan(null);
             }}
             placeholder={t.settings.pasteJsonPh}
             rows={7}
-            className="w-full rounded-[8px] border border-input bg-card p-3 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="w-full rounded-[8px] border border-input bg-card p-3 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
           />
 
           {importPlan && (

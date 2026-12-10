@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::generator::{
-    case_variants, format_ssh_command_key_arg, normalize_gitdir_path, resolve_scope_endpoints,
+    build_endpoint_ssh_command, case_variants, effective_default_fallback_profile,
+    normalize_gitdir_path, resolve_scope_endpoints,
 };
 use crate::core::parser::{expand_tilde, extract_host_from_git_url};
 use crate::models::{
@@ -64,11 +65,72 @@ fn wildmatch_dp(p: &[char], t: &[char]) -> bool {
 
 pub fn is_url_input(input: &str) -> bool {
     let t = input.trim();
-    t.starts_with("ssh://")
+    if t.starts_with("ssh://")
         || t.starts_with("https://")
         || t.starts_with("http://")
         || t.starts_with("git://")
-        || (t.contains('@') && t.contains(':') && !t.starts_with('/'))
+    {
+        return true;
+    }
+    if let (Some(at), Some(colon)) = (t.find('@'), t.find(':')) {
+        let before_colon = &t[..colon];
+        return at > 0
+            && at < colon
+            && !before_colon.contains('/')
+            && !before_colon.contains('\\');
+    }
+    false
+}
+
+/// Evaluate Git `includeIf` ordering, placing external rules declared before the managed block
+/// ahead of managed rules and external rules declared after the managed block behind them.
+pub fn order_rules<'a>(
+    compiled_rules: &'a [GitIncludeRule],
+    external_rules: &'a [GitIncludeRule],
+) -> Vec<&'a GitIncludeRule> {
+    external_rules
+        .iter()
+        .filter(|r| r.enabled && !r.after_managed_block)
+        .chain(compiled_rules.iter().filter(|r| r.enabled))
+        .chain(
+            external_rules
+                .iter()
+                .filter(|r| r.enabled && r.after_managed_block),
+        )
+        .collect()
+}
+
+/// Match a `gitdir:` / `gitdir/i:` pattern against a normalized directory path without forcing
+/// a trailing `/` onto wildcard patterns such as `~/work/**`.
+pub fn matches_gitdir_pattern(
+    pattern: &str,
+    input_dir: &str,
+    home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let expanded_pat = expand_tilde(pattern, home_dir);
+    let pat_slashed = expanded_pat.to_string_lossy().replace('\\', "/");
+    if pat_slashed.is_empty() {
+        return false;
+    }
+    let norm_dir = normalize_gitdir_path(input_dir);
+    if pat_slashed.contains(['*', '?', '[']) {
+        if pat_slashed.ends_with('/') {
+            let glob_pat = format!("{pat_slashed}**");
+            wildmatch(&glob_pat, &norm_dir, case_insensitive)
+        } else {
+            let trimmed_dir = norm_dir.trim_end_matches('/');
+            wildmatch(&pat_slashed, trimmed_dir, case_insensitive)
+                || wildmatch(&pat_slashed, &norm_dir, case_insensitive)
+        }
+    } else {
+        let norm_pat = normalize_gitdir_path(&pat_slashed);
+        if case_insensitive {
+            norm_dir.to_lowercase().starts_with(&norm_pat.to_lowercase())
+        } else {
+            norm_dir.starts_with(&norm_pat)
+        }
+    }
 }
 
 fn parse_remotes_from_git_config(content: &str) -> Vec<String> {
@@ -329,8 +391,9 @@ fn find_default_host_endpoint<'a>(
     for p in iter_profiles {
         for ep in &p.endpoints {
             let hn = ep.hostname.trim();
+            let has_non_empty_alias = ep.aliases.iter().any(|a| !a.trim().is_empty());
             let claims_host = ep.is_default_host
-                || (ep.aliases.is_empty() && p.route_strategy != RouteStrategy::SshCommand);
+                || (!has_non_empty_alias && p.route_strategy != RouteStrategy::SshCommand);
             if claims_host && !hn.is_empty() && hn.eq_ignore_ascii_case(host) {
                 return Some(ep);
             }
@@ -339,13 +402,8 @@ fn find_default_host_endpoint<'a>(
     None
 }
 
-fn build_ssh_command_preview(ep: &SshEndpoint) -> String {
-    let key_arg = format_ssh_command_key_arg(&ep.key_path);
-    let mut cmd = format!("ssh -i {key_arg} -o IdentitiesOnly=yes");
-    if ep.port != 22 {
-        cmd.push_str(&format!(" -p {}", ep.port));
-    }
-    cmd
+fn build_ssh_command_preview(ep: &SshEndpoint) -> Option<String> {
+    build_endpoint_ssh_command(&ep.key_path, ep.port).ok()
 }
 
 /// Merge OpenSSH `ssh -G` output onto a computed `RouteTestResult`, keeping `core.sshCommand` key overrides authoritative.
@@ -454,17 +512,12 @@ pub fn match_route_with_remotes(
     let trimmed = input.trim();
     let url_mode = is_url_input(trimmed);
 
-    let all_rules: Vec<&GitIncludeRule> = external_rules
-        .iter()
-        .chain(compiled_rules.iter())
-        .filter(|r| r.enabled)
-        .collect();
+    let all_rules = order_rules(compiled_rules, external_rules);
 
     let mut hits: Vec<MatchedRuleHit> = Vec::new();
     let mut last_matched_remote: Option<String> = None;
-    let norm_input_dir = if !url_mode {
-        let expanded = expand_tilde(trimmed, home_dir);
-        normalize_gitdir_path(&expanded.to_string_lossy())
+    let expanded_input_dir = if !url_mode {
+        expand_tilde(trimmed, home_dir).to_string_lossy().to_string()
     } else {
         String::new()
     };
@@ -484,15 +537,7 @@ pub fn match_route_with_remotes(
             RuleKind::RemoteUrl => matched_remote.is_some(),
             RuleKind::Gitdir if !url_mode => {
                 let ci = rule.condition.starts_with("gitdir/i:");
-                let expanded_pat = expand_tilde(&rule.pattern, home_dir);
-                let norm_pat = normalize_gitdir_path(&expanded_pat.to_string_lossy());
-                if ci {
-                    norm_input_dir
-                        .to_lowercase()
-                        .starts_with(&norm_pat.to_lowercase())
-                } else {
-                    norm_input_dir.starts_with(&norm_pat)
-                }
+                matches_gitdir_pattern(&rule.pattern, &expanded_input_dir, home_dir, ci)
             }
             _ => false,
         };
@@ -546,12 +591,7 @@ pub fn match_route_with_remotes(
             match config.protection_mode {
                 ProtectionMode::Strict => (None, None, None, false, true),
                 ProtectionMode::DefaultFallback => {
-                    let fb = config
-                        .default_profile_id
-                        .as_deref()
-                        .and_then(|id| config.profiles.iter().find(|p| p.id == id && p.enabled))
-                        .or_else(|| config.profiles.iter().find(|p| p.enabled));
-                    if let Some(p) = fb {
+                    if let Some(p) = effective_default_fallback_profile(config) {
                         (
                             Some(p.id.clone()),
                             Some(p.git_user_name.clone()),
@@ -594,7 +634,7 @@ pub fn match_route_with_remotes(
         ssh_via = Some("ssh_command".to_string());
         effective_endpoint_id = Some(cmd_ep.id.clone());
         effective_key_path = non_empty_key(cmd_ep);
-        ssh_command_preview = Some(build_ssh_command_preview(cmd_ep));
+        ssh_command_preview = build_ssh_command_preview(cmd_ep);
         if let Some(rw) = rewrite_hit {
             rewritten_url = Some(rw.rewritten_url);
             effective_host_alias = Some(rw.alias);
@@ -957,5 +997,65 @@ mod tests {
         assert_eq!(res.ssh_via.as_deref(), Some("default_host"));
         assert_eq!(res.effective_endpoint_id.as_deref(), Some("ep-corp"));
         assert_eq!(res.effective_key_path.as_deref(), Some("~/.ssh/id_ed25519_corp"));
+    }
+
+    #[test]
+    fn classifies_windows_path_with_at_sign_as_local_path() {
+        assert!(!is_url_input(r"C:\Users\alice@corp\repo"));
+        assert!(!is_url_input("/Users/alice@corp:work/repo"));
+        assert!(is_url_input("git@github.com:acme-org/repo.git"));
+        assert!(is_url_input("ssh://git@github.com/acme-org/repo.git"));
+        assert!(is_url_input("https://github.com/acme-org/repo.git"));
+    }
+
+    #[test]
+    fn matches_wildcard_gitdir_and_external_rule_order() {
+        let home = Path::new("/tmp/home");
+        assert!(matches_gitdir_pattern(
+            "~/work/**",
+            "/tmp/home/work/team/app",
+            home,
+            true
+        ));
+        assert!(!matches_gitdir_pattern(
+            "~/work/app",
+            "/tmp/home/work/app2",
+            home,
+            true
+        ));
+
+        let managed = GitIncludeRule {
+            id: "m1".to_string(),
+            sort_key: "work::gitdir".to_string(),
+            profile_id: "work".to_string(),
+            profile_name: "Work".to_string(),
+            profile_color: "#3b82f6".to_string(),
+            scope_id: None,
+            kind: RuleKind::Gitdir,
+            condition: "gitdir/i:~/work/".to_string(),
+            pattern: "~/work/".to_string(),
+            target_path: "~/.gitconfig.d/work".to_string(),
+            protocol: None,
+            auto_generated: true,
+            external: false,
+            after_managed_block: false,
+            enabled: true,
+            order_index: 0,
+        };
+        let mut ext_after = managed.clone();
+        ext_after.id = "ext-after".to_string();
+        ext_after.profile_id = "external:0".to_string();
+        ext_after.external = true;
+        ext_after.after_managed_block = true;
+
+        let res = match_route(
+            "/tmp/home/work/repo",
+            &ManagedConfig::default(),
+            &[managed],
+            &[ext_after],
+            home,
+            None,
+        );
+        assert_eq!(res.winner_profile_id.as_deref(), Some("external:0"));
     }
 }

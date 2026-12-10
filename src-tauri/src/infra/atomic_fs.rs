@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 use crate::core::generator::PathContext;
 use crate::error::{AppError, AppResult};
@@ -33,7 +34,8 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_name = format!(".{name}.sshift.tmp.{pid}.{nanos}");
+    let nonce = Uuid::new_v4().simple();
+    let tmp_name = format!(".{name}.sshift.tmp.{pid}.{nanos}.{nonce}");
     match target.parent() {
         Some(p) => p.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -42,7 +44,17 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
 
 /// Atomic file write: write sibling temp file -> apply & verify permissions -> fsync -> atomic rename.
 pub fn atomic_write(path: &Path, content: &str, strict_600: bool) -> AppResult<()> {
-    ensure_parent_dir(path, strict_600)?;
+    atomic_write_with_dir_mode(path, content, strict_600, strict_600)
+}
+
+/// Atomic file write with independent control over whether the parent directory is tightened.
+pub fn atomic_write_with_dir_mode(
+    path: &Path,
+    content: &str,
+    strict_600: bool,
+    strict_parent_dir: bool,
+) -> AppResult<()> {
+    ensure_parent_dir(path, strict_parent_dir)?;
     let tmp_path = temp_sibling_path(path);
 
     let write_res = (|| -> AppResult<()> {
@@ -75,7 +87,9 @@ pub fn atomic_write(path: &Path, content: &str, strict_600: bool) -> AppResult<(
         #[cfg(target_os = "windows")]
         {
             if path.exists() {
-                let bak = temp_sibling_path(path).with_extension("bak");
+                let mut bak_os = temp_sibling_path(path).into_os_string();
+                bak_os.push(".bak");
+                let bak = PathBuf::from(bak_os);
                 fs::rename(path, &bak)?;
                 if let Err(e) = fs::rename(&tmp_path, path) {
                     let _ = fs::rename(&bak, path);
@@ -102,10 +116,11 @@ pub fn atomic_write(path: &Path, content: &str, strict_600: bool) -> AppResult<(
 
 pub fn load_store(paths: &PathContext) -> AppResult<Option<PersistedStore>> {
     let store_path = paths.store_path();
-    if !store_path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&store_path)?;
+    let raw = match fs::read_to_string(&store_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let parsed: PersistedStore = serde_json::from_str(&raw)?;
     Ok(Some(parsed))
 }
@@ -113,7 +128,8 @@ pub fn load_store(paths: &PathContext) -> AppResult<Option<PersistedStore>> {
 pub fn save_store(paths: &PathContext, store: &PersistedStore) -> AppResult<()> {
     let store_path = paths.store_path();
     let json = serde_json::to_string_pretty(store)?;
-    atomic_write(&store_path, &json, true)
+    // Restrict only state.json itself; never re-ACL app_data_dir.
+    atomic_write_with_dir_mode(&store_path, &json, true, false)
 }
 
 #[cfg(test)]

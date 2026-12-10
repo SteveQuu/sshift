@@ -82,14 +82,17 @@ export function KeyGenerateDrawer({
   const { zh, t } = useI18n();
   const health = useAppStore((s) => s.health);
   const keys = useAppStore((s) => s.keys);
-  const draft = useAppStore((s) => s.draftConfig);
+  const committed = useAppStore((s) => s.committedConfig);
   const refreshKeys = useAppStore((s) => s.refreshKeys);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const addToast = useAppStore((s) => s.addToast);
 
   const isMac = health?.os === "macos";
   const isRotate = Boolean(rotateTarget);
-  const isReadOnly = draft.protectionMode === "read_only";
+  const isReadOnly = committed.protectionMode === "read_only";
+  const readOnlyTip = zh
+    ? "当前为只读观察模式，请先前往设置页切换防串号模式"
+    : "Exit Read-Only mode in Settings first";
 
   const existingNames = useMemo(() => keys.map((k) => k.filename), [keys]);
   const existingNameSet = useMemo(
@@ -174,7 +177,7 @@ export function KeyGenerateDrawer({
   const wasAutoDeduped =
     !filenameTouched && suggestedUniqueName !== baseAutoName && trimmedFilename === suggestedUniqueName;
   const hasFilenameError = isDuplicate || (filenameTouched && Boolean(formatError));
-  const canSubmit = !busy && !formatError && !isDuplicate;
+  const canSubmit = !busy && !isReadOnly && !formatError && !isDuplicate;
 
   const advancedSummary = useMemo(() => {
     const algoPart =
@@ -215,8 +218,12 @@ export function KeyGenerateDrawer({
       );
 
       if (rotateTarget) {
-        const next = structuredClone(draft);
-        let replaced = 0;
+        const next = structuredClone(useAppStore.getState().draftConfig);
+        let replacedEndpoints = 0;
+        let replacedSigning = 0;
+        const oldPubDisplay = `${rotateTarget.displayPath}.pub`;
+        const oldPubAbs = `${rotateTarget.path}.pub`;
+        const newPubDisplay = `${created.displayPath}.pub`;
         for (const p of next.profiles) {
           for (const ep of p.endpoints) {
             if (
@@ -226,17 +233,25 @@ export function KeyGenerateDrawer({
             ) {
               ep.keyId = created.id;
               ep.keyPath = created.displayPath;
-              replaced++;
+              replacedEndpoints++;
             }
+          }
+          if (
+            p.signingKeyPath === oldPubDisplay ||
+            p.signingKeyPath === oldPubAbs ||
+            (rotateTarget.publicKeyPath && p.signingKeyPath === rotateTarget.publicKeyPath)
+          ) {
+            p.signingKeyPath = newPubDisplay;
+            replacedSigning++;
           }
         }
         onClose();
-        if (replaced > 0) {
+        if (replacedEndpoints > 0 || replacedSigning > 0) {
           await commitOrStage({
             nextConfig: next,
             reason: zh
-              ? `密钥轮换：${rotateTarget.filename} → ${created.filename}（更新 ${replaced} 个端点）`
-              : `Rotate key: ${rotateTarget.filename} → ${created.filename} (${replaced} endpoint(s))`,
+              ? `密钥轮换：${rotateTarget.filename} → ${created.filename}（更新 ${replacedEndpoints} 个端点${replacedSigning > 0 ? `、${replacedSigning} 处签名公钥` : ""}）`
+              : `Rotate key: ${rotateTarget.filename} → ${created.filename} (${replacedEndpoints} endpoint(s)${replacedSigning > 0 ? `, ${replacedSigning} signing key(s)` : ""})`,
             forceDiff: true,
           });
         }
@@ -289,7 +304,11 @@ export function KeyGenerateDrawer({
 
   const handleCopyCreatedPub = async () => {
     if (!createdKey?.publicKeyText) return;
-    await copyToClipboard(createdKey.publicKeyText);
+    const ok = await copyToClipboard(createdKey.publicKeyText);
+    if (!ok) {
+      addToast("error", zh ? "复制失败，请重试" : "Failed to copy to clipboard");
+      return;
+    }
     setCopiedPub(true);
     addToast("success", `${t.common.copied}: ${createdKey.filename}.pub`);
     setTimeout(() => setCopiedPub(false), 1800);
@@ -298,7 +317,7 @@ export function KeyGenerateDrawer({
   return (
     <Drawer
       open={open}
-      onClose={busy ? () => {} : onClose}
+      onClose={busy ? undefined : onClose}
       title={
         createdKey
           ? zh
@@ -326,13 +345,7 @@ export function KeyGenerateDrawer({
               <Button
                 size="sm"
                 disabled={isReadOnly}
-                title={
-                  isReadOnly
-                    ? zh
-                      ? "当前为只读观察模式，请先在纵览或设置页切换防串号模式"
-                      : "Exit Read-Only mode in Dashboard or Settings first"
-                    : undefined
-                }
+                title={isReadOnly ? readOnlyTip : undefined}
                 onClick={() => {
                   const nextPrefill = createdPrefill;
                   onClose();
@@ -357,6 +370,7 @@ export function KeyGenerateDrawer({
               <Button
                 size="sm"
                 disabled={!canSubmit}
+                title={isReadOnly ? readOnlyTip : undefined}
                 onClick={() => void handleSubmit()}
               >
                 {isRotate ? (
@@ -433,7 +447,11 @@ export function KeyGenerateDrawer({
                   key={pk}
                   variant={idx === 0 && createdPrefill?.platform === pk ? "secondary" : "outline"}
                   size="xs"
-                  onClick={() => void openExternalUrl(PLATFORM_PRESETS[pk].keySettingsUrl)}
+                  onClick={() =>
+                    void openExternalUrl(PLATFORM_PRESETS[pk].keySettingsUrl).catch((err) =>
+                      addToast("error", parseBackendError(err).message),
+                    )
+                  }
                 >
                   <PlatformIcon platform={pk} className="h-3 w-3 opacity-80" />
                   {PLATFORM_PRESETS[pk].label}

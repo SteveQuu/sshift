@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::core::generator::PlannedFile;
@@ -41,13 +41,35 @@ pub fn compute_live_hashes(paths: &[std::path::PathBuf]) -> FileHashes {
     FileHashes { files }
 }
 
-pub fn verify_hashes(expected: &FileHashes) -> Result<(), String> {
+/// Verify caller-supplied base hashes strictly against the planned files allowlist.
+/// - Rejects any path outside `planned` (never hashes arbitrary paths).
+/// - Compares every supplied entry against the freshly loaded `pf.original` contents.
+/// - Requires every changed file (`pf.original != pf.proposed`) to be present in `expected.files`.
+pub fn verify_hashes(expected: &FileHashes, planned: &[PlannedFile]) -> Result<(), String> {
+    let mut planned_map: HashMap<String, Option<&str>> = HashMap::with_capacity(planned.len());
+    for pf in planned {
+        planned_map.insert(pf.path.to_string_lossy().to_string(), pf.original.as_deref());
+    }
+
     for (path_str, expected_hash) in &expected.files {
-        let current_hash = hash_file_if_exists(Path::new(path_str));
+        let Some(orig_opt) = planned_map.get(path_str) else {
+            return Err(path_str.clone());
+        };
+        let current_hash = orig_opt.map(sha256_str).unwrap_or_default();
         if &current_hash != expected_hash {
             return Err(path_str.clone());
         }
     }
+
+    for pf in planned {
+        if pf.original != pf.proposed {
+            let key = pf.path.to_string_lossy().to_string();
+            if !expected.files.contains_key(&key) {
+                return Err(key);
+            }
+        }
+    }
+
     Ok(())
 }
 

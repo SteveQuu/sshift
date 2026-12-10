@@ -1,18 +1,21 @@
+use chrono::Utc;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, State};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use crate::core::diff::{
     build_file_diff, compute_hashes_for_planned, compute_live_hashes, sha256_str, verify_hashes,
 };
 use crate::core::generator::{
-    build_apply_plan, build_rule_pack, compile_rules, prepare_rule_pack_import,
-    reject_if_contains_private_key, PathContext,
+    build_apply_plan, build_rule_pack, compile_rules, contains_control_chars,
+    contains_private_key_header, prepare_rule_pack_import, reject_if_contains_private_key,
+    PathContext, GENERATED_IDENTITY_MARKER,
 };
 use crate::core::managed_block::{build_segments, split_managed_block};
 use crate::core::matcher::{
@@ -26,13 +29,16 @@ use crate::core::validator::validate_config;
 use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
-    delete_ssh_key_to_trash, generate_ssh_key, probe_environment, probe_ssh_identity,
-    resolve_ssh_host, scan_ssh_keys, test_ssh_connection, validate_safe_key_filename,
+    delete_ssh_key_to_trash, generate_ssh_key, probe_environment, probe_git_health,
+    probe_ssh_identity, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
+    validate_safe_key_filename,
 };
 use crate::infra::perm_fixer::{fix_key_permission, fix_ssh_dir_permission};
 use crate::infra::snapshot::{
-    clear_snapshots, create_snapshot, delete_snapshot, diff_snapshot_rollback,
-    get_snapshot_storage_info, list_snapshots, load_snapshot_config, rollback_snapshot,
+    clear_snapshots, create_snapshot, delete_snapshot,
+    diff_snapshot_rollback_with_extra_removals, get_snapshot_storage_info,
+    is_valid_snapshot_relative_name, list_snapshots, load_snapshot_config, load_snapshot_meta,
+    read_snapshot_blob, restore_snapshot_without_backup, rollback_snapshot_with_extra_removals,
     save_snapshot_config,
 };
 use crate::models::{
@@ -40,10 +46,10 @@ use crate::models::{
     CloseBehavior, DiffPreview, DiscoveredSshHost, FileChangeKind, FileDiff, FileHashes,
     GenerateKeyRequest, GitIncludeRule, InstalledEditor, IssueSeverity, LocalDirStatus,
     ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode, Protocol, PublishRepoRequest,
-    PublishRepoResult, RawConfigFileView, RepoSwitchMode,
-    RewriteUrlPreview, RouteTestResult, RuleKind, RulePackImportMode, RulePackImportPlan,
-    ScanReposResult, SmartCloneRequest, SmartCloneResult, SnapshotMeta, SnapshotStorageInfo,
-    SshKeyMeta, SshTestResult, StripInstructions,
+    PublishRepoResult, RawConfigFileView, RepoSwitchMode, RewriteUrlPreview, RouteStrategy,
+    RouteTestResult, RuleKind, RulePackImportMode, RulePackImportPlan, ScanReposResult,
+    SmartCloneRequest, SmartCloneResult, SnapshotMeta, SnapshotStorageInfo, SshKeyMeta,
+    SshTestResult, StripInstructions,
 };
 use crate::scanner;
 use crate::tray::{detect_system_locale, update_tray_menu};
@@ -51,25 +57,56 @@ use crate::tray::{detect_system_locale, update_tray_menu};
 pub struct AppState {
     pub paths: PathContext,
     pub store: Mutex<PersistedStore>,
+    pub write_lock: tokio::sync::Mutex<()>,
+    pub corrupt_store_backup: Option<String>,
     pub should_exit: AtomicBool,
     pub keep_alive_on_close: AtomicBool,
     pub system_locale: String,
 }
 
+fn default_persisted_store() -> PersistedStore {
+    PersistedStore {
+        version: 1,
+        config: ManagedConfig::default(),
+        settings: AppSettings::default(),
+        last_tests: BTreeMap::new(),
+    }
+}
+
+fn backup_corrupt_store(paths: &PathContext) -> Option<String> {
+    let store_path = paths.store_path();
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let mut backup_path = paths.app_data_dir.join(format!("state.json.corrupt.{ts}"));
+    if backup_path.exists() {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        backup_path = paths
+            .app_data_dir
+            .join(format!("state.json.corrupt.{ts}.{short}"));
+    }
+    if fs::rename(&store_path, &backup_path).is_ok() {
+        return Some(backup_path.to_string_lossy().to_string());
+    }
+    if fs::copy(&store_path, &backup_path).is_ok() {
+        return Some(backup_path.to_string_lossy().to_string());
+    }
+    None
+}
+
 impl AppState {
     pub fn new(paths: PathContext) -> Self {
-        let store = load_store(&paths)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| PersistedStore {
-                version: 1,
-                config: ManagedConfig::default(),
-                settings: AppSettings::default(),
-                last_tests: BTreeMap::new(),
-            });
+        let (store, corrupt_store_backup) = match load_store(&paths) {
+            Ok(Some(s)) => (s, None),
+            Ok(None) => (default_persisted_store(), None),
+            Err(_) => {
+                let backup = backup_corrupt_store(&paths);
+                (default_persisted_store(), backup)
+            }
+        };
         Self {
             paths,
             store: Mutex::new(store),
+            write_lock: tokio::sync::Mutex::new(()),
+            corrupt_store_backup,
             should_exit: AtomicBool::new(false),
             keep_alive_on_close: AtomicBool::new(false),
             system_locale: detect_system_locale(),
@@ -161,6 +198,7 @@ fn read_external_context(paths: &PathContext) -> (Vec<DiscoveredSshHost>, Vec<Gi
                 protocol,
                 auto_generated: false,
                 external: true,
+                after_managed_block: inc.after_managed_block,
                 enabled: true,
                 order_index: idx,
             }
@@ -186,9 +224,10 @@ fn tracked_native_paths(paths: &PathContext, config: &ManagedConfig) -> Vec<Path
 }
 
 #[tauri::command]
-pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<BootstrapPayload> {
+pub async fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<BootstrapPayload> {
     let paths = state.paths.clone();
     let system_locale = state.system_locale.clone();
+    let corrupt_store_backup = state.corrupt_store_backup.clone();
     let (mut config, mut settings, last_tests) = {
         let store = state
             .store
@@ -262,6 +301,7 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<BootstrapPayload
                 base_hashes,
                 last_tests,
                 system_locale,
+                corrupt_store_backup,
             },
             recovered_pair,
         ))
@@ -270,14 +310,36 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<BootstrapPayload
     .map_err(|e| AppError::Other(e.to_string()))??;
 
     if let Some((rec_cfg, rec_onboarded)) = recovered_pair {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-        if !store.settings.onboarding_completed && store.config.profiles.is_empty() {
-            store.config = rec_cfg;
-            store.settings.onboarding_completed = rec_onboarded;
-            let _ = save_store(&state.paths, &store);
+        let _write_guard = state.write_lock.lock().await;
+        let next_opt = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+            if !store.settings.onboarding_completed && store.config.profiles.is_empty() {
+                let mut next = store.clone();
+                next.config = rec_cfg;
+                next.settings.onboarding_completed = rec_onboarded;
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next_store) = next_opt {
+            let paths = state.paths.clone();
+            let to_save = next_store.clone();
+            let saved = tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
+                .await
+                .map_err(|e| AppError::Other(e.to_string()))?;
+            if saved.is_ok() {
+                let mut store = state
+                    .store
+                    .lock()
+                    .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+                *store = next_store;
+                drop(store);
+                update_tray_menu(&app, &state);
+            }
         }
     }
 
@@ -303,7 +365,7 @@ pub async fn preview_apply(
     };
 
     tokio::task::spawn_blocking(move || -> AppResult<DiffPreview> {
-        let health = probe_environment(&paths, &tool_paths);
+        let health = probe_git_health(&paths, &tool_paths);
         let keys = scan_ssh_keys(&paths, &draft_config, &tool_paths)?;
         let (mut external_hosts, _) = read_external_context(&paths);
 
@@ -319,7 +381,7 @@ pub async fn preview_apply(
         }
 
         let (planned, compiled_rules) =
-            build_apply_plan(&paths, &draft_config, &managed_profile_ids, strip.as_ref());
+            build_apply_plan(&paths, &draft_config, &managed_profile_ids, strip.as_ref())?;
 
         let base_hashes = compute_hashes_for_planned(&planned);
         let mut files = Vec::new();
@@ -368,7 +430,7 @@ pub async fn preview_apply(
 }
 
 #[tauri::command]
-pub fn apply_changes(
+pub async fn apply_changes(
     app: AppHandle,
     state: State<'_, AppState>,
     mut draft_config: ManagedConfig,
@@ -377,232 +439,326 @@ pub fn apply_changes(
     strip: Option<StripInstructions>,
     complete_onboarding: Option<bool>,
 ) -> AppResult<ApplyResult> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-
-    // Only allow ReadOnly payload when transitioning into ReadOnly or finishing onboarding.
-    let entering_read_only = draft_config.protection_mode == ProtectionMode::ReadOnly;
-    if entering_read_only {
-        if store.config.protection_mode == ProtectionMode::ReadOnly
-            && complete_onboarding != Some(true)
-        {
-            return Err(AppError::ReadOnlyMode);
-        }
-        store.config.protection_mode = ProtectionMode::ReadOnly;
-        if complete_onboarding == Some(true) {
-            store.settings.onboarding_completed = true;
-        }
-        save_store(&state.paths, &store)?;
-        let new_hashes = compute_live_hashes(&tracked_native_paths(&state.paths, &store.config));
-        drop(store);
-        update_tray_menu(&app, &state);
-        return Ok(ApplyResult {
-            snapshot_id: None,
-            applied_files: Vec::new(),
-            new_hashes,
-            config: state
-                .store
-                .lock()
-                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?
-                .config
-                .clone(),
-        });
-    }
-
-    // Verify external file modification hashes BEFORE touching disk
-    if let Err(changed_path) = verify_hashes(&expected_hashes) {
-        return Err(AppError::ExternalModification(changed_path));
-    }
-
-    // Validate before writing
-    let health = probe_environment(&state.paths, &store.settings.tool_paths);
-    let keys = scan_ssh_keys(&state.paths, &draft_config, &store.settings.tool_paths)?;
-    let (mut external_hosts, _) = read_external_context(&state.paths);
-    if let Some(ref s) = strip {
-        if !s.ssh_config_ranges.is_empty() {
-            external_hosts.retain(|eh| {
-                !s.ssh_config_ranges
-                    .iter()
-                    .any(|r| eh.line_range.start >= r.start && eh.line_range.end <= r.end)
-            });
-        }
-    }
-
-    let (planned, compiled_rules) = build_apply_plan(
-        &state.paths,
-        &draft_config,
-        &store.config.managed_profile_ids,
-        strip.as_ref(),
-    );
-
-    let issues = validate_config(
-        &draft_config,
-        &compiled_rules,
-        &external_hosts,
-        &keys,
-        &health,
-        &state.paths.home_dir,
-    );
-    if let Some(err_issue) = issues.iter().find(|i| i.severity == IssueSeverity::Error) {
-        return Err(AppError::Validation(err_issue.message_en.clone()));
-    }
-
-    let changed_items: Vec<_> = planned
-        .iter()
-        .filter(|pf| pf.original != pf.proposed)
-        .collect();
-
-    let snapshot_id = if !changed_items.is_empty() {
-        let targets: Vec<PathBuf> = changed_items.iter().map(|pf| pf.path.clone()).collect();
-        let snap = create_snapshot(&state.paths, &targets, &reason)?;
-        let _ = save_snapshot_config(&state.paths, &snap.id, &store.config);
-        Some(snap.id)
-    } else {
-        None
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let current_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        store.clone()
     };
 
-    let mut applied_files = Vec::new();
-    for pf in changed_items {
-        match &pf.proposed {
-            Some(content) => {
-                atomic_write(&pf.path, content, pf.strict_perm)?;
-                applied_files.push(pf.display_path.clone());
+    let (next_store, result) =
+        tokio::task::spawn_blocking(move || -> AppResult<(PersistedStore, ApplyResult)> {
+            // Only allow ReadOnly payload when transitioning into ReadOnly or finishing onboarding.
+            if draft_config.protection_mode == ProtectionMode::ReadOnly {
+                if current_store.config.protection_mode == ProtectionMode::ReadOnly
+                    && complete_onboarding != Some(true)
+                {
+                    return Err(AppError::ReadOnlyMode);
+                }
+                let mut next = current_store;
+                next.config.protection_mode = ProtectionMode::ReadOnly;
+                if complete_onboarding == Some(true) {
+                    next.settings.onboarding_completed = true;
+                }
+                save_store(&paths, &next)?;
+                let new_hashes = compute_live_hashes(&tracked_native_paths(&paths, &next.config));
+                let cfg_out = next.config.clone();
+                return Ok((
+                    next,
+                    ApplyResult {
+                        snapshot_id: None,
+                        applied_files: Vec::new(),
+                        new_hashes,
+                        config: cfg_out,
+                    },
+                ));
             }
-            None => {
-                if pf.path.exists() {
-                    fs::remove_file(&pf.path)?;
-                    applied_files.push(pf.display_path.clone());
+
+            // Probe environment & keys before reading native files to minimize TOCTOU window
+            let health = probe_git_health(&paths, &current_store.settings.tool_paths);
+            let keys = scan_ssh_keys(&paths, &draft_config, &current_store.settings.tool_paths)?;
+            let (mut external_hosts, _) = read_external_context(&paths);
+            if let Some(ref s) = strip {
+                if !s.ssh_config_ranges.is_empty() {
+                    external_hosts.retain(|eh| {
+                        !s.ssh_config_ranges
+                            .iter()
+                            .any(|r| eh.line_range.start >= r.start && eh.line_range.end <= r.end)
+                    });
                 }
             }
-        }
+
+            let (planned, compiled_rules) = build_apply_plan(
+                &paths,
+                &draft_config,
+                &current_store.config.managed_profile_ids,
+                strip.as_ref(),
+            )?;
+
+            // Verify caller base hashes strictly against freshly built `pf.original` allowlist
+            if let Err(changed_path) = verify_hashes(&expected_hashes, &planned) {
+                return Err(AppError::ExternalModification(changed_path));
+            }
+
+            let issues = validate_config(
+                &draft_config,
+                &compiled_rules,
+                &external_hosts,
+                &keys,
+                &health,
+                &paths.home_dir,
+            );
+            if let Some(err_issue) = issues.iter().find(|i| i.severity == IssueSeverity::Error) {
+                return Err(AppError::Validation(err_issue.message_en.clone()));
+            }
+
+            let changed_items: Vec<_> = planned
+                .iter()
+                .filter(|pf| pf.original != pf.proposed)
+                .collect();
+
+            let snapshot_id = if !changed_items.is_empty() {
+                let targets: Vec<PathBuf> = changed_items.iter().map(|pf| pf.path.clone()).collect();
+                let snap = create_snapshot(&paths, &targets, &reason)?;
+                let _ = save_snapshot_config(&paths, &snap.id, &current_store.config);
+                Some(snap.id)
+            } else {
+                None
+            };
+
+            let write_outcome = (|| -> AppResult<(PersistedStore, Vec<String>)> {
+                let mut applied_files = Vec::new();
+                for pf in &changed_items {
+                    match &pf.proposed {
+                        Some(content) => {
+                            atomic_write(&pf.path, content, pf.strict_perm)?;
+                            applied_files.push(pf.display_path.clone());
+                        }
+                        None => {
+                            if fs::symlink_metadata(&pf.path).is_ok() {
+                                fs::remove_file(&pf.path)?;
+                                applied_files.push(pf.display_path.clone());
+                            }
+                        }
+                    }
+                }
+
+                // Record currently active managed profile IDs so future removals clean up only SSHift files
+                draft_config.managed_profile_ids = draft_config
+                    .profiles
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| sanitize_profile_id(&p.id))
+                    .collect();
+
+                let mut next = current_store;
+                next.config = draft_config.clone();
+                if complete_onboarding == Some(true) {
+                    next.settings.onboarding_completed = true;
+                }
+                save_store(&paths, &next)?;
+                Ok((next, applied_files))
+            })();
+
+            let (next, applied_files) = match write_outcome {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(ref sid) = snapshot_id {
+                        let rollback_note = match restore_snapshot_without_backup(&paths, sid) {
+                            Ok(()) => format!("changes were automatically rolled back from snapshot {sid}"),
+                            Err(rb_err) => format!(
+                                "automatic rollback from snapshot {sid} also encountered an error ({rb_err})"
+                            ),
+                        };
+                        return Err(AppError::Other(format!("{err}; {rollback_note}")));
+                    }
+                    return Err(err);
+                }
+            };
+
+            let new_hashes = compute_live_hashes(&tracked_native_paths(&paths, &next.config));
+            Ok((
+                next,
+                ApplyResult {
+                    snapshot_id,
+                    applied_files,
+                    new_hashes,
+                    config: draft_config,
+                },
+            ))
+        })
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
     }
-
-    // Record currently active managed profile IDs so future removals clean up only SSHift files
-    draft_config.managed_profile_ids = draft_config
-        .profiles
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| sanitize_profile_id(&p.id))
-        .collect();
-
-    store.config = draft_config.clone();
-    if complete_onboarding == Some(true) {
-        store.settings.onboarding_completed = true;
-    }
-    save_store(&state.paths, &store)?;
-
-    let new_hashes = compute_live_hashes(&tracked_native_paths(&state.paths, &store.config));
-    drop(store);
     update_tray_menu(&app, &state);
-
-    Ok(ApplyResult {
-        snapshot_id,
-        applied_files,
-        new_hashes,
-        config: draft_config,
-    })
+    Ok(result)
 }
 
 #[tauri::command]
-pub fn enter_read_only_mode(
+pub async fn enter_read_only_mode(
     app: AppHandle,
     state: State<'_, AppState>,
     complete_onboarding: bool,
 ) -> AppResult<ManagedConfig> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    store.config.protection_mode = ProtectionMode::ReadOnly;
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let mut next_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        store.clone()
+    };
+    next_store.config.protection_mode = ProtectionMode::ReadOnly;
     if complete_onboarding {
-        store.settings.onboarding_completed = true;
+        next_store.settings.onboarding_completed = true;
     }
-    save_store(&state.paths, &store)?;
-    let cfg = store.config.clone();
-    drop(store);
+    let to_save = next_store.clone();
+    tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
+
+    let cfg = next_store.config.clone();
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
+    }
     update_tray_menu(&app, &state);
     Ok(cfg)
 }
 
 #[tauri::command]
-pub fn list_keys(
+pub async fn list_keys(
     state: State<'_, AppState>,
     draft_config: Option<ManagedConfig>,
 ) -> AppResult<Vec<SshKeyMeta>> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    let cfg = draft_config.as_ref().unwrap_or(&store.config);
-    scan_ssh_keys(&state.paths, cfg, &store.settings.tool_paths)
+    let paths = state.paths.clone();
+    let (cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        (
+            draft_config.unwrap_or_else(|| store.config.clone()),
+            store.settings.tool_paths.clone(),
+        )
+    };
+    tokio::task::spawn_blocking(move || scan_ssh_keys(&paths, &cfg, &tool_paths))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn generate_key(
+pub async fn generate_key(
     state: State<'_, AppState>,
     request: GenerateKeyRequest,
 ) -> AppResult<SshKeyMeta> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.settings.onboarding_completed && store.config.protection_mode == ProtectionMode::ReadOnly
-    {
-        return Err(AppError::ReadOnlyMode);
-    }
-    generate_ssh_key(&state.paths, &store.config, &store.settings.tool_paths, &request)
-}
-
-#[tauri::command]
-pub fn fix_key_permissions(state: State<'_, AppState>, key_id: String) -> AppResult<Vec<SshKeyMeta>> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.settings.onboarding_completed && store.config.protection_mode == ProtectionMode::ReadOnly
-    {
-        return Err(AppError::ReadOnlyMode);
-    }
-    if key_id == "__ssh_dir__" {
-        fix_ssh_dir_permission(&state.paths.ssh_dir)?;
-    } else {
-        let filename = validate_safe_key_filename(&key_id)?;
-        let key_path = state.paths.ssh_dir.join(&filename);
-        if !key_path.exists() {
-            return Err(AppError::NotFound(format!("~/.ssh/{filename}")));
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let (cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
         }
-        fix_key_permission(&state.paths.ssh_dir, &key_path)?;
-    }
-    scan_ssh_keys(&state.paths, &store.config, &store.settings.tool_paths)
+        (store.config.clone(), store.settings.tool_paths.clone())
+    };
+    tokio::task::spawn_blocking(move || generate_ssh_key(&paths, &cfg, &tool_paths, &request))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn delete_key(
+pub async fn fix_key_permissions(
+    state: State<'_, AppState>,
+    key_id: String,
+) -> AppResult<Vec<SshKeyMeta>> {
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let (cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        (store.config.clone(), store.settings.tool_paths.clone())
+    };
+    tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
+        if key_id == "__ssh_dir__" {
+            fix_ssh_dir_permission(&paths.ssh_dir)?;
+        } else {
+            let filename = validate_safe_key_filename(&key_id)?;
+            let key_path = paths.ssh_dir.join(&filename);
+            let meta = match fs::symlink_metadata(&key_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(AppError::NotFound(format!("~/.ssh/{filename}")));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(AppError::Validation(format!(
+                    "Refusing to modify permissions on non-regular file: ~/.ssh/{filename}"
+                )));
+            }
+            fix_key_permission(&paths.ssh_dir, &key_path)?;
+        }
+        scan_ssh_keys(&paths, &cfg, &tool_paths)
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn delete_key(
     state: State<'_, AppState>,
     key_id: String,
     confirm_filename: String,
     draft_config: Option<ManagedConfig>,
 ) -> AppResult<Vec<SshKeyMeta>> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.settings.onboarding_completed && store.config.protection_mode == ProtectionMode::ReadOnly
-    {
-        return Err(AppError::ReadOnlyMode);
-    }
-    // Check references in BOTH persisted and draft config to prevent accidental deletion
-    if let Some(ref draft) = draft_config {
-        let mut combined = store.config.clone();
-        combined.profiles.extend(draft.profiles.clone());
-        delete_ssh_key_to_trash(&state.paths, &combined, &key_id, &confirm_filename)?;
-    } else {
-        delete_ssh_key_to_trash(&state.paths, &store.config, &key_id, &confirm_filename)?;
-    }
-    let cfg = draft_config.as_ref().unwrap_or(&store.config);
-    scan_ssh_keys(&state.paths, cfg, &store.settings.tool_paths)
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let (persisted_cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        (store.config.clone(), store.settings.tool_paths.clone())
+    };
+    tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
+        // Check references in BOTH persisted and draft config to prevent accidental deletion
+        if let Some(ref draft) = draft_config {
+            let mut combined = persisted_cfg.clone();
+            combined.profiles.extend(draft.profiles.clone());
+            delete_ssh_key_to_trash(&paths, &combined, &key_id, &confirm_filename)?;
+        } else {
+            delete_ssh_key_to_trash(&paths, &persisted_cfg, &key_id, &confirm_filename)?;
+        }
+        let cfg = draft_config.as_ref().unwrap_or(&persisted_cfg);
+        scan_ssh_keys(&paths, cfg, &tool_paths)
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
@@ -612,26 +768,70 @@ pub async fn test_endpoint_ssh(
     endpoint_id: String,
     target_host: String,
 ) -> AppResult<SshTestResult> {
-    let tool_paths = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?
-        .settings
-        .tool_paths
-        .clone();
+    let (tool_paths, read_only) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        (
+            store.settings.tool_paths.clone(),
+            store.config.protection_mode == ProtectionMode::ReadOnly,
+        )
+    };
     let cfg_path = state.paths.ssh_config_path.clone();
-    let res = test_ssh_connection(&tool_paths, profile_id, endpoint_id.clone(), target_host, Some(&cfg_path)).await;
+    let res = test_ssh_connection(
+        &tool_paths,
+        profile_id,
+        endpoint_id.clone(),
+        target_host,
+        Some(&cfg_path),
+        read_only,
+    )
+    .await;
 
-    if let Ok(mut store) = state.store.lock() {
-        store.last_tests.insert(endpoint_id, res.clone());
-        let _ = save_store(&state.paths, &store);
+    let _write_guard = state.write_lock.lock().await;
+    let next_opt = state.store.lock().ok().map(|s| {
+        let mut next = s.clone();
+        next.last_tests.insert(endpoint_id, res.clone());
+        next
+    });
+    if let Some(next_store) = next_opt {
+        let paths = state.paths.clone();
+        let to_save = next_store.clone();
+        if tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            if let Ok(mut store) = state.store.lock() {
+                *store = next_store;
+            }
+        }
     }
     Ok(res)
 }
 
 #[tauri::command]
 pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec<SshTestResult>> {
-    let (tool_paths, targets) = {
+    enum EndpointProbeTarget {
+        HostAlias {
+            profile_id: String,
+            endpoint_id: String,
+            target_host: String,
+        },
+        DirectSshCommand {
+            profile_id: String,
+            endpoint_id: String,
+            hostname: String,
+            port: u16,
+            user: String,
+            key_path: String,
+            proxy_jump: Option<String>,
+            proxy_command: Option<String>,
+        },
+    }
+
+    let (tool_paths, read_only, targets) = {
         let store = state
             .store
             .lock()
@@ -639,28 +839,107 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
         let mut list = Vec::new();
         for p in store.config.profiles.iter().filter(|p| p.enabled) {
             for ep in &p.endpoints {
+                let first_alias = ep
+                    .aliases
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string);
+                if p.route_strategy == RouteStrategy::SshCommand
+                    && !ep.is_default_host
+                    && first_alias.is_none()
+                {
+                    if !ep.hostname.trim().is_empty() {
+                        list.push(EndpointProbeTarget::DirectSshCommand {
+                            profile_id: p.id.clone(),
+                            endpoint_id: ep.id.clone(),
+                            hostname: ep.hostname.trim().to_string(),
+                            port: ep.port,
+                            user: ep.user.clone(),
+                            key_path: ep.key_path.clone(),
+                            proxy_jump: ep.proxy_jump.clone(),
+                            proxy_command: ep.proxy_command.clone(),
+                        });
+                    }
+                    continue;
+                }
                 let target = if ep.is_default_host {
-                    ep.hostname.clone()
+                    ep.hostname.trim().to_string()
                 } else {
-                    ep.aliases
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| ep.hostname.clone())
+                    first_alias.unwrap_or_else(|| ep.hostname.trim().to_string())
                 };
-                if !target.trim().is_empty() {
-                    list.push((p.id.clone(), ep.id.clone(), target));
+                if !target.is_empty() {
+                    list.push(EndpointProbeTarget::HostAlias {
+                        profile_id: p.id.clone(),
+                        endpoint_id: ep.id.clone(),
+                        target_host: target,
+                    });
                 }
             }
         }
-        (store.settings.tool_paths.clone(), list)
+        (
+            store.settings.tool_paths.clone(),
+            store.config.protection_mode == ProtectionMode::ReadOnly,
+            list,
+        )
     };
 
+    let paths = state.paths.clone();
     let cfg_path = state.paths.ssh_config_path.clone();
     let mut set = JoinSet::new();
-    for (pid, eid, host) in targets {
+    for item in targets {
         let tp = tool_paths.clone();
         let cp = cfg_path.clone();
-        set.spawn(async move { test_ssh_connection(&tp, pid, eid, host, Some(&cp)).await });
+        let p_ctx = paths.clone();
+        set.spawn(async move {
+            match item {
+                EndpointProbeTarget::HostAlias {
+                    profile_id,
+                    endpoint_id,
+                    target_host,
+                } => test_ssh_connection(&tp, profile_id, endpoint_id, target_host, Some(&cp), read_only).await,
+                EndpointProbeTarget::DirectSshCommand {
+                    profile_id,
+                    endpoint_id,
+                    hostname,
+                    port,
+                    user,
+                    key_path,
+                    proxy_jump,
+                    proxy_command,
+                } => match probe_ssh_identity(
+                    &p_ctx,
+                    &tp,
+                    &hostname,
+                    port,
+                    &user,
+                    &key_path,
+                    proxy_jump.as_deref(),
+                    proxy_command.as_deref(),
+                    read_only,
+                )
+                .await
+                {
+                    Ok(mut res) => {
+                        res.profile_id = profile_id;
+                        res.endpoint_id = endpoint_id;
+                        res
+                    }
+                    Err(e) => SshTestResult {
+                        endpoint_id,
+                        profile_id,
+                        target_host: hostname,
+                        success: false,
+                        authenticated_user: None,
+                        exit_code: None,
+                        latency_ms: 0,
+                        summary: e.to_string(),
+                        raw_output: e.to_string(),
+                        tested_at: Utc::now().to_rfc3339(),
+                    },
+                },
+            }
+        });
     }
 
     let mut results = Vec::new();
@@ -670,11 +949,26 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
         }
     }
 
-    if let Ok(mut store) = state.store.lock() {
+    let _write_guard = state.write_lock.lock().await;
+    let next_opt = state.store.lock().ok().map(|s| {
+        let mut next = s.clone();
         for r in &results {
-            store.last_tests.insert(r.endpoint_id.clone(), r.clone());
+            next.last_tests.insert(r.endpoint_id.clone(), r.clone());
         }
-        let _ = save_store(&state.paths, &store);
+        next
+    });
+    if let Some(next_store) = next_opt {
+        let save_paths = state.paths.clone();
+        let to_save = next_store.clone();
+        if tokio::task::spawn_blocking(move || save_store(&save_paths, &to_save))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            if let Ok(mut store) = state.store.lock() {
+                *store = next_store;
+            }
+        }
     }
 
     Ok(results)
@@ -690,13 +984,16 @@ pub async fn detect_ssh_owner(
     proxy_jump: Option<String>,
     proxy_command: Option<String>,
 ) -> AppResult<SshTestResult> {
-    let tool_paths = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?
-        .settings
-        .tool_paths
-        .clone();
+    let (tool_paths, read_only) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        (
+            store.settings.tool_paths.clone(),
+            store.config.protection_mode == ProtectionMode::ReadOnly,
+        )
+    };
     let paths = state.paths.clone();
     probe_ssh_identity(
         &paths,
@@ -707,6 +1004,7 @@ pub async fn detect_ssh_owner(
         &key_path,
         proxy_jump.as_deref(),
         proxy_command.as_deref(),
+        read_only,
     )
     .await
 }
@@ -764,20 +1062,34 @@ pub async fn get_raw_config_files(state: State<'_, AppState>) -> AppResult<Vec<R
         let mut views = Vec::new();
 
         let push_view = |id: String, path: PathBuf, views: &mut Vec<RawConfigFileView>| {
-            let exists = path.exists();
-            let full_content = fs::read_to_string(&path).unwrap_or_default();
-            let split = split_managed_block(&full_content);
-            let sha256 = if exists {
-                sha256_str(&full_content)
+            let meta_opt = fs::symlink_metadata(&path).ok();
+            let is_regular = meta_opt
+                .as_ref()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+            let (exists, full_content, has_managed_block, sha256) = if is_regular {
+                match fs::read_to_string(&path) {
+                    Ok(raw) if contains_private_key_header(&raw) => (
+                        true,
+                        "# [Blocked by SSHift: private key header detected]".to_string(),
+                        false,
+                        String::new(),
+                    ),
+                    Ok(raw) => {
+                        let split = split_managed_block(&raw);
+                        let hash = sha256_str(&raw);
+                        (true, raw, split.has_block, hash)
+                    }
+                    Err(_) => (true, String::new(), false, String::new()),
+                }
             } else {
-                String::new()
+                (false, String::new(), false, String::new())
             };
             views.push(RawConfigFileView {
                 id,
                 display_path: paths.display_path(&path),
                 path: path.to_string_lossy().to_string(),
                 exists,
-                has_managed_block: split.has_block,
+                has_managed_block,
                 sha256,
                 segments: build_segments(&full_content),
                 full_content,
@@ -799,7 +1111,11 @@ pub async fn get_raw_config_files(state: State<'_, AppState>) -> AppResult<Vec<R
             let mut sub_files = Vec::new();
             if let Ok(rd) = fs::read_dir(&paths.gitconfig_d_dir) {
                 for entry in rd.flatten() {
-                    if entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    let is_regular = entry
+                        .file_type()
+                        .map(|ft| !ft.is_symlink() && ft.is_file())
+                        .unwrap_or(false);
+                    if is_regular {
                         let name = entry.file_name().to_string_lossy().to_string();
                         if !name.starts_with('.') {
                             sub_files.push((name, entry.path()));
@@ -901,16 +1217,16 @@ fn detect_installed_editors(home_dir: &std::path::Path) -> Vec<DetectedEditor> {
         };
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let prog = std::env::var_os("ProgramFiles").map(PathBuf::from);
-        let candidates: &[(&str, &str, &[&str], &[(&str, &str)])] = &[
-            ("cursor", "Cursor", &["cursor.cmd", "cursor.exe"], &[("local", "Programs/cursor/Cursor.exe")]),
-            ("vscode", "VS Code", &["code.cmd", "code.exe"], &[("local", "Programs/Microsoft VS Code/Code.exe"), ("prog", "Microsoft VS Code/Code.exe")]),
-            ("notepadpp", "Notepad++", &["notepad++.exe"], &[("prog", "Notepad++/notepad++.exe")]),
-            ("sublime", "Sublime Text", &["subl.exe", "sublime_text.exe"], &[("prog", "Sublime Text/sublime_text.exe")]),
-            ("idea", "IntelliJ IDEA", &["idea64.exe", "idea.cmd"], &[]),
-            ("webstorm", "WebStorm", &["webstorm64.exe", "webstorm.cmd"], &[]),
+        let candidates: &[(&str, &str, &[&str], &[&str], &[(&str, &str)])] = &[
+            ("cursor", "Cursor", &["cursor.exe"], &["cursor.cmd"], &[("local", "Programs/cursor/Cursor.exe")]),
+            ("vscode", "VS Code", &["Code.exe", "code.exe"], &["code.cmd"], &[("local", "Programs/Microsoft VS Code/Code.exe"), ("prog", "Microsoft VS Code/Code.exe")]),
+            ("notepadpp", "Notepad++", &["notepad++.exe"], &[], &[("prog", "Notepad++/notepad++.exe")]),
+            ("sublime", "Sublime Text", &["subl.exe", "sublime_text.exe"], &[], &[("prog", "Sublime Text/sublime_text.exe")]),
+            ("idea", "IntelliJ IDEA", &["idea64.exe"], &["idea.cmd"], &[]),
+            ("webstorm", "WebStorm", &["webstorm64.exe"], &["webstorm.cmd"], &[]),
         ];
-        for (id, name, bins, fallbacks) in candidates {
-            let mut hit = find_in_path(bins);
+        for (id, name, exe_bins, cmd_bins, fallbacks) in candidates {
+            let mut hit = find_in_path(exe_bins);
             if hit.is_none() {
                 for (kind, rel) in *fallbacks {
                     let base = if *kind == "local" { local.as_ref() } else { prog.as_ref() };
@@ -922,6 +1238,9 @@ fn detect_installed_editors(home_dir: &std::path::Path) -> Vec<DetectedEditor> {
                         }
                     }
                 }
+            }
+            if hit.is_none() {
+                hit = find_in_path(cmd_bins);
             }
             if let Some(target) = hit {
                 found.push(DetectedEditor { id, name, target: Some(target) });
@@ -1175,75 +1494,201 @@ pub fn open_snapshots_dir(state: State<'_, AppState>) -> AppResult<()> {
     Ok(())
 }
 
+fn find_orphan_managed_snippets(
+    paths: &PathContext,
+    current_managed_ids: &[String],
+    snapshot_id: &str,
+) -> AppResult<Vec<PathBuf>> {
+    let meta = load_snapshot_meta(paths, snapshot_id)?;
+    let snap_paths: HashSet<PathBuf> = meta
+        .files
+        .iter()
+        .map(|f| PathBuf::from(&f.original_path))
+        .collect();
+
+    let restored_ids: HashSet<String> =
+        if let Some(saved_cfg) = load_snapshot_config(paths, snapshot_id).ok().flatten() {
+            saved_cfg
+                .profiles
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| sanitize_profile_id(&p.id))
+                .collect()
+        } else {
+            match meta
+                .files
+                .iter()
+                .find(|f| Path::new(&f.original_path) == paths.gitconfig_path)
+            {
+                // Legacy snapshot did not touch ~/.gitconfig, so existing active includes stay intact.
+                None => return Ok(Vec::new()),
+                Some(git_entry) if !git_entry.existed => HashSet::new(),
+                Some(git_entry) => {
+                    if !is_valid_snapshot_relative_name(&git_entry.relative_name) {
+                        return Err(AppError::Validation(format!(
+                            "Invalid snapshot artifact path: {}",
+                            git_entry.relative_name
+                        )));
+                    }
+                    let snap_dir = paths.snapshots_dir().join(snapshot_id);
+                    let txt = read_snapshot_blob(&snap_dir, &git_entry.relative_name)?;
+                    parse_gitconfig(&txt, &paths.home_dir)
+                        .include_ifs
+                        .into_iter()
+                        .filter(|inc| inc.in_managed_block)
+                        .filter_map(|inc| {
+                            Path::new(&inc.path)
+                                .file_name()
+                                .map(|n| sanitize_profile_id(&n.to_string_lossy()))
+                        })
+                        .collect()
+                }
+            }
+        };
+
+    let mut orphans = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_id in current_managed_ids {
+        let pid = sanitize_profile_id(raw_id);
+        if restored_ids.contains(&pid) || !seen.insert(pid.clone()) {
+            continue;
+        }
+        let candidate = paths.gitconfig_d_dir.join(&pid);
+        if snap_paths.contains(&candidate) {
+            continue;
+        }
+        let Ok(file_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&candidate) {
+            if content.starts_with(GENERATED_IDENTITY_MARKER) {
+                orphans.push(candidate);
+            }
+        }
+    }
+    orphans.sort();
+    Ok(orphans)
+}
+
 #[tauri::command]
 pub fn preview_snapshot_rollback(
     state: State<'_, AppState>,
     snapshot_id: String,
 ) -> AppResult<Vec<FileDiff>> {
-    diff_snapshot_rollback(&state.paths, &snapshot_id)
+    let managed_ids = state
+        .store
+        .lock()
+        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?
+        .config
+        .managed_profile_ids
+        .clone();
+    let orphans = find_orphan_managed_snippets(&state.paths, &managed_ids, &snapshot_id)?;
+    diff_snapshot_rollback_with_extra_removals(&state.paths, &snapshot_id, &orphans)
 }
 
 #[tauri::command]
-pub fn apply_snapshot_rollback(
+pub async fn apply_snapshot_rollback(
     app: AppHandle,
     state: State<'_, AppState>,
     snapshot_id: String,
 ) -> AppResult<SnapshotMeta> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
-    }
-
-    let prev_config = store.config.clone();
-    let saved_target_config = load_snapshot_config(&state.paths, &snapshot_id).ok().flatten();
-    let backup = rollback_snapshot(&state.paths, &snapshot_id)?;
-    let _ = save_snapshot_config(&state.paths, &backup.id, &prev_config);
-
-    // Keep persisted state.json aligned with the restored native config files.
-    if let Some(restored_cfg) = saved_target_config {
-        store.config = restored_cfg;
-    } else {
-        let ssh_content = fs::read_to_string(&state.paths.ssh_config_path).ok();
-        let git_content = fs::read_to_string(&state.paths.gitconfig_path).ok();
-        let discovery = discover_environment(
-            ssh_content.as_deref(),
-            git_content.as_deref(),
-            &state.paths.home_dir,
-            0,
-        );
-        if let Some(recovered) = discovery.recovered_config {
-            store.config = recovered;
-        } else {
-            store.config.profiles.clear();
-            store.config.custom_rules.clear();
-            store.config.managed_profile_ids.clear();
-            store.config.disabled_rule_conditions.clear();
-            store.config.rule_order.clear();
-            store.config.default_profile_id = None;
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let current_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
         }
+        store.clone()
+    };
+
+    let (next_store, backup) =
+        tokio::task::spawn_blocking(move || -> AppResult<(PersistedStore, SnapshotMeta)> {
+            let prev_config = current_store.config.clone();
+            let saved_target_config = load_snapshot_config(&paths, &snapshot_id).ok().flatten();
+            let orphans = find_orphan_managed_snippets(
+                &paths,
+                &prev_config.managed_profile_ids,
+                &snapshot_id,
+            )?;
+            let backup = rollback_snapshot_with_extra_removals(&paths, &snapshot_id, &orphans)?;
+            let _ = save_snapshot_config(&paths, &backup.id, &prev_config);
+
+            let mut next = current_store;
+            // Keep persisted state.json aligned with the restored native config files.
+            if let Some(restored_cfg) = saved_target_config {
+                next.config = restored_cfg;
+            } else {
+                let ssh_content = fs::read_to_string(&paths.ssh_config_path).ok();
+                let git_content = fs::read_to_string(&paths.gitconfig_path).ok();
+                let discovery = discover_environment(
+                    ssh_content.as_deref(),
+                    git_content.as_deref(),
+                    &paths.home_dir,
+                    0,
+                );
+                if let Some(recovered) = discovery.recovered_config {
+                    next.config = recovered;
+                } else {
+                    next.config.profiles.clear();
+                    next.config.custom_rules.clear();
+                    next.config.managed_profile_ids.clear();
+                    next.config.disabled_rule_conditions.clear();
+                    next.config.rule_order.clear();
+                    next.config.default_profile_id = None;
+                }
+            }
+            save_store(&paths, &next)?;
+            Ok((next, backup))
+        })
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
     }
-    save_store(&state.paths, &store)?;
-    drop(store);
     update_tray_menu(&app, &state);
     Ok(backup)
 }
 
 #[tauri::command]
-pub fn update_settings(
+pub async fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> AppResult<AppSettings> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    store.settings = settings.clone();
-    save_store(&state.paths, &store)?;
-    drop(store);
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let mut next_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        store.clone()
+    };
+    next_store.settings = settings.clone();
+    let to_save = next_store.clone();
+    tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
+    }
     update_tray_menu(&app, &state);
     Ok(settings)
 }
@@ -1336,7 +1781,8 @@ pub fn preview_repo_rewrite(
 }
 
 #[tauri::command]
-pub fn switch_repos_account(
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_repos_account(
     state: State<'_, AppState>,
     repo_paths: Vec<String>,
     mode: RepoSwitchMode,
@@ -1348,60 +1794,80 @@ pub fn switch_repos_account(
     write_ssh_command: Option<bool>,
     draft_config: Option<ManagedConfig>,
 ) -> AppResult<BatchRepoActionResult> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
-    }
-    let cfg = draft_config.as_ref().unwrap_or(&store.config);
-    let profile = cfg
-        .profiles
-        .iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| AppError::NotFound(format!("Profile {profile_id}")))?;
-    let ep = endpoint_id
-        .as_deref()
-        .and_then(|eid| profile.endpoints.iter().find(|e| e.id == eid))
-        .or_else(|| profile.endpoints.first());
+    let _write_guard = state.write_lock.lock().await;
+    let (profile, ep, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        let cfg = draft_config.as_ref().unwrap_or(&store.config);
+        let profile = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("Profile {profile_id}")))?;
+        let ep = endpoint_id
+            .as_deref()
+            .and_then(|eid| profile.endpoints.iter().find(|e| e.id == eid))
+            .or_else(|| profile.endpoints.first())
+            .cloned();
+        (profile, ep, store.settings.tool_paths.clone())
+    };
 
-    Ok(scanner::apply_repo_switch_batch(
-        &repo_paths,
-        mode,
-        remote_name.as_deref().unwrap_or("origin"),
-        profile,
-        ep,
-        preferred_alias.as_deref(),
-        prefer_ssh_scheme.unwrap_or(false),
-        write_ssh_command.unwrap_or(false),
-        &store.settings.tool_paths,
-    ))
+    tokio::task::spawn_blocking(move || {
+        scanner::apply_repo_switch_batch(
+            &repo_paths,
+            mode,
+            remote_name.as_deref().unwrap_or("origin"),
+            &profile,
+            ep.as_ref(),
+            preferred_alias.as_deref(),
+            prefer_ssh_scheme.unwrap_or(false),
+            write_ssh_command.unwrap_or(false),
+            &tool_paths,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))
 }
 
 #[tauri::command]
-pub fn clear_repos_local_override(
+pub async fn clear_repos_local_override(
     state: State<'_, AppState>,
     repo_paths: Vec<String>,
     clear_ssh_command: Option<bool>,
 ) -> AppResult<BatchRepoActionResult> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
-    }
-    Ok(scanner::clear_local_override_batch(
-        &repo_paths,
-        clear_ssh_command.unwrap_or(true),
-        &store.settings.tool_paths,
-    ))
+    let _write_guard = state.write_lock.lock().await;
+    let tool_paths = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        store.settings.tool_paths.clone()
+    };
+    tokio::task::spawn_blocking(move || {
+        scanner::clear_local_override_batch(
+            &repo_paths,
+            clear_ssh_command.unwrap_or(true),
+            &tool_paths,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))
 }
 
 #[tauri::command]
-pub fn open_repo_external(repo_path: String, target: OpenTargetApp) -> AppResult<()> {
-    scanner::open_repo_in_app(&repo_path, target)
+pub async fn open_repo_external(repo_path: String, target: OpenTargetApp) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || scanner::open_repo_in_app(&repo_path, target))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
@@ -1440,6 +1906,9 @@ pub async fn run_smart_clone(
             .store
             .lock()
             .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
         (store.settings.tool_paths.clone(), store.config.clone())
     };
     let paths = state.paths.clone();
@@ -1501,19 +1970,151 @@ pub fn export_rule_pack_json(
     Ok(json)
 }
 
+fn resolve_canonical_with_tail(path: &Path) -> AppResult<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if fs::symlink_metadata(&existing).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(AppError::Validation(
+                "Refusing to traverse a dangling symlink path".to_string(),
+            ));
+        }
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent.to_path_buf();
+    }
+    let base = if existing.exists() {
+        fs::canonicalize(&existing)?
+    } else {
+        existing
+    };
+    let mut out = base;
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+fn path_is_same_or_inside(candidate: &Path, root: &Path) -> bool {
+    let cand_comps: Vec<_> = candidate.components().collect();
+    let root_comps: Vec<_> = root.components().collect();
+    if root_comps.is_empty() || cand_comps.len() < root_comps.len() {
+        return false;
+    }
+    root_comps.iter().zip(cand_comps.iter()).all(|(r, c)| {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            r.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&c.as_os_str().to_string_lossy())
+        } else {
+            r == c
+        }
+    })
+}
+
+fn resolve_blocked_root(path: &Path) -> PathBuf {
+    resolve_canonical_with_tail(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn validate_rule_pack_save_path(paths: &PathContext, raw_path: &str) -> AppResult<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || contains_control_chars(trimmed) {
+        return Err(AppError::Validation("Target path is empty or invalid".to_string()));
+    }
+    let raw_pb = PathBuf::from(trimmed);
+    let path = if raw_pb.is_absolute() {
+        raw_pb
+    } else {
+        std::env::current_dir()?.join(raw_pb)
+    };
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AppError::Validation(
+            "Target path cannot contain parent directory segments ('..')".to_string(),
+        ));
+    }
+    let has_json_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !has_json_ext || path.file_name().is_none() {
+        return Err(AppError::Validation(
+            "Rule pack export file must have a .json filename".to_string(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(AppError::Validation(
+                "Refusing to overwrite a symlink or directory with a rule pack export".to_string(),
+            ));
+        }
+    }
+    let resolved = resolve_canonical_with_tail(&path)?;
+    let blocked_gitconfig = resolve_blocked_root(&paths.gitconfig_path);
+    let blocked_ssh = resolve_blocked_root(&paths.ssh_dir);
+    let blocked_gitconfig_d = resolve_blocked_root(&paths.gitconfig_d_dir);
+    let blocked_app_data = resolve_blocked_root(&paths.app_data_dir);
+
+    if path_is_same_or_inside(&resolved, &blocked_gitconfig)
+        || path_is_same_or_inside(&resolved, &blocked_ssh)
+        || path_is_same_or_inside(&resolved, &blocked_gitconfig_d)
+        || path_is_same_or_inside(&resolved, &blocked_app_data)
+    {
+        return Err(AppError::Validation(
+            "Refusing to export rule pack into ~/.ssh, ~/.gitconfig, ~/.gitconfig.d, or app data directory"
+                .to_string(),
+        ));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn validate_rule_pack_read_path(paths: &PathContext, raw_path: &str) -> AppResult<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || contains_control_chars(trimmed) {
+        return Err(AppError::Validation("File path is empty or invalid".to_string()));
+    }
+    let p = PathBuf::from(trimmed);
+    let meta = fs::symlink_metadata(&p)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::Validation(
+            "Rule pack import path must be a regular non-symlink file".to_string(),
+        ));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(AppError::Validation(
+            "Rule pack file exceeds 2 MB limit".to_string(),
+        ));
+    }
+    let resolved = fs::canonicalize(&p)?;
+    let blocked_ssh = resolve_blocked_root(&paths.ssh_dir);
+    let blocked_app_data = resolve_blocked_root(&paths.app_data_dir);
+    if path_is_same_or_inside(&resolved, &blocked_ssh)
+        || path_is_same_or_inside(&resolved, &blocked_app_data)
+    {
+        return Err(AppError::Validation(
+            "Refusing to read rule pack from ~/.ssh or app data directory".to_string(),
+        ));
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 pub fn save_rule_pack_file(
     state: State<'_, AppState>,
     target_path: String,
     draft_config: Option<ManagedConfig>,
 ) -> AppResult<String> {
-    let path = PathBuf::from(target_path.trim());
-    if path.as_os_str().is_empty() {
-        return Err(AppError::Validation("Target path cannot be empty".to_string()));
-    }
+    let validated = validate_rule_pack_save_path(&state.paths, &target_path)?;
     let json = export_rule_pack_json(state, draft_config)?;
-    atomic_write(&path, &json, false)?;
-    Ok(path.to_string_lossy().to_string())
+    atomic_write(&validated, &json, false)?;
+    Ok(validated.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1524,17 +2125,23 @@ pub fn preview_rule_pack_import(
     mode: RulePackImportMode,
     draft_config: Option<ManagedConfig>,
 ) -> AppResult<RulePackImportPlan> {
+    // Enforce read-only mode BEFORE touching or reading any user-supplied file path
+    let current = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        draft_config.unwrap_or_else(|| store.config.clone())
+    };
+
     let content = match (raw_json, file_path) {
         (Some(txt), _) if !txt.trim().is_empty() => txt,
         (_, Some(fp)) if !fp.trim().is_empty() => {
-            let p = PathBuf::from(fp.trim());
-            let meta = fs::metadata(&p)?;
-            if meta.len() > 2 * 1024 * 1024 {
-                return Err(AppError::Validation(
-                    "Rule pack file exceeds 2 MB limit".to_string(),
-                ));
-            }
-            fs::read_to_string(&p)?
+            let validated = validate_rule_pack_read_path(&state.paths, &fp)?;
+            fs::read_to_string(&validated)?
         }
         _ => {
             return Err(AppError::Validation(
@@ -1543,15 +2150,7 @@ pub fn preview_rule_pack_import(
         }
     };
 
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
-    }
-    let current = draft_config.as_ref().unwrap_or(&store.config);
-    prepare_rule_pack_import(current, &content, mode)
+    prepare_rule_pack_import(&current, &content, mode)
 }
 
 #[cfg(test)]
@@ -1627,9 +2226,17 @@ mod tests {
             rule_order: vec![],
         };
 
-        let (planned, _rules) = build_apply_plan(&ctx, &cfg, &[], None);
+        let (planned, _rules) = build_apply_plan(&ctx, &cfg, &[], None).unwrap();
         let hashes = compute_hashes_for_planned(&planned);
-        assert!(verify_hashes(&hashes).is_ok());
+        assert!(verify_hashes(&hashes, &planned).is_ok());
+
+        // Reject arbitrary unallowlisted path and reject empty hashes when files are changing
+        let mut evil_hashes = hashes.clone();
+        evil_hashes
+            .files
+            .insert(ctx.ssh_dir.join("id_ed25519").to_string_lossy().to_string(), String::new());
+        assert!(verify_hashes(&evil_hashes, &planned).is_err());
+        assert!(verify_hashes(&FileHashes::default(), &planned).is_err());
 
         // Snapshot and write
         let targets: Vec<_> = planned.iter().map(|p| p.path.clone()).collect();
@@ -1656,13 +2263,82 @@ mod tests {
         assert!(work_sub.contains("email = bob@corp.com"));
 
         // Verify stale hashes are rejected!
-        assert!(verify_hashes(&hashes).is_err());
+        let (planned_after, _) = build_apply_plan(&ctx, &cfg, &[], None).unwrap();
+        assert!(verify_hashes(&hashes, &planned_after).is_err());
 
         // Rollback restores exact original state and removes created sub-file
-        rollback_snapshot(&ctx, &snap.id).unwrap();
+        rollback_snapshot_with_extra_removals(&ctx, &snap.id, &[]).unwrap();
         assert!(fs::read_to_string(&ctx.gitconfig_path)
             .unwrap()
             .contains("Old Global"));
         assert!(!ctx.gitconfig_d_dir.join("work").exists());
+    }
+
+    #[test]
+    fn guards_rule_pack_save_and_read_paths() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        fs::create_dir_all(&ctx.gitconfig_d_dir).unwrap();
+        fs::create_dir_all(&ctx.app_data_dir).unwrap();
+        let exports_dir = tmp.path().join("exports");
+        fs::create_dir_all(&exports_dir).unwrap();
+
+        let ok_path = exports_dir.join("rules.json");
+        assert!(validate_rule_pack_save_path(&ctx, ok_path.to_str().unwrap()).is_ok());
+
+        // Reject non-json extension and sensitive locations
+        assert!(validate_rule_pack_save_path(&ctx, exports_dir.join("rules.txt").to_str().unwrap()).is_err());
+        assert!(validate_rule_pack_save_path(&ctx, ctx.gitconfig_path.to_str().unwrap()).is_err());
+        assert!(validate_rule_pack_save_path(&ctx, ctx.ssh_dir.join("pack.json").to_str().unwrap()).is_err());
+        assert!(validate_rule_pack_save_path(&ctx, ctx.gitconfig_d_dir.join("pack.json").to_str().unwrap()).is_err());
+        assert!(validate_rule_pack_save_path(&ctx, ctx.app_data_dir.join("pack.json").to_str().unwrap()).is_err());
+
+        // Reject symlink parent escaping into ~/.ssh
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.path().join("link-ssh");
+            std::os::unix::fs::symlink(&ctx.ssh_dir, &link_dir).unwrap();
+            assert!(validate_rule_pack_save_path(&ctx, link_dir.join("pack.json").to_str().unwrap()).is_err());
+        }
+
+        // Read guard refuses ~/.ssh and app_data_dir
+        let ssh_json = ctx.ssh_dir.join("pack.json");
+        fs::write(&ssh_json, "{}").unwrap();
+        assert!(validate_rule_pack_read_path(&ctx, ssh_json.to_str().unwrap()).is_err());
+        let app_json = ctx.app_data_dir.join("state.json");
+        fs::write(&app_json, "{}").unwrap();
+        assert!(validate_rule_pack_read_path(&ctx, app_json.to_str().unwrap()).is_err());
+        fs::write(&ok_path, "{}").unwrap();
+        assert!(validate_rule_pack_read_path(&ctx, ok_path.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn backs_up_corrupt_store_json_on_startup() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.app_data_dir).unwrap();
+        fs::write(ctx.store_path(), "{corrupt json").unwrap();
+
+        let state = AppState::new(ctx.clone());
+        let backup = state.corrupt_store_backup.expect("expected corrupt backup path");
+        assert!(Path::new(&backup).is_file());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{corrupt json");
+    }
+
+    #[test]
+    fn redacts_passphrase_in_generate_key_request_debug() {
+        let req = GenerateKeyRequest {
+            filename: "id_ed25519_test".to_string(),
+            algorithm: crate::models::KeyAlgorithm::Ed25519,
+            bits: None,
+            comment: "alice@example.com".to_string(),
+            passphrase: "super-secret-passphrase".to_string(),
+            add_to_agent: false,
+            use_apple_keychain: false,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-passphrase"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

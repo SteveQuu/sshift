@@ -12,10 +12,12 @@ import {
 import { Badge, Button, Input, Label, Modal, Select } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
+  buildSshCommandPreview,
   copyToClipboard,
   isTauriRuntime,
   parseBackendError,
   pickDirectory,
+  quotePosixShellArg,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { CloneUrlPreview, SmartCloneResult } from "@/types/models";
@@ -25,7 +27,7 @@ export function SmartCloneModal() {
   const open = useAppStore((s) => s.showCloneModal);
   const initialUrl = useAppStore((s) => s.cloneInitialUrl);
   const setOpen = useAppStore((s) => s.setShowCloneModal);
-  const draft = useAppStore((s) => s.draftConfig);
+  const committed = useAppStore((s) => s.committedConfig);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
   const saveSettings = useAppStore((s) => s.saveSettings);
@@ -40,22 +42,34 @@ export function SmartCloneModal() {
   const [preferredAlias, setPreferredAlias] = useState("");
   const [preferSshScheme, setPreferSshScheme] = useState(false);
   const [keepOriginalUrl, setKeepOriginalUrl] = useState(false);
+  const [keepOriginalManual, setKeepOriginalManual] = useState(false);
   const [parentDir, setParentDir] = useState("");
   const [folderName, setFolderName] = useState("");
   const [folderManual, setFolderManual] = useState(false);
 
   const [preview, setPreview] = useState<CloneUrlPreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [percent, setPercent] = useState<number>(0);
   const [logs, setLogs] = useState<string[]>([]);
   const [result, setResult] = useState<SmartCloneResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const previewSeqRef = useRef(0);
   const logRef = useRef<HTMLPreElement | null>(null);
 
   const profiles = useMemo(() => {
-    const enabled = draft.profiles.filter((p) => p.enabled);
-    return enabled.length > 0 ? enabled : draft.profiles;
-  }, [draft.profiles]);
+    const enabled = committed.profiles.filter((p) => p.enabled);
+    return enabled.length > 0 ? enabled : committed.profiles;
+  }, [committed.profiles]);
+
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const profileManualRef = useRef(profileManual);
+  profileManualRef.current = profileManual;
+  const folderManualRef = useRef(folderManual);
+  folderManualRef.current = folderManual;
+  const keepOriginalManualRef = useRef(keepOriginalManual);
+  keepOriginalManualRef.current = keepOriginalManual;
 
   const selectedProfile = profiles.find((p) => p.id === profileId) ?? profiles[0];
   const selectedEp =
@@ -75,6 +89,8 @@ export function SmartCloneModal() {
   }, [selectedEp]);
 
   const resetForm = () => {
+    previewSeqRef.current++;
+    setPreviewing(false);
     setRawUrl("");
     setProfileManual(false);
     setFolderManual(false);
@@ -85,6 +101,7 @@ export function SmartCloneModal() {
     setResult(null);
     setErrorMsg(null);
     setKeepOriginalUrl(false);
+    setKeepOriginalManual(false);
     setPreferSshScheme(false);
     setParentDir(
       settings.scanRoots[0] || (health?.homeDir ? `${health.homeDir}/Projects` : "~/Projects"),
@@ -132,32 +149,40 @@ export function SmartCloneModal() {
     }
   }, [logs]);
 
-  // Live preview rewrite whenever URL / profile / endpoint / alias changes
+  const manualProfileId = profileManual ? profileId || null : null;
+  const manualEndpointId = profileManual ? endpointId || null : null;
+  const manualPreferredAlias = profileManual ? preferredAlias || null : null;
+
+  // Live preview rewrite whenever URL or manual profile/endpoint/alias selection changes
   useEffect(() => {
-    if (!open || !rawUrl.trim()) {
+    const trimmed = rawUrl.trim();
+    if (!open || !trimmed) {
+      previewSeqRef.current++;
       setPreview(null);
+      setPreviewing(false);
       return;
     }
-    let cancelled = false;
+    const seq = ++previewSeqRef.current;
+    setPreviewing(true);
     const timer = window.setTimeout(() => {
       void api
         .previewSmartClone({
-          rawUrl: rawUrl.trim(),
-          profileId: profileManual ? profileId || null : null,
-          endpointId: profileManual ? endpointId || null : null,
-          preferredAlias: profileManual ? preferredAlias || null : null,
+          rawUrl: trimmed,
+          profileId: manualProfileId,
+          endpointId: manualEndpointId,
+          preferredAlias: manualPreferredAlias,
           preferSshScheme,
-          draftConfig: draft,
+          draftConfig: committed,
         })
         .then((res) => {
-          if (cancelled) return;
+          if (seq !== previewSeqRef.current) return;
           setPreview(res);
           if (res.valid) {
-            if (!folderManual && res.suggestedDirName) {
+            if (!folderManualRef.current && res.suggestedDirName) {
               setFolderName(res.suggestedDirName);
             }
-            if (!profileManual && res.suggestedProfileId) {
-              const matched = profiles.find((p) => p.id === res.suggestedProfileId);
+            if (!profileManualRef.current && res.suggestedProfileId) {
+              const matched = profilesRef.current.find((p) => p.id === res.suggestedProfileId);
               const origHost = res.originalHost?.toLowerCase();
               const ep =
                 matched?.endpoints.find(
@@ -166,53 +191,63 @@ export function SmartCloneModal() {
                     (e.hostname.toLowerCase() === origHost ||
                       e.aliases.some((a) => a.toLowerCase() === origHost)),
                 ) ?? matched?.endpoints[0];
-              if (res.suggestedProfileId !== profileId) setProfileId(res.suggestedProfileId);
-              setKeepOriginalUrl(matched?.routeStrategy === "ssh_command");
+              setProfileId((curr) =>
+                res.suggestedProfileId && res.suggestedProfileId !== curr
+                  ? res.suggestedProfileId
+                  : curr,
+              );
+              if (!keepOriginalManualRef.current) {
+                setKeepOriginalUrl(matched?.routeStrategy === "ssh_command");
+              }
               if (ep) {
-                if (ep.id !== endpointId) setEndpointId(ep.id);
+                setEndpointId((curr) => (ep.id !== curr ? ep.id : curr));
                 const nextAlias = res.targetAliasUsed || ep.aliases[0] || ep.hostname;
-                if (nextAlias !== preferredAlias) setPreferredAlias(nextAlias);
+                setPreferredAlias((curr) => (nextAlias !== curr ? nextAlias : curr));
               }
             }
           }
         })
         .catch(() => {
-          if (!cancelled) setPreview(null);
+          if (seq === previewSeqRef.current) setPreview(null);
+        })
+        .finally(() => {
+          if (seq === previewSeqRef.current) setPreviewing(false);
         });
     }, 120);
     return () => {
-      cancelled = true;
+      previewSeqRef.current++;
       window.clearTimeout(timer);
     };
-  }, [open, rawUrl, profileManual, profileId, endpointId, preferredAlias, preferSshScheme, draft]);
+  }, [open, rawUrl, manualProfileId, manualEndpointId, manualPreferredAlias, preferSshScheme, committed]);
 
   if (!open) return null;
 
+  const previewFresh = Boolean(
+    !previewing && preview && preview.rawUrl.trim() === rawUrl.trim(),
+  );
+
   const finalUrl = keepOriginalUrl
     ? rawUrl.trim()
-    : preview?.rewrittenUrl || rawUrl.trim();
+    : previewFresh && preview?.rewrittenUrl
+      ? preview.rewrittenUrl
+      : rawUrl.trim();
 
-  const buildSshCmdOverride = (): string | null => {
-    if (
-      !selectedProfile ||
-      selectedProfile.routeStrategy !== "ssh_command" ||
-      !selectedEp?.keyPath
-    ) {
-      return null;
-    }
-    const kp = selectedEp.keyPath.trim().replace(/\\/g, "/");
-    const arg = kp.includes(" ")
-      ? kp.startsWith("~/")
-        ? `~/"${kp.slice(2)}"`
-        : `"${kp}"`
-      : kp;
-    return selectedEp.port !== 22
-      ? `ssh -i ${arg} -o IdentitiesOnly=yes -p ${selectedEp.port}`
-      : `ssh -i ${arg} -o IdentitiesOnly=yes`;
-  };
+  const useSshCommand = Boolean(
+    !/^https?:\/\//i.test(finalUrl) &&
+      selectedProfile &&
+      selectedProfile.routeStrategy === "ssh_command" &&
+      selectedEp?.keyPath.trim(),
+  );
+
+  const sshCommandPreview =
+    useSshCommand && selectedEp?.keyPath.trim()
+      ? buildSshCommandPreview(selectedEp.keyPath, selectedEp.port)
+      : null;
 
   const handleClone = async () => {
-    if (!finalUrl || !parentDir.trim() || !folderName.trim()) return;
+    if (!previewFresh || !preview?.valid || !finalUrl || !parentDir.trim() || !folderName.trim()) {
+      return;
+    }
     setCloning(true);
     setLogs([]);
     setPercent(5);
@@ -223,7 +258,9 @@ export function SmartCloneModal() {
         cloneUrl: finalUrl,
         parentDir: parentDir.trim(),
         folderName: folderName.trim(),
-        sshCommandOverride: buildSshCmdOverride(),
+        profileId: useSshCommand ? (selectedProfile?.id ?? null) : null,
+        endpointId: useSshCommand ? (selectedEp?.id ?? null) : null,
+        useSshCommand,
       });
       setPercent(100);
       setResult(res);
@@ -236,8 +273,8 @@ export function SmartCloneModal() {
       // Offer automatic scan refresh if parentDir is within existing roots, or append if none configured
       if (settings.scanRoots.length === 0) {
         const nextRoots = [parentDir.trim()];
-        await saveSettings({ ...settings, scanRoots: nextRoots });
-        void scanRepos({ roots: nextRoots });
+        const ok = await saveSettings({ scanRoots: nextRoots });
+        if (ok) void scanRepos({ roots: nextRoots });
       } else {
         void scanRepos();
       }
@@ -292,6 +329,7 @@ export function SmartCloneModal() {
                   size="sm"
                   disabled={
                     cloning ||
+                    !previewFresh ||
                     !preview?.valid ||
                     !finalUrl ||
                     !parentDir.trim() ||
@@ -316,11 +354,19 @@ export function SmartCloneModal() {
             className="font-mono text-[12px]"
             disabled={cloning || Boolean(result)}
             value={rawUrl}
-            onChange={(e) => setRawUrl(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setRawUrl(val);
+              if (!val.trim()) {
+                previewSeqRef.current++;
+                setPreview(null);
+                setPreviewing(false);
+              }
+            }}
             placeholder={t.clone.rawUrlPh}
             autoFocus
           />
-          {rawUrl.trim().length > 4 && preview && !preview.valid && (
+          {rawUrl.trim().length > 4 && previewFresh && preview && !preview.valid && (
             <p className="mt-1 text-[11.5px] text-red-600 dark:text-red-400">
               {t.clone.invalidUrl}
             </p>
@@ -351,6 +397,7 @@ export function SmartCloneModal() {
                 const ep = p?.endpoints[0];
                 setEndpointId(ep?.id ?? "");
                 setPreferredAlias(ep?.aliases[0] ?? ep?.hostname ?? "");
+                setKeepOriginalManual(false);
                 setKeepOriginalUrl(p?.routeStrategy === "ssh_command");
               }}
             >
@@ -394,6 +441,8 @@ export function SmartCloneModal() {
                 setEndpointId(e.target.value);
                 const ep = selectedProfile.endpoints.find((x) => x.id === e.target.value);
                 if (ep) setPreferredAlias(ep.aliases[0] ?? ep.hostname);
+                setKeepOriginalManual(false);
+                setKeepOriginalUrl(selectedProfile.routeStrategy === "ssh_command");
               }}
             >
               {selectedProfile.endpoints.map((ep) => (
@@ -423,14 +472,17 @@ export function SmartCloneModal() {
               className="rounded accent-primary"
               disabled={cloning || Boolean(result)}
               checked={keepOriginalUrl}
-              onChange={(e) => setKeepOriginalUrl(e.target.checked)}
+              onChange={(e) => {
+                setKeepOriginalManual(true);
+                setKeepOriginalUrl(e.target.checked);
+              }}
             />
             <span>{t.clone.useOriginalUrl}</span>
           </label>
         </div>
 
         {/* Final rewritten URL readout */}
-        {preview?.valid && (
+        {previewFresh && preview?.valid && (
           <div className="rounded-[9px] border border-border bg-muted/65 px-3.5 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-muted-foreground">
@@ -440,10 +492,9 @@ export function SmartCloneModal() {
                 variant="ghost"
                 size="xs"
                 onClick={async () => {
-                  const sshOverride = buildSshCmdOverride();
-                  const cmd = sshOverride
-                    ? `git clone -c core.sshCommand='${sshOverride}' ${finalUrl}`
-                    : `git clone ${finalUrl}`;
+                  const cmd = sshCommandPreview
+                    ? `git clone -c ${quotePosixShellArg(`core.sshCommand=${sshCommandPreview}`)} ${quotePosixShellArg(finalUrl)}`
+                    : `git clone ${quotePosixShellArg(finalUrl)}`;
                   const ok = await copyToClipboard(cmd);
                   addToast(
                     ok ? "success" : "error",

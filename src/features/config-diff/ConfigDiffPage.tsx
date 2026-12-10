@@ -18,7 +18,15 @@ import {
 } from "lucide-react";
 import { DiffViewer } from "@/components/DiffViewer";
 import { OverflowChipList } from "@/components/OverflowList";
-import { Badge, Button, Card, Modal, SegmentedControl, StatusDot } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  Modal,
+  SegmentedControl,
+  StatusDot,
+  useTopOverlayEscape,
+} from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
   cn,
@@ -103,6 +111,7 @@ export function ConfigDiffPage() {
 
   const [preview, setPreview] = useState<DiffPreview | null>(cachedConfigData.preview);
   const [rawFiles, setRawFiles] = useState<RawConfigFileView[]>(cachedConfigData.rawFiles);
+  const [rawFilesError, setRawFilesError] = useState<string | null>(null);
   const [selectedFileId, setSelectedFileId] = useState<string>("ssh_config");
   const [viewerScope, setViewerScope] = useState<"all" | "managed">("all");
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>(cachedConfigData.snapshots);
@@ -120,8 +129,14 @@ export function ConfigDiffPage() {
   const [inlineSnapLoading, setInlineSnapLoading] = useState(false);
   const [inlineSnapError, setInlineSnapError] = useState<string | null>(null);
   const snapDiffCacheRef = useRef(new Map<string, FileDiff[]>());
+  const cacheGenRef = useRef(0);
   const snapPreviewSeqRef = useRef(0);
   const [cacheVersion, setCacheVersion] = useState(0);
+
+  const clearSnapDiffCache = useCallback(() => {
+    cacheGenRef.current++;
+    snapDiffCacheRef.current.clear();
+  }, []);
 
   const [editors, setEditors] = useState<InstalledEditor[]>(
     cachedConfigData.editors ?? [{ id: "default", name: "Default" }],
@@ -168,11 +183,14 @@ export function ConfigDiffPage() {
     if (rawRes.status === "fulfilled") {
       cachedConfigData.rawFiles = rawRes.value;
       setRawFiles(rawRes.value);
+      setRawFilesError(null);
       setSelectedFileId((curr) =>
         rawRes.value.length > 0 && !rawRes.value.some((r) => r.id === curr)
           ? rawRes.value[0].id
           : curr,
       );
+    } else {
+      setRawFilesError(parseBackendError(rawRes.reason).message);
     }
     if (snapsRes.status === "fulfilled") {
       cachedConfigData.snapshots = snapsRes.value;
@@ -186,7 +204,7 @@ export function ConfigDiffPage() {
       setStorageInfo(infoRes.value);
     }
 
-    snapDiffCacheRef.current.clear();
+    clearSnapDiffCache();
     setCacheVersion((v) => v + 1);
 
     const firstRejected = [pvRes, rawRes, snapsRes, infoRes].find(
@@ -221,8 +239,11 @@ export function ConfigDiffPage() {
   const loadSnapshotDiff = useCallback(async (snapId: string): Promise<FileDiff[]> => {
     const cached = snapDiffCacheRef.current.get(snapId);
     if (cached) return cached;
+    const gen = cacheGenRef.current;
     const diffs = await api.previewSnapshotRollback(snapId);
-    snapDiffCacheRef.current.set(snapId, diffs);
+    if (gen === cacheGenRef.current) {
+      snapDiffCacheRef.current.set(snapId, diffs);
+    }
     return diffs;
   }, []);
 
@@ -270,6 +291,9 @@ export function ConfigDiffPage() {
     };
   };
 
+  const closeEditorMenu = useCallback(() => setEditorMenuPos(null), []);
+  useTopOverlayEscape(editorMenuPos !== null, closeEditorMenu);
+
   useEffect(() => {
     if (!editorMenuPos) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -279,22 +303,14 @@ export function ConfigDiffPage() {
       }
       setEditorMenuPos(null);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setEditorMenuPos(null);
-      }
-    };
     const onReposition = () => {
       setEditorMenuPos(computeEditorMenuPos());
     };
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("scroll", onReposition, true);
     window.addEventListener("resize", onReposition);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("scroll", onReposition, true);
       window.removeEventListener("resize", onReposition);
     };
@@ -403,7 +419,7 @@ export function ConfigDiffPage() {
     try {
       await api.applySnapshotRollback(target.id);
       setRollbackSnap(null);
-      snapDiffCacheRef.current.clear();
+      clearSnapDiffCache();
       await loadBootstrap();
       addToast(
         "success",
@@ -565,8 +581,24 @@ export function ConfigDiffPage() {
               )}
 
               {rawFiles.length === 0 && (
-                <div className="px-3 py-8 text-center text-[11.5px] text-muted-foreground">
-                  {zh ? "正在读取文件列表..." : "Loading files..."}
+                <div className="px-3 py-8 text-center space-y-2 text-[11.5px] text-muted-foreground">
+                  {rawFilesError ? (
+                    <>
+                      <p className="text-red-600 dark:text-red-400 break-words">{rawFilesError}</p>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          setRawFilesError(null);
+                          void refreshData();
+                        }}
+                      >
+                        {zh ? "重试" : "Retry"}
+                      </Button>
+                    </>
+                  ) : (
+                    <span>{zh ? "正在读取文件列表..." : "Loading files..."}</span>
+                  )}
                 </div>
               )}
             </div>
@@ -688,6 +720,8 @@ export function ConfigDiffPage() {
                             <button
                               type="button"
                               aria-label={zh ? "选择已安装的编辑器" : "Choose installed editor"}
+                              aria-haspopup="menu"
+                              aria-expanded={editorMenuPos !== null}
                               onClick={() => {
                                 if (editorMenuPos) {
                                   setEditorMenuPos(null);
@@ -761,8 +795,26 @@ export function ConfigDiffPage() {
                 )}
               </>
             ) : (
-              <div className="flex flex-1 items-center justify-center px-6 py-12 text-[12px] text-muted-foreground">
-                {zh ? "正在读取配置文件..." : "Loading config files..."}
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 py-12 text-center text-[12px] text-muted-foreground">
+                {rawFilesError ? (
+                  <>
+                    <p className="max-w-md text-red-600 dark:text-red-400 break-words">
+                      {rawFilesError}
+                    </p>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        setRawFilesError(null);
+                        void refreshData();
+                      }}
+                    >
+                      {zh ? "重试" : "Retry"}
+                    </Button>
+                  </>
+                ) : (
+                  <span>{zh ? "正在读取配置文件..." : "Loading config files..."}</span>
+                )}
               </div>
             )}
           </section>
@@ -841,6 +893,7 @@ export function ConfigDiffPage() {
                       title={`${snap.reason}\n${formatTime(snap.createdAt, zh)}\nID: ${snap.id}`}
                       onClick={() => setSelectedSnapId(snap.id)}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
                           setSelectedSnapId(snap.id);
@@ -895,6 +948,7 @@ export function ConfigDiffPage() {
                           variant="ghost"
                           size="icon-sm"
                           disabled={isReadOnly || deletingSnapId === snap.id}
+                          aria-label={zh ? `删除快照 ${snap.reason}` : `Delete snapshot ${snap.reason}`}
                           title={isReadOnly ? readOnlyTip : zh ? "删除此快照" : "Delete snapshot"}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -954,17 +1008,28 @@ export function ConfigDiffPage() {
                         <Button
                           variant="outline"
                           size="xs"
-                          disabled={isReadOnly || inlineSnapLoading || inlineSnapUnchanged}
+                          disabled={
+                            isReadOnly ||
+                            inlineSnapLoading ||
+                            Boolean(inlineSnapError) ||
+                            inlineSnapUnchanged
+                          }
                           title={
                             isReadOnly
                               ? readOnlyTip
-                              : inlineSnapUnchanged
-                                ? zh
-                                  ? "当前文件与该快照内容完全一致，无需回滚"
-                                  : "Files already match this snapshot"
-                                : undefined
+                              : inlineSnapError
+                                ? inlineSnapError
+                                : inlineSnapUnchanged
+                                  ? zh
+                                    ? "当前文件与该快照内容完全一致，无需回滚"
+                                    : "Files already match this snapshot"
+                                  : undefined
                           }
-                          onClick={() => void openRollbackModal(selectedSnap, inlineSnapDiffs)}
+                          onClick={() => {
+                            if (!inlineSnapError) {
+                              void openRollbackModal(selectedSnap, inlineSnapDiffs);
+                            }
+                          }}
                         >
                           <RotateCcw className="h-3 w-3" />
                           {zh ? "回滚到此版本" : "Rollback Here"}
@@ -995,8 +1060,16 @@ export function ConfigDiffPage() {
                         {zh ? "正在计算差异..." : "Computing diff..."}
                       </div>
                     ) : inlineSnapError ? (
-                      <div className="rounded-lg border border-red-500/30 bg-red-500/[0.06] px-4 py-3 text-[12px] text-red-600 dark:text-red-400">
-                        {inlineSnapError}
+                      <div className="flex items-start justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/[0.06] px-4 py-3 text-[12px] text-red-600 dark:text-red-400">
+                        <span className="break-words">{inlineSnapError}</span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          className="shrink-0"
+                          onClick={() => setCacheVersion((v) => v + 1)}
+                        >
+                          {zh ? "重试" : "Retry"}
+                        </Button>
                       </div>
                     ) : inlineSnapUnchanged ? (
                       <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-[12px] text-muted-foreground">
@@ -1027,6 +1100,7 @@ export function ConfigDiffPage() {
         createPortal(
           <div
             ref={menuElRef}
+            role="menu"
             style={{
               right: editorMenuPos.right,
               top: editorMenuPos.top,
@@ -1045,6 +1119,7 @@ export function ConfigDiffPage() {
                 <button
                   key={ed.id}
                   type="button"
+                  role="menuitem"
                   onClick={() => void openWithEditor(selectedFile.path, ed.id)}
                   className="flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-1.5 text-left hover:bg-accent cursor-pointer transition-colors"
                 >
@@ -1058,6 +1133,7 @@ export function ConfigDiffPage() {
             <div className="my-1 h-px bg-border" />
             <button
               type="button"
+              role="menuitem"
               onClick={() => void revealFile(selectedFile.path)}
               className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer transition-colors"
             >

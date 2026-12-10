@@ -73,8 +73,8 @@
   --card-foreground: #f2f2f5;
   --popover: #1b1b21;
   --popover-foreground: #f2f2f5;
-  --primary: #2f6feb;
-  --primary-foreground: #ffffff;
+  --primary: #58a6ff;
+  --primary-foreground: #0b1018;
   --secondary: rgba(255, 255, 255, 0.075);
   --secondary-foreground: #e4e4e9;
   --muted: rgba(255, 255, 255, 0.048);
@@ -95,6 +95,40 @@
   --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 3px rgba(0, 0, 0, 0.45);
   --shadow-overlay: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 28px 80px -16px rgba(0, 0, 0, 0.72);
   color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --background: #0c0c0f;
+    --foreground: #f2f2f5;
+    --sidebar: #111115;
+    --card: #16161b;
+    --card-foreground: #f2f2f5;
+    --popover: #1b1b21;
+    --popover-foreground: #f2f2f5;
+    --primary: #58a6ff;
+    --primary-foreground: #0b1018;
+    --secondary: rgba(255, 255, 255, 0.075);
+    --secondary-foreground: #e4e4e9;
+    --muted: rgba(255, 255, 255, 0.048);
+    --muted-foreground: #8a8a98;
+    --accent: rgba(255, 255, 255, 0.068);
+    --accent-foreground: #f4f4f6;
+    --destructive: #dc2626;
+    --destructive-foreground: #ffffff;
+    --border: rgba(255, 255, 255, 0.09);
+    --input: rgba(255, 255, 255, 0.14);
+    --ring: rgba(96, 165, 250, 0.42);
+    --track: rgba(255, 255, 255, 0.075);
+
+    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.35),
+      0 6px 16px -6px rgba(0, 0, 0, 0.35);
+    --shadow-control: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.3);
+    --shadow-segmented: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 3px rgba(0, 0, 0, 0.45);
+    --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 3px rgba(0, 0, 0, 0.45);
+    --shadow-overlay: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 28px 80px -16px rgba(0, 0, 0, 0.72);
+    color-scheme: dark;
+  }
 }
 
 @layer base {

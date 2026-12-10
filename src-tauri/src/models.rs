@@ -284,6 +284,8 @@ pub struct GitIncludeRule {
     pub protocol: Option<Protocol>,
     pub auto_generated: bool,
     pub external: bool,
+    #[serde(default)]
+    pub after_managed_block: bool,
     pub enabled: bool,
     pub order_index: usize,
 }
@@ -497,6 +499,8 @@ pub struct DiscoveredIncludeIf {
     pub resolved_email: Option<String>,
     pub resolved_ssh_command: Option<String>,
     pub in_managed_block: bool,
+    #[serde(default)]
+    pub after_managed_block: bool,
     pub line_range: LineRange,
     pub raw_text: String,
 }
@@ -574,7 +578,7 @@ pub struct SshResolvedConfig {
     pub identities_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateKeyRequest {
     pub filename: String,
@@ -584,6 +588,20 @@ pub struct GenerateKeyRequest {
     pub passphrase: String,
     pub add_to_agent: bool,
     pub use_apple_keychain: bool,
+}
+
+impl std::fmt::Debug for GenerateKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerateKeyRequest")
+            .field("filename", &self.filename)
+            .field("algorithm", &self.algorithm)
+            .field("bits", &self.bits)
+            .field("comment", &self.comment)
+            .field("passphrase", &"[REDACTED]")
+            .field("add_to_agent", &self.add_to_agent)
+            .field("use_apple_keychain", &self.use_apple_keychain)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -687,6 +705,8 @@ pub struct BootstrapPayload {
     pub base_hashes: FileHashes,
     pub last_tests: BTreeMap<String, SshTestResult>,
     pub system_locale: String,
+    #[serde(default)]
+    pub corrupt_store_backup: Option<String>,
 }
 
 // ── Phase 2: Local Repo Scanner, Batch Control & Smart Clone ───────────────
@@ -836,7 +856,12 @@ pub struct SmartCloneRequest {
     pub clone_url: String,
     pub parent_dir: String,
     pub folder_name: String,
-    pub ssh_command_override: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub use_ssh_command: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -884,7 +909,10 @@ pub struct PublishRepoRequest {
     pub create_commit: bool,
     pub replace_origin: bool,
     pub write_local_identity_if_unmatched: bool,
-    pub ssh_command_override: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub use_ssh_command: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

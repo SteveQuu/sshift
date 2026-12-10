@@ -11,6 +11,18 @@ const MENU_OPEN: &str = "tray_open";
 const MENU_STATUS: &str = "tray_status";
 const MENU_QUIT: &str = "tray_quit";
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_first_apple_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('(');
+    for line in trimmed.split([',', '\n', '\r', ')']) {
+        let token = line.trim().trim_matches('"').trim_matches('\'').trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
 pub fn detect_system_locale() -> String {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
@@ -27,8 +39,8 @@ pub fn detect_system_locale() -> String {
         {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout);
-                if s.to_lowercase().contains("zh") {
-                    return "zh-CN".to_string();
+                if let Some(first) = parse_first_apple_language(&s) {
+                    return first;
                 }
             }
         }
@@ -169,4 +181,21 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> tauri::Re
         })
         .build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_only_first_apple_language() {
+        let raw = "(\n    \"en-US\",\n    \"zh-Hans-CN\"\n)\n";
+        assert_eq!(parse_first_apple_language(raw).as_deref(), Some("en-US"));
+
+        let zh_first = "(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n";
+        assert_eq!(
+            parse_first_apple_language(zh_first).as_deref(),
+            Some("zh-Hans-CN")
+        );
+    }
 }

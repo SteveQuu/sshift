@@ -234,6 +234,8 @@ export function RulesPage() {
       setDemoInput("");
       setDemoQuery(null);
     } else {
+      testSeqRef.current++;
+      setTesting(false);
       setTestInput("");
       setTestResult(null);
       setAutoSlashedUrl(null);
@@ -255,6 +257,9 @@ export function RulesPage() {
       })
       .catch(() => {
         // Keep last valid output on background re-eval errors
+      })
+      .finally(() => {
+        if (seq === testSeqRef.current) setTesting(false);
       });
   }, [compiledRules, draft.protectionMode, draft.defaultProfileId, evaluateLiveRoute]);
 
@@ -633,6 +638,7 @@ export function RulesPage() {
       ev.preventDefault();
     };
 
+    cleanupDragRef.current?.();
     cleanupDragRef.current = abortImmediately;
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);

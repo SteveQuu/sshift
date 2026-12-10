@@ -1,11 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::core::generator::{collect_instead_of_entries, contains_control_chars};
 use crate::core::parser::{expand_tilde, sanitize_profile_id};
 use crate::models::{
     DiscoveredSshHost, EnvironmentHealth, GitIncludeRule, IssueSeverity, ManagedConfig,
     ProtectionMode, RouteStrategy, RuleKind, ScopeKind, SshKeyMeta, ValidationIssue,
 };
+
+fn control_char_issue(
+    field: &str,
+    profile_id: Option<String>,
+    endpoint_id: Option<String>,
+) -> ValidationIssue {
+    ValidationIssue {
+        severity: IssueSeverity::Error,
+        code: "INVALID_CONTROL_CHAR".to_string(),
+        message_zh: format!("字段「{field}」不能包含换行符或空字符"),
+        message_en: format!("Field \"{field}\" cannot contain line breaks or NUL characters"),
+        profile_id,
+        endpoint_id,
+        host: None,
+    }
+}
 
 pub fn validate_config(
     config: &ManagedConfig,
@@ -17,9 +34,102 @@ pub fn validate_config(
 ) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
 
-    // Check profile IDs, names, emails
+    // Check profile IDs, control characters, names, emails
     let mut seen_pids: HashMap<String, String> = HashMap::new();
     for profile in &config.profiles {
+        if contains_control_chars(&profile.id) {
+            issues.push(control_char_issue("profile.id", Some(profile.id.clone()), None));
+        }
+        if contains_control_chars(&profile.name) {
+            issues.push(control_char_issue("profile.name", Some(profile.id.clone()), None));
+        }
+        if contains_control_chars(&profile.git_user_name) {
+            issues.push(control_char_issue("git_user_name", Some(profile.id.clone()), None));
+        }
+        if contains_control_chars(&profile.git_user_email) {
+            issues.push(control_char_issue("git_user_email", Some(profile.id.clone()), None));
+        }
+        if let Some(ref sk) = profile.signing_key_path {
+            if contains_control_chars(sk) {
+                issues.push(control_char_issue("signing_key_path", Some(profile.id.clone()), None));
+            }
+        }
+        for ep in &profile.endpoints {
+            let pid_opt = Some(profile.id.clone());
+            let eid_opt = Some(ep.id.clone());
+            if contains_control_chars(&ep.hostname) {
+                issues.push(control_char_issue("hostname", pid_opt.clone(), eid_opt.clone()));
+            } else if ep.hostname.trim().chars().any(char::is_whitespace) {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_HOSTNAME".to_string(),
+                    message_zh: format!("SSH HostName「{}」不能包含空白字符", ep.hostname.trim()),
+                    message_en: format!(
+                        "SSH HostName \"{}\" cannot contain whitespace",
+                        ep.hostname.trim()
+                    ),
+                    profile_id: pid_opt.clone(),
+                    endpoint_id: eid_opt.clone(),
+                    host: Some(ep.hostname.trim().to_string()),
+                });
+            }
+            if contains_control_chars(&ep.user) {
+                issues.push(control_char_issue("user", pid_opt.clone(), eid_opt.clone()));
+            } else if ep.user.trim().chars().any(char::is_whitespace) {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_SSH_USER".to_string(),
+                    message_zh: format!("SSH User「{}」不能包含空白字符", ep.user.trim()),
+                    message_en: format!(
+                        "SSH User \"{}\" cannot contain whitespace",
+                        ep.user.trim()
+                    ),
+                    profile_id: pid_opt.clone(),
+                    endpoint_id: eid_opt.clone(),
+                    host: None,
+                });
+            }
+            if contains_control_chars(&ep.key_path) {
+                issues.push(control_char_issue("key_path", pid_opt.clone(), eid_opt.clone()));
+            } else if ep.key_path.contains('"') {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_KEY_PATH".to_string(),
+                    message_zh: format!("账号「{}」的密钥路径不能包含双引号（OpenSSH 配置不支持）", profile.name),
+                    message_en: format!("Key path in profile \"{}\" cannot contain double quotes (unsupported by OpenSSH config)", profile.name),
+                    profile_id: pid_opt.clone(),
+                    endpoint_id: eid_opt.clone(),
+                    host: None,
+                });
+            }
+            for alias in &ep.aliases {
+                if contains_control_chars(alias) {
+                    issues.push(control_char_issue("aliases", pid_opt.clone(), eid_opt.clone()));
+                }
+            }
+            if let Some(ref pj) = ep.proxy_jump {
+                if contains_control_chars(pj) {
+                    issues.push(control_char_issue("proxy_jump", pid_opt.clone(), eid_opt.clone()));
+                }
+            }
+            if let Some(ref pc) = ep.proxy_command {
+                if contains_control_chars(pc) {
+                    issues.push(control_char_issue("proxy_command", pid_opt.clone(), eid_opt.clone()));
+                }
+            }
+        }
+        for scope in &profile.scopes {
+            for val in &scope.values {
+                if contains_control_chars(val) {
+                    issues.push(control_char_issue(
+                        "scope.values",
+                        Some(profile.id.clone()),
+                        scope.endpoint_id.clone(),
+                    ));
+                }
+            }
+        }
+
         let pid = sanitize_profile_id(&profile.id);
         if profile.id.trim().is_empty() {
             issues.push(ValidationIssue {
@@ -73,6 +183,16 @@ pub fn validate_config(
         }
     }
 
+    for cr in &config.custom_rules {
+        if contains_control_chars(&cr.pattern) {
+            issues.push(control_char_issue(
+                "custom_rules.pattern",
+                Some(cr.profile_id.clone()),
+                None,
+            ));
+        }
+    }
+
     // Build index of external unmanaged SSH hosts
     let mut external_host_tokens: HashSet<String> = HashSet::new();
     for eh in external_hosts.iter().filter(|h| !h.in_managed_block) {
@@ -89,6 +209,27 @@ pub fn validate_config(
     // Check Host / Alias conflicts among enabled managed endpoints & against external hosts
     let mut seen_hosts: HashMap<String, (String, String, String)> = HashMap::new();
     for profile in config.profiles.iter().filter(|p| p.enabled) {
+        if profile.route_strategy == RouteStrategy::SshCommand && profile.endpoints.len() > 1 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                code: "SSH_COMMAND_MULTIPLE_ENDPOINTS".to_string(),
+                message_zh: format!(
+                    "账号「{}」使用 core.sshCommand 策略且配置了 {} 个端点，~/.gitconfig.d/{} 仅会写入第一个端点的密钥与端口",
+                    profile.name,
+                    profile.endpoints.len(),
+                    sanitize_profile_id(&profile.id)
+                ),
+                message_en: format!(
+                    "Profile \"{}\" uses core.sshCommand with {} endpoints; ~/.gitconfig.d/{} emits core.sshCommand from the first endpoint only",
+                    profile.name,
+                    profile.endpoints.len(),
+                    sanitize_profile_id(&profile.id)
+                ),
+                profile_id: Some(profile.id.clone()),
+                endpoint_id: None,
+                host: None,
+            });
+        }
         for ep in &profile.endpoints {
             let hn = ep.hostname.trim();
             if hn.is_empty() {
@@ -105,7 +246,8 @@ pub fn validate_config(
             }
 
             let mut tokens = Vec::new();
-            if ep.is_default_host {
+            let mut ep_seen = HashSet::new();
+            if ep.is_default_host && ep_seen.insert(hn.to_lowercase()) {
                 tokens.push(hn.to_string());
             }
             for alias in &ep.aliases {
@@ -121,7 +263,7 @@ pub fn validate_config(
                             endpoint_id: Some(ep.id.clone()),
                             host: Some(a.to_string()),
                         });
-                    } else {
+                    } else if ep_seen.insert(a.to_lowercase()) {
                         tokens.push(a.to_string());
                     }
                 }
@@ -318,6 +460,33 @@ pub fn validate_config(
         }
     }
 
+    // Warn when duplicate `url.*.insteadOf` prefixes collide across enabled profiles
+    let mut seen_instead_of: HashMap<String, (String, String)> = HashMap::new();
+    for entry in collect_instead_of_entries(config) {
+        if let Some((prev_pid, prev_pname)) = seen_instead_of.insert(
+            entry.from.clone(),
+            (entry.profile_id.clone(), entry.profile_name.clone()),
+        ) {
+            if prev_pid != entry.profile_id {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    code: "DUPLICATE_INSTEAD_OF".to_string(),
+                    message_zh: format!(
+                        "自动重写前缀「{}」在账号「{prev_pname}」与「{}」中冲突，后者将被跳过",
+                        entry.from, entry.profile_name
+                    ),
+                    message_en: format!(
+                        "Duplicate url.*.insteadOf prefix \"{}\" collides between \"{prev_pname}\" and \"{}\"; the later entry will be ignored",
+                        entry.from, entry.profile_name
+                    ),
+                    profile_id: Some(entry.profile_id),
+                    endpoint_id: Some(entry.endpoint_id),
+                    host: None,
+                });
+            }
+        }
+    }
+
     // Check duplicate/overlapping exact includeIf conditions across different profiles
     let mut seen_conds: HashMap<String, (String, String)> = HashMap::new();
     let mut has_remote_url_rule = false;
@@ -383,4 +552,90 @@ pub fn validate_config(
     }
 
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{PlatformKind, Profile, SshEndpoint};
+
+    fn dummy_health() -> EnvironmentHealth {
+        EnvironmentHealth {
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            home_dir: "/tmp/home".to_string(),
+            ssh_dir: "/tmp/home/.ssh".to_string(),
+            git_available: true,
+            git_version: Some("2.45.0".to_string()),
+            git_version_supported: true,
+            git_path: None,
+            ssh_available: true,
+            ssh_version: None,
+            ssh_path: None,
+            ssh_keygen_available: true,
+            ssh_agent_available: false,
+            ssh_dir_permission_ok: true,
+            ssh_dir_permission_mode: "0700".to_string(),
+        }
+    }
+
+    fn base_profile() -> Profile {
+        Profile {
+            id: "work".to_string(),
+            name: "Work".to_string(),
+            color: "#3b82f6".to_string(),
+            git_user_name: "Alice".to_string(),
+            git_user_email: "alice@example.com".to_string(),
+            route_strategy: RouteStrategy::SshAlias,
+            enabled: true,
+            endpoints: vec![SshEndpoint {
+                id: "ep1".to_string(),
+                key_id: "id_ed25519_work".to_string(),
+                key_path: "~/.ssh/id_ed25519_work".to_string(),
+                platform: PlatformKind::Github,
+                hostname: "github.com".to_string(),
+                port: 22,
+                user: "git".to_string(),
+                aliases: vec!["github.com".to_string()],
+                is_default_host: true,
+                identities_only: true,
+                use_keychain: false,
+                add_keys_to_agent: false,
+                proxy_jump: None,
+                proxy_command: None,
+                custom_key_settings_url: None,
+            }],
+            scopes: vec![],
+            sign_commits: false,
+            signing_key_path: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn deduplicates_host_tokens_within_same_endpoint() {
+        let cfg = ManagedConfig {
+            profiles: vec![base_profile()],
+            ..Default::default()
+        };
+        let issues = validate_config(&cfg, &[], &[], &[], &dummy_health(), Path::new("/tmp/home"));
+        assert!(!issues.iter().any(|i| i.code == "HOST_CONFLICT_MANAGED"));
+    }
+
+    #[test]
+    fn rejects_newlines_and_whitespace_in_single_line_fields() {
+        let mut prof = base_profile();
+        prof.git_user_name = "Alice\n[core]\n\tsshCommand = evil".to_string();
+        prof.endpoints[0].hostname = "github.com evil".to_string();
+        prof.endpoints[0].user = "git user".to_string();
+        prof.endpoints[0].proxy_command = Some("nc %h %p\r\nPermitLocalCommand yes".to_string());
+        let cfg = ManagedConfig {
+            profiles: vec![prof],
+            ..Default::default()
+        };
+        let issues = validate_config(&cfg, &[], &[], &[], &dummy_health(), Path::new("/tmp/home"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_CONTROL_CHAR"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_HOSTNAME"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_SSH_USER"));
+    }
 }

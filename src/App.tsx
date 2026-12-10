@@ -1,32 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { DiffConfirmModal } from "@/components/DiffConfirmModal";
 import { Toaster } from "@/components/Toaster";
 import { Button } from "@/components/ui";
-import { ConfigDiffPage } from "@/features/config-diff/ConfigDiffPage";
 import { DashboardPage } from "@/features/dashboard/DashboardPage";
-import { KeyGenerateDrawer } from "@/features/keys/KeyGenerateDrawer";
-import { KeysPage } from "@/features/keys/KeysPage";
-import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
-import {
-  ProfileDrawer,
-  buildPrefillFromKey,
-  type ProfilePrefill,
-} from "@/features/profiles/ProfileDrawer";
-import { ProfilesPage } from "@/features/profiles/ProfilesPage";
-import { ReposPage } from "@/features/repos/ReposPage";
-import { SmartCloneModal } from "@/features/repos/SmartCloneModal";
-import { RulesPage } from "@/features/rules/RulesPage";
-import { SettingsPage } from "@/features/settings/SettingsPage";
+import type { ProfilePrefill } from "@/features/profiles/ProfileDrawer";
 import { resolveLocale } from "@/lib/i18n";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
 import type { Profile, SshKeyMeta } from "@/types/models";
 
+const ProfilesPage = lazy(() =>
+  import("@/features/profiles/ProfilesPage").then((m) => ({ default: m.ProfilesPage })),
+);
+const KeysPage = lazy(() =>
+  import("@/features/keys/KeysPage").then((m) => ({ default: m.KeysPage })),
+);
+const RulesPage = lazy(() =>
+  import("@/features/rules/RulesPage").then((m) => ({ default: m.RulesPage })),
+);
+const ReposPage = lazy(() =>
+  import("@/features/repos/ReposPage").then((m) => ({ default: m.ReposPage })),
+);
+const ConfigDiffPage = lazy(() =>
+  import("@/features/config-diff/ConfigDiffPage").then((m) => ({ default: m.ConfigDiffPage })),
+);
+const SettingsPage = lazy(() =>
+  import("@/features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const OnboardingWizard = lazy(() =>
+  import("@/features/onboarding/OnboardingWizard").then((m) => ({ default: m.OnboardingWizard })),
+);
+const SmartCloneModal = lazy(() =>
+  import("@/features/repos/SmartCloneModal").then((m) => ({ default: m.SmartCloneModal })),
+);
+const ProfileDrawer = lazy(() =>
+  import("@/features/profiles/ProfileDrawer").then((m) => ({ default: m.ProfileDrawer })),
+);
+const KeyGenerateDrawer = lazy(() =>
+  import("@/features/keys/KeyGenerateDrawer").then((m) => ({ default: m.KeyGenerateDrawer })),
+);
+
 export function App() {
   const { zh } = useI18n();
   const page = useAppStore((s) => s.page);
+  const showWizard = useAppStore((s) => s.showWizard);
+  const showCloneModal = useAppStore((s) => s.showCloneModal);
   const theme = useAppStore((s) => s.settings.theme);
   const language = useAppStore((s) => s.settings.language);
   const autoCheckUpdates = useAppStore((s) => s.settings.autoCheckUpdates);
@@ -65,12 +85,13 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [bootstrapped, autoCheckUpdates, checkForUpdates, zh]);
 
-  // Apply light / dark / system theme
+  // Apply light / dark / system theme (toggle both classes to pair with prefers-color-scheme CSS).
   useEffect(() => {
     const root = document.documentElement;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const dark = theme === "dark" || (theme === "system" && mq.matches);
+      root.classList.toggle("light", !dark);
       root.classList.toggle("dark", dark);
     };
     apply();
@@ -98,7 +119,9 @@ export function App() {
 
   const openCreateProfileFromKey = useCallback(
     (key: SshKeyMeta) => {
-      openCreateProfileWithPrefill(buildPrefillFromKey(key));
+      void import("@/features/profiles/ProfileDrawer").then(({ buildPrefillFromKey }) => {
+        openCreateProfileWithPrefill(buildPrefillFromKey(key));
+      });
     },
     [openCreateProfileWithPrefill],
   );
@@ -159,57 +182,79 @@ export function App() {
             onQuickNewProfile={openCreateProfile}
             onEditProfile={openEditProfile}
           />
-        ) : page === "profiles" ? (
-          <ProfilesPage
-            onCreateProfile={openCreateProfile}
-            onEditProfile={openEditProfile}
-          />
-        ) : page === "keys" ? (
-          <KeysPage
-            onOpenGenerate={() => openNewKey()}
-            onOpenRotate={openRotateKey}
-            onCreateProfileFromKey={openCreateProfileFromKey}
-          />
-        ) : page === "rules" ? (
-          <RulesPage />
-        ) : page === "repos" ? (
-          <ReposPage />
-        ) : page === "config" ? (
-          <ConfigDiffPage />
         ) : (
-          <SettingsPage />
+          <Suspense fallback={null}>
+            {page === "profiles" ? (
+              <ProfilesPage
+                onCreateProfile={openCreateProfile}
+                onEditProfile={openEditProfile}
+              />
+            ) : page === "keys" ? (
+              <KeysPage
+                onOpenGenerate={() => openNewKey()}
+                onOpenRotate={openRotateKey}
+                onCreateProfileFromKey={openCreateProfileFromKey}
+              />
+            ) : page === "rules" ? (
+              <RulesPage />
+            ) : page === "repos" ? (
+              <ReposPage />
+            ) : page === "config" ? (
+              <ConfigDiffPage />
+            ) : (
+              <SettingsPage />
+            )}
+          </Suspense>
         )}
       </AppShell>
 
-      <ProfileDrawer
-        open={profileDrawerOpen}
-        initialProfile={editingProfile}
-        prefill={profilePrefill}
-        onClose={() => {
-          setProfileDrawerOpen(false);
-          setEditingProfile(null);
-          setProfilePrefill(null);
-        }}
-        onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
-      />
+      {profileDrawerOpen && (
+        <Suspense fallback={null}>
+          <ProfileDrawer
+            open={profileDrawerOpen}
+            initialProfile={editingProfile}
+            prefill={profilePrefill}
+            onClose={() => {
+              setProfileDrawerOpen(false);
+              setEditingProfile(null);
+              setProfilePrefill(null);
+            }}
+            onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
+          />
+        </Suspense>
+      )}
 
-      <KeyGenerateDrawer
-        open={keyDrawerOpen}
-        onClose={() => {
-          setKeyDrawerOpen(false);
-          setOnKeyCreated(null);
-        }}
-        emailHint={keyEmailHint}
-        rotateTarget={rotateTarget}
-        onGenerated={(created) => {
-          onKeyCreated?.(created.id, created.displayPath);
-          setOnKeyCreated(null);
-        }}
-        onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
-      />
+      {keyDrawerOpen && (
+        <Suspense fallback={null}>
+          <KeyGenerateDrawer
+            open={keyDrawerOpen}
+            onClose={() => {
+              setKeyDrawerOpen(false);
+              setOnKeyCreated(null);
+            }}
+            emailHint={keyEmailHint}
+            rotateTarget={rotateTarget}
+            onGenerated={(created) => {
+              onKeyCreated?.(created.id, created.displayPath);
+              setOnKeyCreated(null);
+            }}
+            onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
+          />
+        </Suspense>
+      )}
 
-      <OnboardingWizard />
-      <SmartCloneModal />
+      {showWizard && (
+        <Suspense fallback={null}>
+          <OnboardingWizard />
+        </Suspense>
+      )}
+
+      {showCloneModal && (
+        <Suspense fallback={null}>
+          <SmartCloneModal />
+        </Suspense>
+      )}
+
       <DiffConfirmModal />
       <Toaster />
     </>
