@@ -11,7 +11,9 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   ShieldCheck,
+  Terminal,
   Trash2,
   UserPlus,
   Wrench,
@@ -25,11 +27,12 @@ import {
   PLATFORM_PRESETS,
   cn,
   copyToClipboard,
+  isKeyReferencedAnywhere,
   openExternalUrl,
   parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { SshKeyMeta } from "@/types/models";
+import type { KeyPurpose, PlatformKind, SshKeyMeta } from "@/types/models";
 
 const FILTER_AUTO_THRESHOLD = 5;
 
@@ -52,13 +55,16 @@ export function KeysPage({
   const scanResult = useAppStore((s) => s.scanResult);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
   const navigateToProfile = useAppStore((s) => s.navigateToProfile);
+  const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
+  const setKeyPurpose = useAppStore((s) => s.setKeyPurpose);
   const pendingFocusKeyId = useAppStore((s) => s.pendingFocusKeyId);
   const consumePendingFocusKey = useAppStore((s) => s.consumePendingFocusKey);
 
   const [highlightKeyId, setHighlightKeyId] = useState<string | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "used" | "unused" | "unsafe">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "git" | "ssh_host" | "unused" | "unsafe">("all");
+  const [updatingPurposeId, setUpdatingPurposeId] = useState<string | null>(null);
 
   const unsafeCount = useMemo(
     () => keys.filter((k) => k.hasPrivateKey && !k.permissionOk).length,
@@ -83,8 +89,17 @@ export function KeysPage({
   const filteredKeys = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return keys.filter((k) => {
-      if (statusFilter === "used" && k.referencedBy.length === 0) return false;
-      if (statusFilter === "unused" && k.referencedBy.length > 0) return false;
+      const hasGit = k.referencedBy.length > 0;
+      const hasHost = k.hostReferences.length > 0;
+      const hasExt = k.externalHostReferences.length > 0;
+      const isGitTagged = hasGit || (k.declaredPurpose === "git" && !hasHost);
+      const isHostTagged =
+        hasHost || k.declaredPurpose === "ssh_host" || (hasExt && !hasGit);
+      const isUnassigned = !isKeyReferencedAnywhere(k) && !k.declaredPurpose;
+
+      if (statusFilter === "git" && !isGitTagged) return false;
+      if (statusFilter === "ssh_host" && !isHostTagged) return false;
+      if (statusFilter === "unused" && !isUnassigned) return false;
       if (statusFilter === "unsafe" && !(k.hasPrivateKey && !k.permissionOk)) return false;
       if (!q) return true;
       const hay = [
@@ -93,13 +108,33 @@ export function KeysPage({
         k.comment,
         k.algorithm,
         k.fingerprintSha256 ?? "",
-        ...k.referencedBy.flatMap((r) => [r.profileName, r.endpointLabel]),
+        ...k.referencedBy.flatMap((r) => [r.profileName, r.endpointLabel, r.platform]),
+        ...k.hostReferences.flatMap((h) => [h.hostName, h.alias, h.targetLabel]),
+        ...k.externalHostReferences,
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
   }, [keys, searchQuery, statusFilter]);
+
+  const inferHostAliasFromKey = (k: SshKeyMeta): string => {
+    const cleaned = k.filename
+      .replace(/^id_(ed25519|rsa|ecdsa|dsa)_/i, "")
+      .replace(/^(vps|server|host)_/i, "")
+      .replace(/_+/g, "-")
+      .replace(/^-|-$/g, "");
+    return cleaned || "";
+  };
+
+  const handlePurposeChange = async (keyId: string, next: "auto" | KeyPurpose) => {
+    setUpdatingPurposeId(keyId);
+    try {
+      await setKeyPurpose(keyId, next === "auto" ? null : next);
+    } finally {
+      setUpdatingPurposeId(null);
+    }
+  };
 
   useEffect(() => {
     if (!pendingFocusKeyId) return;
@@ -279,8 +314,8 @@ export function KeysPage({
               }}
               placeholder={
                 zh
-                  ? "搜索文件名、邮箱备注、算法或关联账号..."
-                  : "Search filename, comment, algorithm, or profile..."
+                  ? "搜索文件名、邮箱备注、平台、关联账号或 SSH 主机..."
+                  : "Search filename, comment, platform, profile, or SSH host..."
               }
             />
             {searchQuery && (
@@ -294,13 +329,14 @@ export function KeysPage({
               </button>
             )}
           </div>
-          <SegmentedControl<"all" | "used" | "unused" | "unsafe">
+          <SegmentedControl<"all" | "git" | "ssh_host" | "unused" | "unsafe">
             size="sm"
             value={statusFilter}
             onChange={setStatusFilter}
             options={[
               { value: "all", label: t.common.all },
-              { value: "used", label: zh ? "已关联" : "In use" },
+              { value: "git", label: "Git" },
+              { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host" },
               { value: "unused", label: zh ? "未关联" : "Unused" },
               ...(unsafeCount > 0
                 ? [{ value: "unsafe" as const, label: zh ? "权限异常" : "Unsafe", badge: unsafeCount }]
@@ -345,7 +381,16 @@ export function KeysPage({
         <div className="space-y-3">
           {filteredKeys.map((k) => {
             const isOpen = Boolean(expanded[k.id]);
-            const inUse = k.referencedBy.length > 0;
+            const hasGitRefs = k.referencedBy.length > 0;
+            const hasHostRefs = k.hostReferences.length > 0;
+            const hasExternalRefs = k.externalHostReferences.length > 0;
+            const inManagedUse = hasGitRefs || hasHostRefs;
+            const anyUse = inManagedUse || hasExternalRefs;
+            const gitPlatforms: PlatformKind[] = Array.from(
+              new Set(k.referencedBy.map((r) => r.platform ?? "custom")),
+            );
+            const preferHostAction =
+              !inManagedUse && (k.declaredPurpose === "ssh_host" || hasExternalRefs);
             return (
               <Card
                 key={k.id}
@@ -387,6 +432,42 @@ export function KeysPage({
                             {k.algorithm}
                             {k.bits ? ` · ${k.bits}` : ""}
                           </Badge>
+                          {/* Clear usage / purpose badges (Git platform vs SSH host vs external vs unused) */}
+                          {gitPlatforms.slice(0, 2).map((pk) => (
+                            <Badge key={`plat-${pk}`} variant="outline" className="gap-1">
+                              <PlatformIcon platform={pk} className="h-3 w-3 opacity-85" />
+                              <span>
+                                {pk === "custom"
+                                  ? zh
+                                    ? "自建 Git"
+                                    : "Git"
+                                  : PLATFORM_PRESETS[pk].label}
+                              </span>
+                            </Badge>
+                          ))}
+                          {hasHostRefs && (
+                            <Badge variant="info" className="gap-1">
+                              <Server className="h-3 w-3" />
+                              <span>{zh ? "SSH 主机" : "SSH Host"}</span>
+                            </Badge>
+                          )}
+                          {!hasHostRefs && hasExternalRefs && (
+                            <Badge variant="outline" className="gap-1">
+                              <Terminal className="h-3 w-3 opacity-75" />
+                              <span>{zh ? "外部 SSH" : "External SSH"}</span>
+                            </Badge>
+                          )}
+                          {!anyUse && k.declaredPurpose === "ssh_host" && (
+                            <Badge variant="info" className="gap-1">
+                              <Server className="h-3 w-3" />
+                              <span>{zh ? "SSH 主机 · 待绑定" : "SSH Host · Unbound"}</span>
+                            </Badge>
+                          )}
+                          {!anyUse && k.declaredPurpose === "git" && (
+                            <Badge variant="outline" className="gap-1">
+                              <span>{zh ? "Git · 待绑定" : "Git · Unbound"}</span>
+                            </Badge>
+                          )}
                           {!k.hasPrivateKey && <Badge variant="info">{t.keys.pubOnly}</Badge>}
                           {k.hasPrivateKey && (
                             <Badge
@@ -440,7 +521,9 @@ export function KeysPage({
                               </Badge>
                             </button>
                           )}
-                          {!inUse && <Badge variant="outline">{t.keys.orphanKey}</Badge>}
+                          {!anyUse && !k.declaredPurpose && (
+                            <Badge variant="outline">{t.keys.orphanKey}</Badge>
+                          )}
                         </div>
 
                         {/* Key actions — always pinned top-right */}
@@ -467,7 +550,7 @@ export function KeysPage({
                             <Copy className="h-3 w-3" />
                             {t.keys.copyPub}
                           </Button>
-                          {inUse ? (
+                          {inManagedUse ? (
                             <Button
                               variant="outline"
                               size="xs"
@@ -477,6 +560,25 @@ export function KeysPage({
                             >
                               <RefreshCw className="h-3 w-3" />
                               {t.keys.rotateKey}
+                            </Button>
+                          ) : k.hasPrivateKey && preferHostAction ? (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={isReadOnly}
+                              title={isReadOnly ? readOnlyTip : undefined}
+                              onClick={() =>
+                                openSshHostsDrawer({
+                                  createWithKey: {
+                                    keyId: k.id,
+                                    keyPath: k.displayPath,
+                                    suggestedName: inferHostAliasFromKey(k),
+                                  },
+                                })
+                              }
+                            >
+                              <Server className="h-3 w-3" />
+                              {zh ? "绑定主机" : "Link Host"}
                             </Button>
                           ) : k.hasPrivateKey ? (
                             <Button
@@ -495,7 +597,7 @@ export function KeysPage({
                             size="icon-sm"
                             disabled={isReadOnly}
                             className={cn(
-                              inUse
+                              inManagedUse
                                 ? "text-muted-foreground/55 enabled:hover:text-amber-600"
                                 : "text-muted-foreground enabled:hover:text-red-500",
                             )}
@@ -507,10 +609,10 @@ export function KeysPage({
                             title={
                               isReadOnly
                                 ? readOnlyTip
-                                : inUse
+                                : inManagedUse
                                   ? zh
-                                    ? "此密钥正被账号引用，点击查看详情（受保护无法直接删除）"
-                                    : "Referenced by profile(s) — click to inspect protection"
+                                    ? "此密钥正被账号或 SSH 主机引用，点击查看详情（受保护无法直接删除）"
+                                    : "Referenced by profile(s) or SSH host(s) — click to inspect protection"
                                   : t.common.delete
                             }
                           >
@@ -535,55 +637,104 @@ export function KeysPage({
                         </div>
                       )}
 
-                      {inUse && (
+                      {anyUse && (
                         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                           <span className="shrink-0 text-[11px] text-muted-foreground">
                             {t.keys.referencedBy}:
                           </span>
-                          <OverflowChipList
-                            items={k.referencedBy}
-                            maxVisible={3}
-                            getHiddenLabel={(ref) => `${ref.profileName} (${ref.endpointLabel})`}
-                            renderItem={(ref) => {
-                              const exists = draft.profiles.some((p) => p.id === ref.profileId);
-                              return exists ? (
-                                <button
-                                  key={`${ref.profileId}-${ref.endpointId}`}
-                                  type="button"
-                                  onClick={() => navigateToProfile(ref.profileId)}
-                                  title={`${ref.profileName} (${ref.endpointLabel}) · ${zh ? "点击跳转到账号档案定位" : "View in Profiles"}`}
-                                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] hover:border-foreground/35 hover:bg-accent cursor-pointer transition-colors"
-                                >
+                          {hasGitRefs && (
+                            <OverflowChipList
+                              items={k.referencedBy}
+                              maxVisible={3}
+                              getHiddenLabel={(ref) => `${ref.profileName} (${ref.endpointLabel})`}
+                              renderItem={(ref) => {
+                                const exists = draft.profiles.some((p) => p.id === ref.profileId);
+                                return exists ? (
+                                  <button
+                                    key={`${ref.profileId}-${ref.endpointId}`}
+                                    type="button"
+                                    onClick={() => navigateToProfile(ref.profileId)}
+                                    title={`${ref.profileName} (${ref.endpointLabel}) · ${zh ? "点击跳转到账号档案定位" : "View in Profiles"}`}
+                                    className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] hover:border-foreground/35 hover:bg-accent cursor-pointer transition-colors"
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                      style={{ backgroundColor: ref.profileColor }}
+                                    />
+                                    <span className="truncate max-w-[140px] font-medium">
+                                      {ref.profileName}
+                                    </span>
+                                    <span className="truncate max-w-[180px] font-mono text-[10.5px] text-muted-foreground">
+                                      {ref.endpointLabel}
+                                    </span>
+                                  </button>
+                                ) : (
                                   <span
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                    style={{ backgroundColor: ref.profileColor }}
-                                  />
-                                  <span className="truncate max-w-[140px] font-medium">
-                                    {ref.profileName}
+                                    key={`${ref.profileId}-${ref.endpointId}`}
+                                    className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px]"
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                      style={{ backgroundColor: ref.profileColor }}
+                                    />
+                                    <span className="truncate max-w-[140px] font-medium" title={ref.profileName}>
+                                      {ref.profileName}
+                                    </span>
+                                    <span className="truncate max-w-[180px] font-mono text-[10.5px] text-muted-foreground">
+                                      {ref.endpointLabel}
+                                    </span>
                                   </span>
-                                  <span className="truncate max-w-[180px] font-mono text-[10.5px] text-muted-foreground">
-                                    {ref.endpointLabel}
+                                );
+                              }}
+                            />
+                          )}
+                          {hasHostRefs && (
+                            <OverflowChipList
+                              items={k.hostReferences}
+                              maxVisible={3}
+                              getHiddenLabel={(ref) => `${ref.hostName} (ssh ${ref.alias})`}
+                              renderItem={(ref) => (
+                                <button
+                                  key={`host-${ref.hostId}`}
+                                  type="button"
+                                  onClick={() => openSshHostsDrawer({ focusHostId: ref.hostId })}
+                                  title={`${ref.hostName} · ${ref.targetLabel} · ${zh ? "点击在 SSH 主机中管理" : "Manage in SSH Hosts"}`}
+                                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-sky-500/25 bg-sky-500/[0.08] px-2 py-0.5 text-[11px] text-sky-800 dark:text-sky-300 hover:border-sky-500/45 hover:bg-sky-500/[0.14] cursor-pointer transition-colors"
+                                >
+                                  <Server className="h-3 w-3 shrink-0" />
+                                  <span className="truncate max-w-[140px] font-medium">
+                                    {ref.hostName}
+                                  </span>
+                                  <span className="truncate max-w-[160px] font-mono text-[10.5px] opacity-80">
+                                    ssh {ref.alias}
                                   </span>
                                 </button>
-                              ) : (
-                                <span
-                                  key={`${ref.profileId}-${ref.endpointId}`}
-                                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px]"
+                              )}
+                            />
+                          )}
+                          {hasExternalRefs && (
+                            <OverflowChipList
+                              items={k.externalHostReferences}
+                              maxVisible={3}
+                              getHiddenLabel={(hostPat) => `Host ${hostPat}`}
+                              renderItem={(hostPat) => (
+                                <button
+                                  key={`ext-${hostPat}`}
+                                  type="button"
+                                  onClick={() => openSshHostsDrawer()}
+                                  title={
+                                    zh
+                                      ? `在 ~/.ssh/config 托管块外的 Host ${hostPat} 中被引用，点击可打开 SSH 主机抽屉导入`
+                                      : `Referenced by unmanaged Host ${hostPat} in ~/.ssh/config`
+                                  }
+                                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/45 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:border-foreground/30 hover:text-foreground cursor-pointer transition-colors"
                                 >
-                                  <span
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                    style={{ backgroundColor: ref.profileColor }}
-                                  />
-                                  <span className="truncate max-w-[140px] font-medium" title={ref.profileName}>
-                                    {ref.profileName}
-                                  </span>
-                                  <span className="truncate max-w-[180px] font-mono text-[10.5px] text-muted-foreground">
-                                    {ref.endpointLabel}
-                                  </span>
-                                </span>
-                              );
-                            }}
-                          />
+                                  <Terminal className="h-2.5 w-2.5 shrink-0" />
+                                  <span className="truncate max-w-[150px]">{hostPat}</span>
+                                </button>
+                              )}
+                            />
+                          )}
                         </div>
                       )}
                     </div>
@@ -603,6 +754,63 @@ export function KeysPage({
                         </pre>
                       ) : (
                         <p className="text-[11.5px] text-muted-foreground">{t.keys.noPubContent}</p>
+                      )}
+                    </div>
+
+                    {/* Key purpose classification & quick bind actions */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          {zh ? "用途分类：" : "Purpose:"}
+                        </span>
+                        <SegmentedControl<"auto" | KeyPurpose>
+                          size="sm"
+                          value={k.declaredPurpose ?? "auto"}
+                          onChange={(v) => {
+                            if (isReadOnly || updatingPurposeId === k.id) return;
+                            void handlePurposeChange(k.id, v);
+                          }}
+                          options={[
+                            { value: "auto", label: zh ? "自动" : "Auto" },
+                            { value: "git", label: "Git" },
+                            { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host" },
+                          ]}
+                        />
+                        <span className="text-[10.5px] text-muted-foreground/80">
+                          {zh
+                            ? "标记为「SSH 主机」后，新建 Git 账号档案时默认不会出现此密钥"
+                            : "Keys marked SSH Host are hidden by default when creating Git profiles"}
+                        </span>
+                      </div>
+                      {k.hasPrivateKey && !isReadOnly && (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() =>
+                              openSshHostsDrawer({
+                                createWithKey: {
+                                  keyId: k.id,
+                                  keyPath: k.displayPath,
+                                  suggestedName: inferHostAliasFromKey(k),
+                                },
+                              })
+                            }
+                          >
+                            <Server className="h-3 w-3" />
+                            {zh ? "新建 SSH 主机" : "New SSH Host"}
+                          </Button>
+                          {!hasGitRefs && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => onCreateProfileFromKey(k)}
+                            >
+                              <UserPlus className="h-3 w-3" />
+                              {zh ? "关联 Git 账号" : "Link Git Profile"}
+                            </Button>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -724,7 +932,9 @@ export function KeysPage({
               >
                 {t.common.cancel}
               </Button>
-              {deleteTarget && deleteTarget.referencedBy.length === 0 && (
+              {deleteTarget &&
+                deleteTarget.referencedBy.length === 0 &&
+                deleteTarget.hostReferences.length === 0 && (
                 <Button
                   variant="destructive"
                   size="sm"
@@ -746,11 +956,22 @@ export function KeysPage({
           </>
         }
       >
-        {deleteTarget && deleteTarget.referencedBy.length > 0 ? (
+        {deleteTarget &&
+        (deleteTarget.referencedBy.length > 0 || deleteTarget.hostReferences.length > 0) ? (
           <div className="space-y-3 text-[12.5px]">
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{t.keys.deleteInUse}</span>
+              <span>
+                {deleteTarget.hostReferences.length > 0 && deleteTarget.referencedBy.length === 0
+                  ? zh
+                    ? "该密钥正被以下 SSH 主机绑定，请先解除绑定或轮换密钥后再删除。"
+                    : "This key is currently used by the SSH host(s) below. Unlink or rotate it before deleting."
+                  : deleteTarget.hostReferences.length > 0
+                    ? zh
+                      ? "该密钥正被以下 Git 账号与 SSH 主机引用，请先解除引用或轮换密钥后再删除。"
+                      : "This key is referenced by both Git profile(s) and SSH host(s) below. Unlink or rotate it first."
+                    : t.keys.deleteInUse}
+              </span>
             </div>
             <ul className="max-h-48 space-y-1.5 overflow-y-auto pl-1 pr-1">
               {deleteTarget.referencedBy.map((ref) => {
@@ -794,10 +1015,42 @@ export function KeysPage({
                   </li>
                 );
               })}
+              {deleteTarget.hostReferences.map((href) => (
+                <li key={`host-${href.hostId}`}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteTarget(null);
+                      openSshHostsDrawer({ focusHostId: href.hostId });
+                    }}
+                    title={zh ? "打开 SSH 主机面板解除绑定" : "Open SSH Hosts to unlink"}
+                    className="flex w-full items-center justify-between gap-2 min-w-0 rounded-md border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:border-sky-500/45 hover:bg-sky-500/[0.12] cursor-pointer transition-colors"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Server className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                      <span className="font-medium truncate max-w-[140px]">{href.hostName}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
+                        (ssh {href.alias})
+                      </span>
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
+                  </button>
+                </li>
+              ))}
             </ul>
           </div>
         ) : deleteTarget ? (
           <div className="space-y-3 text-[12.5px]">
+            {deleteTarget.externalHostReferences.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {zh
+                    ? `注意：此密钥仍在 ~/.ssh/config 托管块外的手工 Host（${deleteTarget.externalHostReferences.join(", ")}）中被引用，删除后那些连接将无法认证。`
+                    : `Note: this key is referenced by unmanaged ~/.ssh/config Host(s): ${deleteTarget.externalHostReferences.join(", ")}.`}
+                </span>
+              </div>
+            )}
             <p className="text-muted-foreground">{t.keys.deletePrompt}</p>
             <div className="rounded border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-[12px] font-semibold break-all">
               {deleteTarget.filename}

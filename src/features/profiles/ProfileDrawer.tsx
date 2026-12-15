@@ -38,6 +38,7 @@ import {
   cn,
   countMergeableEndpoints,
   countMergeableScopes,
+  isSshHostPreferredKey,
   mergeCompatibleScopes,
   mergeDuplicateEndpoints,
   parseBackendError,
@@ -457,6 +458,7 @@ export function ProfileDrawer({
   const [manualKeyMode, setManualKeyMode] = useState<Record<string, boolean>>(
     initialState.manualKeyMode,
   );
+  const [showAllKeysByEp, setShowAllKeysByEp] = useState<Record<string, boolean>>({});
   const [expandedEpAdv, setExpandedEpAdv] = useState<Record<string, boolean>>({});
   const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>(
     initialState.expandedScopes,
@@ -512,6 +514,7 @@ export function ProfileDrawer({
     setExpandedEndpoints(next.expandedEndpoints);
     setExpandedScopes(next.expandedScopes);
     setManualKeyMode(next.manualKeyMode);
+    setShowAllKeysByEp({});
     return () => {
       drawerSessionRef.current++;
       detectSeqRef.current++;
@@ -1006,28 +1009,81 @@ export function ProfileDrawer({
               }}
             />
           ) : (
-            <Select
-              className="font-mono text-[12px]"
-              value={matchedKey ? matchedKey.id : ""}
-              onChange={(e) => {
-                if (!e.target.value) {
-                  updateEndpoint(ep.id, { keyId: "", keyPath: "" });
-                  return;
+            (() => {
+              const showAllForEp = Boolean(showAllKeysByEp[ep.id]);
+              let hiddenHostKeyCount = 0;
+              const selectableKeys = keys.filter((k) => {
+                if (showAllForEp || matchedKey?.id === k.id) return true;
+                if (isSshHostPreferredKey(k)) {
+                  hiddenHostKeyCount++;
+                  return false;
                 }
-                const found = keys.find((k) => k.id === e.target.value);
-                if (found) {
-                  updateEndpoint(ep.id, { keyId: found.id, keyPath: found.displayPath });
-                }
-              }}
-            >
-              <option value="">{t.profiles.selectKey}</option>
-              {keys.map((k) => (
-                <option key={k.id} value={k.id}>
-                  {k.filename}
-                  {k.referencedBy.length > 0 ? (zh ? "（已绑定）" : " (in use)") : ""}
-                </option>
-              ))}
-            </Select>
+                return true;
+              });
+              return (
+                <>
+                  <Select
+                    className="font-mono text-[12px]"
+                    value={matchedKey ? matchedKey.id : ""}
+                    onChange={(e) => {
+                      if (!e.target.value) {
+                        updateEndpoint(ep.id, { keyId: "", keyPath: "" });
+                        return;
+                      }
+                      const found = keys.find((k) => k.id === e.target.value);
+                      if (found) {
+                        updateEndpoint(ep.id, { keyId: found.id, keyPath: found.displayPath });
+                      }
+                    }}
+                  >
+                    <option value="">{t.profiles.selectKey}</option>
+                    {selectableKeys.map((k) => {
+                      const isHostKey = isSshHostPreferredKey(k);
+                      const tag =
+                        k.referencedBy.length > 0
+                          ? zh
+                            ? "（已绑定）"
+                            : " (in use)"
+                          : isHostKey
+                            ? zh
+                              ? "（SSH 主机）"
+                              : " (SSH host)"
+                            : "";
+                      return (
+                        <option key={k.id} value={k.id}>
+                          {k.filename}
+                          {tag}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                  {(hiddenHostKeyCount > 0 || showAllForEp) && (
+                    <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
+                        checked={showAllForEp}
+                        onChange={(e) =>
+                          setShowAllKeysByEp((prev) => ({
+                            ...prev,
+                            [ep.id]: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>
+                        {showAllForEp
+                          ? zh
+                            ? "隐藏 SSH 主机密钥"
+                            : "Hide SSH host keys"
+                          : zh
+                            ? `显示全部密钥（含 ${hiddenHostKeyCount} 把 SSH 主机密钥）`
+                            : `Show all keys (+${hiddenHostKeyCount} SSH host)`}
+                      </span>
+                    </label>
+                  )}
+                </>
+              );
+            })()
           )}
         </div>
 

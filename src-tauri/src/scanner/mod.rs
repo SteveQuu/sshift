@@ -2683,6 +2683,7 @@ mod tests {
             managed_profile_ids: vec![],
             disabled_rule_conditions: vec![],
             rule_order: vec![],
+            ..Default::default()
         };
 
         // Unmixed -> emits 1 suggestion

@@ -1,15 +1,17 @@
 use std::sync::atomic::Ordering;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder};
 
 use crate::commands::AppState;
+use crate::infra::cli_runner::open_ssh_host_in_terminal;
 use crate::models::LanguageMode;
 
 pub const TRAY_ID: &str = "sshift-tray";
 const MENU_OPEN: &str = "tray_open";
 const MENU_STATUS: &str = "tray_status";
 const MENU_QUIT: &str = "tray_quit";
+const MENU_SSH_HOST_PREFIX: &str = "tray_ssh_host:";
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_first_apple_language(raw: &str) -> Option<String> {
@@ -60,12 +62,25 @@ fn build_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     zh: bool,
     profile_count: usize,
+    ssh_hosts: &[(String, String, String)],
 ) -> tauri::Result<Menu<R>> {
     let open_label = if zh { "打开 SSHift" } else { "Open SSHift" };
-    let status_label = if zh {
-        format!("已启用 {profile_count} 个账号档案 · 纯 Rust 驻留")
+    let status_label = if ssh_hosts.is_empty() {
+        if zh {
+            format!("已启用 {profile_count} 个账号档案 · 纯 Rust 驻留")
+        } else {
+            format!("{profile_count} active profiles · Rust-only tray")
+        }
+    } else if zh {
+        format!(
+            "已启用 {profile_count} 个账号 · {} 台主机 · 纯 Rust 驻留",
+            ssh_hosts.len()
+        )
     } else {
-        format!("{profile_count} active profiles · Rust-only tray")
+        format!(
+            "{profile_count} profiles · {} SSH hosts · Rust-only tray",
+            ssh_hosts.len()
+        )
     };
     let quit_label = if zh {
         "完全退出（释放全部内存）"
@@ -78,7 +93,42 @@ fn build_tray_menu<R: Runtime>(
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, quit_label, true, None::<&str>)?;
 
-    Menu::with_items(app, &[&open_item, &status_item, &sep, &quit_item])
+    if ssh_hosts.is_empty() {
+        return Menu::with_items(app, &[&open_item, &status_item, &sep, &quit_item]);
+    }
+
+    let mut host_items = Vec::with_capacity(ssh_hosts.len());
+    for (id, name, alias) in ssh_hosts {
+        let label = if name.trim().is_empty() || name.trim().eq_ignore_ascii_case(alias) {
+            format!("ssh {alias}")
+        } else {
+            format!("{alias} · {}", name.trim())
+        };
+        host_items.push(MenuItem::with_id(
+            app,
+            format!("{MENU_SSH_HOST_PREFIX}{id}"),
+            label,
+            true,
+            None::<&str>,
+        )?);
+    }
+    let host_item_refs: Vec<&dyn tauri::menu::IsMenuItem<R>> = host_items
+        .iter()
+        .map(|i| i as &dyn tauri::menu::IsMenuItem<R>)
+        .collect();
+    let submenu_label = if zh {
+        "快捷连接 SSH 主机"
+    } else {
+        "Quick Connect SSH"
+    };
+    let hosts_submenu =
+        Submenu::with_id_and_items(app, "tray_ssh_hosts", submenu_label, true, &host_item_refs)?;
+    let sep_hosts = PredefinedMenuItem::separator(app)?;
+
+    Menu::with_items(
+        app,
+        &[&open_item, &status_item, &sep_hosts, &hosts_submenu, &sep, &quit_item],
+    )
 }
 
 /// Show existing main WebView window or recreate it from config after it was destroyed on close.
@@ -103,32 +153,40 @@ pub fn show_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Resu
     Ok(())
 }
 
+fn collect_tray_state(state: &AppState) -> (LanguageMode, usize, Vec<(String, String, String)>) {
+    match state.store.lock() {
+        Ok(guard) => {
+            let hosts = guard
+                .config
+                .ssh_hosts
+                .iter()
+                .filter(|h| h.enabled && !h.alias.trim().is_empty())
+                .map(|h| (h.id.clone(), h.name.clone(), h.alias.trim().to_string()))
+                .collect();
+            (
+                guard.settings.language,
+                guard.config.profiles.iter().filter(|p| p.enabled).count(),
+                hosts,
+            )
+        }
+        Err(_) => (LanguageMode::System, 0, Vec::new()),
+    }
+}
+
 pub fn update_tray_menu<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
-    let (lang, active_count) = match state.store.lock() {
-        Ok(guard) => (
-            guard.settings.language,
-            guard.config.profiles.iter().filter(|p| p.enabled).count(),
-        ),
-        Err(_) => (LanguageMode::System, 0),
-    };
+    let (lang, active_count, ssh_hosts) = collect_tray_state(state);
     let zh = is_chinese(lang, &state.system_locale);
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_tray_menu(app, zh, active_count) {
+        if let Ok(menu) = build_tray_menu(app, zh, active_count, &ssh_hosts) {
             let _ = tray.set_menu(Some(menu));
         }
     }
 }
 
 pub fn setup_tray<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> tauri::Result<()> {
-    let (lang, active_count) = match state.store.lock() {
-        Ok(guard) => (
-            guard.settings.language,
-            guard.config.profiles.iter().filter(|p| p.enabled).count(),
-        ),
-        Err(_) => (LanguageMode::System, 0),
-    };
+    let (lang, active_count, ssh_hosts) = collect_tray_state(state);
     let zh = is_chinese(lang, &state.system_locale);
-    let menu = build_tray_menu(app, zh, active_count)?;
+    let menu = build_tray_menu(app, zh, active_count, &ssh_hosts)?;
     let icon = tauri::include_image!("icons/tray.png");
 
     #[cfg(target_os = "macos")]
@@ -153,6 +211,24 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> tauri::Re
                     st.should_exit.store(true, Ordering::SeqCst);
                 }
                 app.exit(0);
+            }
+            id if id.starts_with(MENU_SSH_HOST_PREFIX) => {
+                let host_id = &id[MENU_SSH_HOST_PREFIX.len()..];
+                if let Some(st) = app.try_state::<AppState>() {
+                    let target = st.store.lock().ok().and_then(|guard| {
+                        guard
+                            .config
+                            .ssh_hosts
+                            .iter()
+                            .find(|h| h.id == host_id && h.enabled)
+                            .map(|h| (h.alias.clone(), guard.settings.tool_paths.clone()))
+                    });
+                    if let Some((alias, tool_paths)) = target {
+                        std::thread::spawn(move || {
+                            let _ = open_ssh_host_in_terminal(&alias, &tool_paths);
+                        });
+                    }
+                }
             }
             _ => {}
         })

@@ -283,6 +283,8 @@ pub fn parse_ssh_config(
         add_keys_to_agent: bool,
         proxy_jump: Option<String>,
         proxy_command: Option<String>,
+        server_alive_interval: Option<u32>,
+        managed_comment: Option<String>,
         in_managed: bool,
     }
 
@@ -312,6 +314,17 @@ pub fn parse_ssh_config(
                 }
                 let patterns = split_ssh_tokens(&val);
                 if !patterns.is_empty() {
+                    let in_managed = is_in_managed(idx);
+                    let managed_comment = if in_managed && idx > 0 {
+                        let prev = lines[idx - 1].trim();
+                        if prev.starts_with("# SSHift ") {
+                            Some(prev.to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     current = Some(BlockBuilder {
                         start: idx,
                         end: idx,
@@ -325,7 +338,9 @@ pub fn parse_ssh_config(
                         add_keys_to_agent: false,
                         proxy_jump: None,
                         proxy_command: None,
-                        in_managed: is_in_managed(idx),
+                        server_alive_interval: None,
+                        managed_comment,
+                        in_managed,
                     });
                 }
                 continue;
@@ -353,6 +368,13 @@ pub fn parse_ssh_config(
                     "addkeystoagent" => b.add_keys_to_agent = val.eq_ignore_ascii_case("yes"),
                     "proxyjump" => b.proxy_jump = Some(unquote(&val)),
                     "proxycommand" => b.proxy_command = Some(val),
+                    "serveraliveinterval" => {
+                        if let Ok(secs) = unquote(&val).parse::<u32>() {
+                            if secs > 0 {
+                                b.server_alive_interval = Some(secs);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -391,6 +413,8 @@ pub fn parse_ssh_config(
                 add_keys_to_agent: b.add_keys_to_agent,
                 proxy_jump: b.proxy_jump,
                 proxy_command: b.proxy_command,
+                server_alive_interval: b.server_alive_interval,
+                managed_comment: b.managed_comment,
                 category,
                 reason,
                 in_managed_block: b.in_managed,
@@ -858,7 +882,8 @@ pub fn recover_managed_config(
         }
     }
 
-    // Attach managed SSH host blocks to matching profiles (or create profile stubs).
+    // Attach managed SSH host blocks to matching profiles, or recover standalone SSH hosts.
+    let mut recovered_ssh_hosts: Vec<crate::models::SshHost> = Vec::new();
     for (idx, h) in ssh_hosts.iter().filter(|h| h.in_managed_block).enumerate() {
         let hostname = h
             .hostname
@@ -876,6 +901,62 @@ pub fn recover_managed_config(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+
+        let explicit_server_host = h
+            .managed_comment
+            .as_deref()
+            .is_some_and(|c| c.starts_with("# SSHift host:"));
+        if explicit_server_host {
+            let alias = h
+                .patterns
+                .first()
+                .cloned()
+                .unwrap_or_else(|| hostname.clone());
+            let (host_id, host_name) = h
+                .managed_comment
+                .as_deref()
+                .and_then(|c| c.strip_prefix("# SSHift host:"))
+                .map(|rest| {
+                    let trimmed = rest.trim();
+                    if let Some((id_part, name_part)) = trimmed.split_once(" (") {
+                        let clean_name = name_part.trim_end_matches(')').trim();
+                        (
+                            if id_part.trim().is_empty() {
+                                format!("host-rec-{}", idx + 1)
+                            } else {
+                                id_part.trim().to_string()
+                            },
+                            if clean_name.is_empty() {
+                                alias.clone()
+                            } else {
+                                clean_name.to_string()
+                            },
+                        )
+                    } else {
+                        (format!("host-rec-{}", idx + 1), alias.clone())
+                    }
+                })
+                .unwrap_or_else(|| (format!("host-rec-{}", idx + 1), alias.clone()));
+            recovered_ssh_hosts.push(crate::models::SshHost {
+                id: host_id,
+                name: host_name,
+                alias,
+                hostname,
+                port: h.port,
+                user: h.user.clone().unwrap_or_else(|| "root".to_string()),
+                key_id,
+                key_path,
+                identities_only: h.identities_only,
+                use_keychain: h.use_keychain,
+                add_keys_to_agent: h.add_keys_to_agent,
+                server_alive_interval: h.server_alive_interval,
+                proxy_jump: h.proxy_jump.clone(),
+                proxy_command: h.proxy_command.clone(),
+                notes: None,
+                enabled: true,
+            });
+            continue;
+        }
 
         let endpoint = SshEndpoint {
             id: format!("ep-rec-{}", idx + 1),
@@ -989,6 +1070,8 @@ pub fn recover_managed_config(
         managed_profile_ids,
         disabled_rule_conditions: Vec::new(),
         rule_order: Vec::new(),
+        ssh_hosts: recovered_ssh_hosts,
+        key_purposes: BTreeMap::new(),
     }
 }
 

@@ -9,15 +9,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 
-use crate::core::generator::{contains_control_chars, contains_private_key_header, PathContext};
-use crate::core::parser::{contract_tilde, expand_tilde};
+use crate::core::generator::{
+    contains_control_chars, contains_private_key_header, quote_posix_shell_arg, PathContext,
+};
+use crate::core::parser::{contract_tilde, expand_tilde, parse_ssh_config};
 use crate::error::{AppError, AppResult};
 use crate::infra::perm_fixer::{
     check_key_permission, check_ssh_dir_permission, fix_key_permission, fix_ssh_dir_permission,
 };
 use crate::models::{
-    EnvironmentHealth, GenerateKeyRequest, KeyAlgorithm, KeyReference, ManagedConfig,
-    SshKeyMeta, SshResolvedConfig, SshTestResult, ToolPaths,
+    EnvironmentHealth, GenerateKeyRequest, KeyAlgorithm, KeyHostReference, KeyPurpose,
+    KeyReference, ManagedConfig, PlatformKind, SshKeyMeta, SshResolvedConfig, SshTestResult,
+    ToolPaths,
 };
 
 #[cfg(target_os = "windows")]
@@ -406,6 +409,7 @@ fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<Str
                     profile_color: profile.color.clone(),
                     endpoint_id: ep.id.clone(),
                     endpoint_label,
+                    platform: ep.platform,
                 });
         }
 
@@ -416,6 +420,11 @@ fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<Str
                 if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
                     let base = strip_pub_suffix(&fname);
                     if !base.is_empty() {
+                        let first_platform = profile
+                            .endpoints
+                            .first()
+                            .map(|e| e.platform)
+                            .unwrap_or(PlatformKind::Custom);
                         map.entry(key_lookup_name(base))
                             .or_default()
                             .push(KeyReference {
@@ -424,10 +433,109 @@ fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<Str
                                 profile_color: profile.color.clone(),
                                 endpoint_id: format!("{}:signing", profile.id),
                                 endpoint_label: "Commit signing key".to_string(),
+                                platform: first_platform,
                             });
                     }
                 }
             }
+        }
+    }
+    map
+}
+
+fn build_key_host_references(
+    config: &ManagedConfig,
+    home_dir: &Path,
+) -> BTreeMap<String, Vec<KeyHostReference>> {
+    let mut map: BTreeMap<String, Vec<KeyHostReference>> = BTreeMap::new();
+    for host in &config.ssh_hosts {
+        if host.key_id.trim().is_empty() && host.key_path.trim().is_empty() {
+            continue;
+        }
+        let normalized_name = if !host.key_path.trim().is_empty() {
+            let p = expand_tilde(&host.key_path, home_dir);
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| host.key_id.clone())
+        } else {
+            host.key_id.clone()
+        };
+        let base = strip_pub_suffix(&normalized_name);
+        if base.is_empty() {
+            continue;
+        }
+        let user = if host.user.trim().is_empty() {
+            "root"
+        } else {
+            host.user.trim()
+        };
+        let target_label = if host.port != 22 && host.port != 0 {
+            format!("{user}@{}:{}", host.hostname.trim(), host.port)
+        } else {
+            format!("{user}@{}", host.hostname.trim())
+        };
+        let display_name = if host.name.trim().is_empty() {
+            host.alias.trim().to_string()
+        } else {
+            host.name.trim().to_string()
+        };
+        map.entry(key_lookup_name(base))
+            .or_default()
+            .push(KeyHostReference {
+                host_id: host.id.clone(),
+                host_name: display_name,
+                alias: host.alias.trim().to_string(),
+                target_label,
+            });
+    }
+    map
+}
+
+fn build_external_key_references(
+    ssh_config_path: &Path,
+    home_dir: &Path,
+) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(ssh_config_path) else {
+        return map;
+    };
+    let parsed = parse_ssh_config(&text, &HashSet::new());
+    for host in parsed.into_iter().filter(|h| !h.in_managed_block) {
+        let host_label = host
+            .patterns
+            .iter()
+            .find(|p| *p != "*" && !p.starts_with('!'))
+            .cloned()
+            .unwrap_or_else(|| host.patterns.join(" "));
+        if host_label.trim().is_empty() {
+            continue;
+        }
+        for raw_key in &host.identity_files {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = expand_tilde(trimmed, home_dir);
+            if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                let base = strip_pub_suffix(&fname);
+                if !base.is_empty() {
+                    let entry = map.entry(key_lookup_name(base)).or_default();
+                    if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(&host_label)) {
+                        entry.push(host_label.clone());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_key_purpose_lookup(config: &ManagedConfig) -> BTreeMap<String, KeyPurpose> {
+    let mut map = BTreeMap::new();
+    for (k, v) in &config.key_purposes {
+        let base = strip_pub_suffix(k.trim());
+        if !base.is_empty() {
+            map.insert(key_lookup_name(base), *v);
         }
     }
     map
@@ -446,6 +554,9 @@ pub fn scan_ssh_keys(
     let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
     let agent_fps = list_agent_fingerprints(tool_paths);
     let refs_map = build_key_references(config, &paths.home_dir);
+    let host_refs_map = build_key_host_references(config, &paths.home_dir);
+    let ext_refs_map = build_external_key_references(&paths.ssh_config_path, &paths.home_dir);
+    let purpose_map = build_key_purpose_lookup(config);
 
     let mut base_names: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
 
@@ -494,7 +605,9 @@ pub fn scan_ssh_keys(
             || name.contains("ed25519")
             || name.contains("rsa")
             || name.contains("ecdsa")
-            || refs_map.contains_key(&lookup);
+            || refs_map.contains_key(&lookup)
+            || host_refs_map.contains_key(&lookup)
+            || ext_refs_map.contains_key(&lookup);
 
         // Only inspect .pub-less files if they look like a key or pass `ssh-keygen -lf`
         if pub_opt.is_none() && !likely_key_name {
@@ -559,7 +672,12 @@ pub fn scan_ssh_keys(
         }
 
         // Skip unrecognized non-key files that have neither a valid `.pub` nor fingerprint
-        if pub_opt.is_none() && fingerprint_sha256.is_none() && !refs_map.contains_key(&lookup) {
+        if pub_opt.is_none()
+            && fingerprint_sha256.is_none()
+            && !refs_map.contains_key(&lookup)
+            && !host_refs_map.contains_key(&lookup)
+            && !ext_refs_map.contains_key(&lookup)
+        {
             continue;
         }
 
@@ -589,6 +707,9 @@ pub fn scan_ssh_keys(
             .map(|st| DateTime::<Utc>::from(st).to_rfc3339());
 
         let referenced_by = refs_map.get(&lookup).cloned().unwrap_or_default();
+        let host_references = host_refs_map.get(&lookup).cloned().unwrap_or_default();
+        let external_host_references = ext_refs_map.get(&lookup).cloned().unwrap_or_default();
+        let declared_purpose = purpose_map.get(&lookup).copied();
 
         keys.push(SshKeyMeta {
             id: name.clone(),
@@ -609,13 +730,19 @@ pub fn scan_ssh_keys(
             in_ssh_agent,
             modified_at,
             referenced_by,
+            host_references,
+            external_host_references,
+            declared_purpose,
         });
     }
 
     keys.sort_by(|a, b| {
-        b.referenced_by
-            .len()
-            .cmp(&a.referenced_by.len())
+        let a_total =
+            a.referenced_by.len() + a.host_references.len() + a.external_host_references.len();
+        let b_total =
+            b.referenced_by.len() + b.host_references.len() + b.external_host_references.len();
+        b_total
+            .cmp(&a_total)
             .then_with(|| a.filename.cmp(&b.filename))
     });
 
@@ -739,14 +866,21 @@ pub fn delete_ssh_key_to_trash(
     }
 
     let refs = build_key_references(config, &paths.home_dir);
-    if let Some(list) = refs.get(&key_lookup_name(&filename)) {
-        if !list.is_empty() {
-            let names: Vec<String> = list
-                .iter()
-                .map(|r| format!("{} ({})", r.profile_name, r.endpoint_label))
-                .collect();
-            return Err(AppError::KeyInUse(names.join(", ")));
+    let host_refs = build_key_host_references(config, &paths.home_dir);
+    let lookup = key_lookup_name(&filename);
+    let mut blockers: Vec<String> = Vec::new();
+    if let Some(list) = refs.get(&lookup) {
+        for r in list {
+            blockers.push(format!("{} ({})", r.profile_name, r.endpoint_label));
         }
+    }
+    if let Some(list) = host_refs.get(&lookup) {
+        for h in list {
+            blockers.push(format!("SSH: {} ({})", h.host_name, h.alias));
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(AppError::KeyInUse(blockers.join(", ")));
     }
 
     let priv_path = paths.ssh_dir.join(&filename);
@@ -1218,6 +1352,251 @@ pub fn resolve_ssh_host(
     })
 }
 
+pub fn validate_safe_ssh_alias(alias: &str) -> AppResult<String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AppError::Validation(format!(
+            "Invalid SSH host alias '{trimmed}': only ASCII letters, digits, '.', '_', and '-' are allowed"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Open the user's native OS terminal and run `ssh -- <alias>` interactively.
+pub fn open_ssh_host_in_terminal(alias: &str, tool_paths: &ToolPaths) -> AppResult<()> {
+    let safe_alias = validate_safe_ssh_alias(alias)?;
+    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let script_path = std::env::temp_dir()
+            .join(format!("sshift-connect-{}.command", uuid::Uuid::new_v4()));
+        let ssh_token = quote_posix_shell_arg(&ssh_bin);
+        let script = format!(
+            "#!/bin/sh\nrm -f \"$0\"\nexec {ssh_token} -- '{safe_alias}'\n"
+        );
+        {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(&script_path)?;
+            file.write_all(script.as_bytes())?;
+        }
+        let status = Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(&script_path)
+            .status();
+        match status {
+            Ok(st) if st.success() => Ok(()),
+            Ok(_) => {
+                let _ = fs::remove_file(&script_path);
+                Err(AppError::CommandFailed {
+                    cmd: "open -a Terminal".to_string(),
+                    detail: "Failed to launch Terminal.app".to_string(),
+                })
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&script_path);
+                Err(e.into())
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+        Command::new("wt")
+            .args(["new-tab", &ssh_bin, "--", &safe_alias])
+            .spawn()
+            .or_else(|_| {
+                Command::new("cmd.exe")
+                    .args(["/K", &ssh_bin, "--", &safe_alias])
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            })
+            .map_err(|e| AppError::CommandFailed {
+                cmd: "ssh".to_string(),
+                detail: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("gnome-terminal", &["--", &ssh_bin, "--", &safe_alias]),
+            ("konsole", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("alacritty", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("kitty", &[&ssh_bin, "--", &safe_alias]),
+        ];
+        for (prog, args) in candidates {
+            if Command::new(prog).args(*args).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(AppError::CommandFailed {
+            cmd: "terminal".to_string(),
+            detail: "No supported terminal emulator found".to_string(),
+        })
+    }
+}
+
+/// Non-interactive connectivity & key authentication check for a standalone SSH host.
+/// Always uses `StrictHostKeyChecking=yes` so unknown server fingerprints require explicit terminal confirmation.
+pub async fn test_ssh_host_connectivity(
+    tool_paths: &ToolPaths,
+    host_id: String,
+    alias: String,
+    ssh_config_override: Option<&Path>,
+) -> SshTestResult {
+    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+    let start = Instant::now();
+    let tested_at = Utc::now().to_rfc3339();
+    let safe_alias = match validate_safe_ssh_alias(&alias) {
+        Ok(a) => a,
+        Err(e) => {
+            return SshTestResult {
+                endpoint_id: host_id,
+                profile_id: "ssh_host".to_string(),
+                target_host: alias,
+                success: false,
+                authenticated_user: None,
+                exit_code: None,
+                latency_ms: 0,
+                summary: e.to_string(),
+                raw_output: e.to_string(),
+                tested_at,
+            };
+        }
+    };
+
+    let mut cmd = tokio_cmd(&ssh_bin);
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "NumberOfPasswordPrompts=0",
+    ]);
+    if let Some(cfg_path) = ssh_config_override {
+        if cfg_path.exists() {
+            cmd.arg("-F").arg(cfg_path);
+        }
+    }
+    cmd.arg("--")
+        .arg(&safe_alias)
+        .arg("true")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let run = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    match run {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => stdout.trim().to_string(),
+                (true, false) => stderr.trim().to_string(),
+                (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+            };
+            let exit_code = out.status.code();
+            let lower = combined.to_lowercase();
+            let (success, summary) = if out.status.success() {
+                (true, "SSH key authentication succeeded".to_string())
+            } else if lower.contains("host key verification failed")
+                || lower.contains("remote host identification has changed")
+            {
+                (
+                    false,
+                    "Host key not verified yet — connect in Terminal first to trust fingerprint"
+                        .to_string(),
+                )
+            } else if lower.contains("permission denied") {
+                (
+                    false,
+                    "Server reachable, but SSH authentication was rejected (Permission denied)"
+                        .to_string(),
+                )
+            } else if lower.contains("could not resolve hostname") {
+                (false, "Could not resolve hostname".to_string())
+            } else if lower.contains("connection refused") {
+                (false, "Connection refused (check IP/port and sshd)".to_string())
+            } else if lower.contains("timed out") {
+                (false, "Connection timed out".to_string())
+            } else if !combined.is_empty() {
+                (
+                    false,
+                    combined.lines().next().unwrap_or("Connection failed").to_string(),
+                )
+            } else {
+                (
+                    false,
+                    format!("SSH exited with code {}", exit_code.unwrap_or(-1)),
+                )
+            };
+            SshTestResult {
+                endpoint_id: host_id,
+                profile_id: "ssh_host".to_string(),
+                target_host: safe_alias,
+                success,
+                authenticated_user: None,
+                exit_code,
+                latency_ms,
+                summary,
+                raw_output: combined,
+                tested_at,
+            }
+        }
+        Ok(Err(e)) => SshTestResult {
+            endpoint_id: host_id,
+            profile_id: "ssh_host".to_string(),
+            target_host: safe_alias,
+            success: false,
+            authenticated_user: None,
+            exit_code: None,
+            latency_ms,
+            summary: format!("Failed to launch ssh: {e}"),
+            raw_output: e.to_string(),
+            tested_at,
+        },
+        Err(_) => SshTestResult {
+            endpoint_id: host_id,
+            profile_id: "ssh_host".to_string(),
+            target_host: safe_alias,
+            success: false,
+            authenticated_user: None,
+            exit_code: None,
+            latency_ms,
+            summary: "Timed out after 12 seconds".to_string(),
+            raw_output: "ssh connectivity test timed out".to_string(),
+            tested_at,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,5 +1633,15 @@ mod tests {
         let (ok3, _, _) =
             classify_ssh_test_output("git@github.com: Permission denied (publickey).", Some(255));
         assert!(!ok3);
+    }
+
+    #[test]
+    fn validates_safe_ssh_aliases() {
+        assert_eq!(validate_safe_ssh_alias("vps-tokyo").unwrap(), "vps-tokyo");
+        assert_eq!(validate_safe_ssh_alias("203.0.113.10").unwrap(), "203.0.113.10");
+        assert!(validate_safe_ssh_alias("").is_err());
+        assert!(validate_safe_ssh_alias("-oProxyCommand=id").is_err());
+        assert!(validate_safe_ssh_alias("host;id").is_err());
+        assert!(validate_safe_ssh_alias("host name").is_err());
     }
 }

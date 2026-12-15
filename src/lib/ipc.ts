@@ -13,6 +13,7 @@ import type {
   FileHashes,
   GenerateKeyRequest,
   InstalledEditor,
+  KeyPurpose,
   LocalDirStatus,
   ManagedConfig,
   OpenTargetApp,
@@ -91,6 +92,21 @@ export const api = {
   async generateKey(request: GenerateKeyRequest): Promise<SshKeyMeta> {
     if (!isTauriRuntime()) return (await getMockApi()).generateKey(request);
     return invoke<SshKeyMeta>("generate_key", { request });
+  },
+
+  async setKeyPurpose(keyId: string, purpose: KeyPurpose | null): Promise<ManagedConfig> {
+    if (!isTauriRuntime()) return (await getMockApi()).setKeyPurpose(keyId, purpose);
+    return invoke<ManagedConfig>("set_key_purpose", { keyId, purpose });
+  },
+
+  async openSshHostTerminal(hostId: string): Promise<void> {
+    if (!isTauriRuntime()) return (await getMockApi()).openSshHostTerminal(hostId);
+    return invoke<void>("open_ssh_host_terminal", { hostId });
+  },
+
+  async testSshHost(hostId: string): Promise<SshTestResult> {
+    if (!isTauriRuntime()) return (await getMockApi()).testSshHost(hostId);
+    return invoke<SshTestResult>("test_ssh_host", { hostId });
   },
 
   async fixKeyPermissions(keyId: string): Promise<SshKeyMeta[]> {

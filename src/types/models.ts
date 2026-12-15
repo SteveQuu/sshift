@@ -8,6 +8,7 @@ export type PlatformKind = "github" | "gitlab" | "gitee" | "bitbucket" | "custom
 export type ScopeKind = "all_host" | "owner_group" | "single_repo" | "alias_only" | "gitdir";
 export type Protocol = "ssh" | "scp" | "https";
 export type KeyAlgorithm = "ed25519" | "rsa" | "ecdsa" | "dsa" | "unknown";
+export type KeyPurpose = "git" | "ssh_host";
 export type RuleKind = "gitdir" | "remote_url";
 export type DiffLineKind = "context" | "add" | "remove" | "hunk";
 export type FileChangeKind = "create" | "modify" | "delete" | "unchanged";
@@ -50,6 +51,33 @@ export interface KeyReference {
   profileColor: string;
   endpointId: string;
   endpointLabel: string;
+  platform: PlatformKind;
+}
+
+export interface KeyHostReference {
+  hostId: string;
+  hostName: string;
+  alias: string;
+  targetLabel: string;
+}
+
+export interface SshHost {
+  id: string;
+  name: string;
+  alias: string;
+  hostname: string;
+  port: number;
+  user: string;
+  keyId: string;
+  keyPath: string;
+  identitiesOnly: boolean;
+  useKeychain: boolean;
+  addKeysToAgent: boolean;
+  serverAliveInterval: number | null;
+  proxyJump: string | null;
+  proxyCommand: string | null;
+  notes: string | null;
+  enabled: boolean;
 }
 
 export interface SshKeyMeta {
@@ -71,6 +99,9 @@ export interface SshKeyMeta {
   inSshAgent: boolean;
   modifiedAt: string | null;
   referencedBy: KeyReference[];
+  hostReferences: KeyHostReference[];
+  externalHostReferences: string[];
+  declaredPurpose: KeyPurpose | null;
 }
 
 export interface SshEndpoint {
@@ -151,6 +182,8 @@ export interface ManagedConfig {
   managedProfileIds: string[];
   disabledRuleConditions: string[];
   ruleOrder: string[];
+  sshHosts: SshHost[];
+  keyPurposes: Record<string, KeyPurpose>;
 }
 
 export interface LineRange {
@@ -227,6 +260,8 @@ export interface DiscoveredSshHost {
   addKeysToAgent: boolean;
   proxyJump: string | null;
   proxyCommand: string | null;
+  serverAliveInterval?: number | null;
+  managedComment?: string | null;
   category: SshHostCategory;
   reason: string;
   inManagedBlock: boolean;
@@ -318,6 +353,7 @@ export interface GenerateKeyRequest {
   passphrase: string;
   addToAgent: boolean;
   useAppleKeychain: boolean;
+  purpose?: KeyPurpose | null;
 }
 
 export interface SnapshotFileEntry {

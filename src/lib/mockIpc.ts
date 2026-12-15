@@ -11,6 +11,7 @@ import type {
   FileHashes,
   GenerateKeyRequest,
   InstalledEditor,
+  KeyPurpose,
   LocalDirStatus,
   ManagedConfig,
   OpenTargetApp,
@@ -54,6 +55,8 @@ const mockState = {
     customRules: [],
     disabledRuleConditions: [],
     ruleOrder: [],
+    sshHosts: [],
+    keyPurposes: {},
     profiles: [
       {
         id: "personal",
@@ -175,8 +178,12 @@ const mockState = {
           profileColor: "#3b82f6",
           endpointId: "ep-personal",
           endpointLabel: "github.com",
+          platform: "github",
         },
       ],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: "git",
     },
     {
       id: "id_ed25519_work",
@@ -203,8 +210,12 @@ const mockState = {
           profileColor: "#10b981",
           endpointId: "ep-work",
           endpointLabel: "git.corp.example.com:2000",
+          platform: "gitlab",
         },
       ],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: "git",
     },
   ] as SshKeyMeta[],
   snapshots: [] as SnapshotMeta[],
@@ -565,9 +576,48 @@ export const mockApi = {
       inSshAgent: request.addToAgent && !request.passphrase,
       modifiedAt: new Date().toISOString(),
       referencedBy: [],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: request.purpose ?? null,
     };
+    if (request.purpose) {
+      mockState.config.keyPurposes[created.filename] = request.purpose;
+    }
     mockState.keys.push(created);
     return created;
+  },
+
+  async setKeyPurpose(keyId: string, purpose: KeyPurpose | null): Promise<ManagedConfig> {
+    if (purpose) {
+      mockState.config.keyPurposes[keyId] = purpose;
+    } else {
+      delete mockState.config.keyPurposes[keyId];
+    }
+    mockState.keys = mockState.keys.map((k) =>
+      k.id === keyId ? { ...k, declaredPurpose: purpose } : k,
+    );
+    return structuredClone(mockState.config);
+  },
+
+  async openSshHostTerminal(_hostId: string): Promise<void> {
+    return;
+  },
+
+  async testSshHost(hostId: string): Promise<SshTestResult> {
+    await new Promise((r) => setTimeout(r, 350));
+    const host = mockState.config.sshHosts.find((h) => h.id === hostId);
+    return {
+      endpointId: hostId,
+      profileId: "ssh_host",
+      targetHost: host?.alias ?? hostId,
+      success: true,
+      authenticatedUser: null,
+      exitCode: 0,
+      latencyMs: 120,
+      summary: "SSH key authentication succeeded (browser mock)",
+      rawOutput: "",
+      testedAt: new Date().toISOString(),
+    };
   },
 
   async fixKeyPermissions(keyId: string): Promise<SshKeyMeta[]> {

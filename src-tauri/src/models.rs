@@ -145,6 +145,13 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPurpose {
+    Git,
+    SshHost,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyReference {
@@ -153,6 +160,52 @@ pub struct KeyReference {
     pub profile_color: String,
     pub endpoint_id: String,
     pub endpoint_label: String,
+    #[serde(default)]
+    pub platform: PlatformKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyHostReference {
+    pub host_id: String,
+    pub host_name: String,
+    pub alias: String,
+    pub target_label: String,
+}
+
+/// Standalone non-Git SSH host (VPS / Linux server / bastion) managed purely in `~/.ssh/config`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHost {
+    pub id: String,
+    pub name: String,
+    pub alias: String,
+    pub hostname: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_server_ssh_user")]
+    pub user: String,
+    #[serde(default)]
+    pub key_id: String,
+    #[serde(default)]
+    pub key_path: String,
+    #[serde(default = "default_true")]
+    pub identities_only: bool,
+    #[serde(default)]
+    pub use_keychain: bool,
+    #[serde(default)]
+    pub add_keys_to_agent: bool,
+    #[serde(default)]
+    pub server_alive_interval: Option<u32>,
+    pub proxy_jump: Option<String>,
+    pub proxy_command: Option<String>,
+    pub notes: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_server_ssh_user() -> String {
+    "root".to_string()
 }
 
 /// Layer 1: Independent SSH key metadata. Private key content is NEVER read or stored.
@@ -177,6 +230,12 @@ pub struct SshKeyMeta {
     pub in_ssh_agent: bool,
     pub modified_at: Option<String>,
     pub referenced_by: Vec<KeyReference>,
+    #[serde(default)]
+    pub host_references: Vec<KeyHostReference>,
+    #[serde(default)]
+    pub external_host_references: Vec<String>,
+    #[serde(default)]
+    pub declared_purpose: Option<KeyPurpose>,
 }
 
 /// Layer 3: SSH endpoint attached to a Profile (1 Profile : N Endpoints).
@@ -327,6 +386,13 @@ pub struct ManagedConfig {
     /// When empty, rules are automatically sorted from broadest to most specific.
     #[serde(default)]
     pub rule_order: Vec<String>,
+    /// Standalone non-Git SSH hosts (VPS / Linux servers) emitted exclusively into `~/.ssh/config`.
+    #[serde(default)]
+    pub ssh_hosts: Vec<SshHost>,
+    /// Optional declared key purpose per key filename (e.g. `id_ed25519_dmit` -> `ssh_host`)
+    /// so freshly generated server keys are identified and filtered even before a host record is added.
+    #[serde(default)]
+    pub key_purposes: BTreeMap<String, KeyPurpose>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -481,6 +547,10 @@ pub struct DiscoveredSshHost {
     pub add_keys_to_agent: bool,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
+    #[serde(default)]
+    pub server_alive_interval: Option<u32>,
+    #[serde(default)]
+    pub managed_comment: Option<String>,
     pub category: SshHostCategory,
     pub reason: String,
     pub in_managed_block: bool,
@@ -588,6 +658,8 @@ pub struct GenerateKeyRequest {
     pub passphrase: String,
     pub add_to_agent: bool,
     pub use_apple_keychain: bool,
+    #[serde(default)]
+    pub purpose: Option<KeyPurpose>,
 }
 
 impl std::fmt::Debug for GenerateKeyRequest {
@@ -600,6 +672,7 @@ impl std::fmt::Debug for GenerateKeyRequest {
             .field("passphrase", &"[REDACTED]")
             .field("add_to_agent", &self.add_to_agent)
             .field("use_apple_keychain", &self.use_apple_keychain)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -946,6 +1019,10 @@ pub struct RulePack {
     pub custom_rules: Vec<CustomRule>,
     #[serde(default)]
     pub rule_order: Vec<String>,
+    #[serde(default)]
+    pub ssh_hosts: Vec<SshHost>,
+    #[serde(default)]
+    pub key_purposes: BTreeMap<String, KeyPurpose>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

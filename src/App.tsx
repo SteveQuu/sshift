@@ -19,16 +19,19 @@ import { ReposPage } from "@/features/repos/ReposPage";
 import { SmartCloneModal } from "@/features/repos/SmartCloneModal";
 import { RulesPage } from "@/features/rules/RulesPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
+import { SshHostsDrawer } from "@/features/ssh-hosts/SshHostsDrawer";
 import { resolveLocale } from "@/lib/i18n";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
-import type { Profile, SshKeyMeta } from "@/types/models";
+import type { KeyPurpose, Profile, SshKeyMeta } from "@/types/models";
 
 export function App() {
   const { zh } = useI18n();
   const page = useAppStore((s) => s.page);
   const showWizard = useAppStore((s) => s.showWizard);
   const showCloneModal = useAppStore((s) => s.showCloneModal);
+  const showSshHostsDrawer = useAppStore((s) => s.showSshHostsDrawer);
+  const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
   const theme = useAppStore((s) => s.settings.theme);
   const language = useAppStore((s) => s.settings.language);
   const autoCheckUpdates = useAppStore((s) => s.settings.autoCheckUpdates);
@@ -47,6 +50,7 @@ export function App() {
 
   const [keyDrawerOpen, setKeyDrawerOpen] = useState(false);
   const [keyEmailHint, setKeyEmailHint] = useState("");
+  const [keyDefaultPurpose, setKeyDefaultPurpose] = useState<KeyPurpose>("git");
   const [rotateTarget, setRotateTarget] = useState<SshKeyMeta | null>(null);
   const [onKeyCreated, setOnKeyCreated] = useState<
     ((keyId: string, displayPath: string) => void) | null
@@ -113,9 +117,14 @@ export function App() {
   }, []);
 
   const openNewKey = useCallback(
-    (emailHint = "", cb?: (keyId: string, displayPath: string) => void) => {
+    (
+      emailHint = "",
+      cb?: (keyId: string, displayPath: string) => void,
+      defaultPurpose: KeyPurpose = "git",
+    ) => {
       setRotateTarget(null);
       setKeyEmailHint(emailHint);
+      setKeyDefaultPurpose(defaultPurpose);
       setOnKeyCreated(() => cb ?? null);
       setKeyDrawerOpen(true);
     },
@@ -125,6 +134,10 @@ export function App() {
   const openRotateKey = useCallback((key: SshKeyMeta) => {
     setRotateTarget(key);
     setKeyEmailHint(key.comment || "");
+    setKeyDefaultPurpose(
+      key.declaredPurpose ??
+        (key.hostReferences.length > 0 && key.referencedBy.length === 0 ? "ssh_host" : "git"),
+    );
     setOnKeyCreated(null);
     setKeyDrawerOpen(true);
   }, []);
@@ -219,7 +232,13 @@ export function App() {
             setEditingProfile(null);
             setProfilePrefill(null);
           }}
-          onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb)}
+          onOpenNewKeyModal={(emailHint, cb) => openNewKey(emailHint, cb, "git")}
+        />
+      )}
+
+      {showSshHostsDrawer && (
+        <SshHostsDrawer
+          onOpenNewHostKey={(cb) => openNewKey("", cb, "ssh_host")}
         />
       )}
 
@@ -231,12 +250,18 @@ export function App() {
             setOnKeyCreated(null);
           }}
           emailHint={keyEmailHint}
+          defaultPurpose={keyDefaultPurpose}
           rotateTarget={rotateTarget}
           onGenerated={(created) => {
             onKeyCreated?.(created.id, created.displayPath);
             setOnKeyCreated(null);
           }}
           onCreateProfileWithKey={onKeyCreated ? undefined : openCreateProfileWithPrefill}
+          onCreateHostWithKey={
+            onKeyCreated
+              ? undefined
+              : (prefill) => openSshHostsDrawer({ createWithKey: prefill })
+          }
         />
       )}
 

@@ -7,6 +7,7 @@ import type {
   Profile,
   ScannedRepo,
   SshEndpoint,
+  SshKeyMeta,
 } from "@/types/models";
 
 export function cn(...inputs: ClassValue[]) {
@@ -516,4 +517,29 @@ export function formatRelativeTime(iso: string | null | undefined, zh: boolean):
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return zh ? `${diffHr} 小时前` : `${diffHr}h ago`;
   return formatTime(iso, zh);
+}
+
+/** True when a key is bound to or declared for SSH hosts (and not bound to Git profiles). */
+export function isSshHostPreferredKey(k: SshKeyMeta): boolean {
+  if (k.referencedBy.length > 0) return false;
+  return (
+    k.hostReferences.length > 0 ||
+    k.declaredPurpose === "ssh_host" ||
+    k.externalHostReferences.length > 0
+  );
+}
+
+/** True when a key is bound to or declared for Git profiles (and not bound to SSH hosts). */
+export function isGitPreferredKey(k: SshKeyMeta): boolean {
+  if (k.hostReferences.length > 0) return false;
+  return k.referencedBy.length > 0 || k.declaredPurpose === "git";
+}
+
+/** True when a key is referenced anywhere (Git profile, managed SSH host, or external ~/.ssh/config). */
+export function isKeyReferencedAnywhere(k: SshKeyMeta): boolean {
+  return (
+    k.referencedBy.length > 0 ||
+    k.hostReferences.length > 0 ||
+    k.externalHostReferences.length > 0
+  );
 }

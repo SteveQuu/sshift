@@ -31,6 +31,8 @@ export function buildDualGithubDemo(zh: boolean): DualGithubDemoData {
     disabledRuleConditions: [],
     ruleOrder: [],
     customRules: [],
+    sshHosts: [],
+    keyPurposes: {},
     profiles: [
       {
         id: "demo-personal",
@@ -296,6 +298,9 @@ export function buildDualGithubDemo(zh: boolean): DualGithubDemoData {
       inSshAgent: false,
       modifiedAt: null,
       referencedBy: [],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: "git",
     },
     {
       id: "demo-key-work",
@@ -316,6 +321,9 @@ export function buildDualGithubDemo(zh: boolean): DualGithubDemoData {
       inSshAgent: false,
       modifiedAt: null,
       referencedBy: [],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: "git",
     },
   ];
 

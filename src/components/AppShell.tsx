@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   Lock,
   RefreshCw,
+  Server,
   Settings,
   Users,
 } from "lucide-react";
@@ -33,6 +34,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const setShowCloneModal = useAppStore((s) => s.setShowCloneModal);
+  const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
+  const sshHostsCount = (draft.sshHosts ?? []).length;
   const scanResult = useAppStore((s) => s.scanResult);
   const updateStatus = useUpdaterStore((s) => s.status);
   const availableVersion = useUpdaterStore((s) => s.availableVersion);
@@ -265,6 +268,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="no-drag flex items-center gap-1.5 shrink-0">
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => openSshHostsDrawer()}
+              title={zh ? "SSH 主机（VPS / Linux 服务器）" : "SSH Hosts (VPS / Servers)"}
+              aria-label={zh ? "SSH 主机" : "SSH Hosts"}
+            >
+              <Server className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{zh ? "SSH 主机" : "SSH Hosts"}</span>
+              {sshHostsCount > 0 && (
+                <span className="rounded-full bg-black/[0.07] dark:bg-white/[0.11] px-1.5 py-[0.5px] font-mono text-[10px] tabular-nums text-foreground/80">
+                  {sshHostsCount}
+                </span>
+              )}
+            </Button>
+
             <Button
               variant="ghost"
               size="xs"

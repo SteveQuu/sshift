@@ -882,6 +882,7 @@ mod tests {
             disabled_rule_conditions: vec![],
             rule_order: vec![],
             managed_profile_ids: vec![],
+            ..Default::default()
         };
         let rules = compile_rules(&cfg);
         let home = Path::new("/tmp/home");
@@ -976,6 +977,7 @@ mod tests {
             managed_profile_ids: vec![],
             disabled_rule_conditions: vec![],
             rule_order: vec![],
+            ..Default::default()
         };
         let rules = compile_rules(&cfg);
         let res = match_route_with_remotes(

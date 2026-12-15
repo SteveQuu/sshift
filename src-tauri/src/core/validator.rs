@@ -376,6 +376,210 @@ pub fn validate_config(
         }
     }
 
+    // Validate standalone SSH hosts (server aliases share the `~/.ssh/config` Host namespace)
+    let mut seen_host_ids: HashSet<String> = HashSet::new();
+    for host in &config.ssh_hosts {
+        let host_label = if host.name.trim().is_empty() {
+            host.alias.trim()
+        } else {
+            host.name.trim()
+        };
+        if contains_control_chars(&host.id) {
+            issues.push(control_char_issue("ssh_host.id", None, Some(host.id.clone())));
+        }
+        if contains_control_chars(&host.name) {
+            issues.push(control_char_issue("ssh_host.name", None, Some(host.id.clone())));
+        }
+        if contains_control_chars(&host.alias) {
+            issues.push(control_char_issue("ssh_host.alias", None, Some(host.id.clone())));
+        }
+        if contains_control_chars(&host.hostname) {
+            issues.push(control_char_issue("ssh_host.hostname", None, Some(host.id.clone())));
+        }
+        if contains_control_chars(&host.user) {
+            issues.push(control_char_issue("ssh_host.user", None, Some(host.id.clone())));
+        }
+        if contains_control_chars(&host.key_path) {
+            issues.push(control_char_issue("ssh_host.key_path", None, Some(host.id.clone())));
+        } else if host.key_path.contains('"') {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_KEY_PATH".to_string(),
+                message_zh: format!("SSH 主机「{host_label}」的密钥路径不能包含双引号（OpenSSH 配置不支持）"),
+                message_en: format!("Key path in SSH host \"{host_label}\" cannot contain double quotes (unsupported by OpenSSH config)"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(host.alias.trim().to_string()),
+            });
+        }
+        if let Some(ref pj) = host.proxy_jump {
+            if contains_control_chars(pj) {
+                issues.push(control_char_issue("ssh_host.proxy_jump", None, Some(host.id.clone())));
+            }
+        }
+        if let Some(ref pc) = host.proxy_command {
+            if contains_control_chars(pc) {
+                issues.push(control_char_issue("ssh_host.proxy_command", None, Some(host.id.clone())));
+            }
+        }
+        if !host.id.trim().is_empty() && !seen_host_ids.insert(host.id.trim().to_lowercase()) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "DUPLICATE_SSH_HOST_ID".to_string(),
+                message_zh: format!("SSH 主机 ID「{}」重复", host.id.trim()),
+                message_en: format!("Duplicate SSH host ID \"{}\"", host.id.trim()),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(host.alias.trim().to_string()),
+            });
+        }
+
+        if !host.enabled {
+            continue;
+        }
+
+        let alias = host.alias.trim();
+        let hn = host.hostname.trim();
+        let user = host.user.trim();
+        if alias.is_empty() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "EMPTY_SSH_HOST_ALIAS".to_string(),
+                message_zh: format!("SSH 主机「{host_label}」未填写 Host 别名"),
+                message_en: format!("SSH host \"{host_label}\" is missing a Host alias"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: None,
+            });
+        } else if alias.starts_with('-')
+            || !alias
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_ALIAS".to_string(),
+                message_zh: format!("SSH 主机别名「{alias}」格式无效（仅支持英文字母、数字、点、下划线和短横线，且不能以 - 开头）"),
+                message_en: format!("SSH host alias \"{alias}\" is invalid (only ASCII letters, digits, '.', '_', '-', and no leading '-')"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(alias.to_string()),
+            });
+        } else {
+            let lower = alias.to_lowercase();
+            if let Some((_, prev_name, _)) = seen_hosts.insert(
+                lower.clone(),
+                (
+                    format!("ssh_host:{}", host.id),
+                    format!("SSH 主机「{host_label}」"),
+                    host.id.clone(),
+                ),
+            ) {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "HOST_CONFLICT_MANAGED".to_string(),
+                    message_zh: format!(
+                        "Host「{alias}」冲突：SSH 主机「{host_label}」与「{prev_name}」占用了相同的 SSH Host 别名"
+                    ),
+                    message_en: format!(
+                        "Host conflict on \"{alias}\": SSH host \"{host_label}\" collides with \"{prev_name}\""
+                    ),
+                    profile_id: None,
+                    endpoint_id: Some(host.id.clone()),
+                    host: Some(alias.to_string()),
+                });
+            }
+            if external_host_tokens.contains(&lower) {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    code: "HOST_CONFLICT_EXTERNAL".to_string(),
+                    message_zh: format!(
+                        "SSH 主机别名「{alias}」与 ~/.ssh/config 托管区块外的手工配置重名，OpenSSH 会优先命中靠前的规则"
+                    ),
+                    message_en: format!(
+                        "SSH host alias \"{alias}\" collides with an unmanaged Host block outside the SSHift managed block"
+                    ),
+                    profile_id: None,
+                    endpoint_id: Some(host.id.clone()),
+                    host: Some(alias.to_string()),
+                });
+            }
+        }
+
+        if hn.is_empty() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "EMPTY_HOSTNAME".to_string(),
+                message_zh: format!("SSH 主机「{host_label}」未填写服务器地址（HostName）"),
+                message_en: format!("SSH host \"{host_label}\" is missing HostName"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(alias.to_string()),
+            });
+        } else if hn.chars().any(char::is_whitespace) || hn.starts_with('-') {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_HOSTNAME".to_string(),
+                message_zh: format!("SSH 主机 HostName「{hn}」不能包含空白字符或以 - 开头"),
+                message_en: format!("SSH host HostName \"{hn}\" cannot contain whitespace or start with '-'"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(hn.to_string()),
+            });
+        }
+
+        if user.chars().any(char::is_whitespace) || user.starts_with('-') {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_SSH_USER".to_string(),
+                message_zh: format!("SSH 主机 User「{user}」不能包含空白字符或以 - 开头"),
+                message_en: format!("SSH host User \"{user}\" cannot contain whitespace or start with '-'"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(alias.to_string()),
+            });
+        }
+
+        if !host.key_path.trim().is_empty() {
+            let expanded = expand_tilde(&host.key_path, home_dir);
+            if !expanded.exists() {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    code: "KEY_FILE_NOT_FOUND".to_string(),
+                    message_zh: format!(
+                        "SSH 主机「{host_label}」绑定的密钥文件不存在：{}",
+                        host.key_path
+                    ),
+                    message_en: format!(
+                        "SSH key file not found for SSH host \"{host_label}\": {}",
+                        host.key_path
+                    ),
+                    profile_id: None,
+                    endpoint_id: Some(host.id.clone()),
+                    host: Some(alias.to_string()),
+                });
+            } else if let Some(km) = key_by_id.get(host.key_id.as_str()) {
+                if !km.permission_ok {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "KEY_PERMISSION_UNSAFE".to_string(),
+                        message_zh: format!(
+                            "密钥 {} 权限过宽（{}），OpenSSH 可能拒绝认证，建议在密钥页一键修复",
+                            km.filename, km.permission_mode
+                        ),
+                        message_en: format!(
+                            "Key {} has unsafe permissions ({}); OpenSSH may reject it — fix it in the Keys view",
+                            km.filename, km.permission_mode
+                        ),
+                        profile_id: None,
+                        endpoint_id: Some(host.id.clone()),
+                        host: Some(alias.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
     // Warn when two distinct enabled profiles target the same server (`hostname:port`)
     // with the exact same SSH key (GitHub / GitLab / Gitee / Bitbucket forbid binding one
     // SSH public key to two separate accounts on the same platform).
@@ -637,5 +841,58 @@ mod tests {
         assert!(issues.iter().any(|i| i.code == "INVALID_CONTROL_CHAR"));
         assert!(issues.iter().any(|i| i.code == "INVALID_HOSTNAME"));
         assert!(issues.iter().any(|i| i.code == "INVALID_SSH_USER"));
+    }
+
+    #[test]
+    fn validates_ssh_host_conflicts_and_unsafe_fields() {
+        use crate::models::SshHost;
+
+        let host_conflict = SshHost {
+            id: "h1".to_string(),
+            name: "Collision".to_string(),
+            alias: "github.com".to_string(),
+            hostname: "203.0.113.10".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            key_id: String::new(),
+            key_path: String::new(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        };
+        let host_bad = SshHost {
+            id: "h2".to_string(),
+            name: "Bad".to_string(),
+            alias: "-evil".to_string(),
+            hostname: "bad host".to_string(),
+            port: 22,
+            user: "-oProxyCommand=x".to_string(),
+            key_id: String::new(),
+            key_path: "~/.ssh/bad\"key".to_string(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        };
+        let cfg = ManagedConfig {
+            profiles: vec![base_profile()],
+            ssh_hosts: vec![host_conflict, host_bad],
+            ..Default::default()
+        };
+        let issues = validate_config(&cfg, &[], &[], &[], &dummy_health(), Path::new("/tmp/home"));
+        assert!(issues.iter().any(|i| i.code == "HOST_CONFLICT_MANAGED"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_ALIAS"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_HOSTNAME"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_SSH_USER"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_KEY_PATH"));
     }
 }

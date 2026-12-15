@@ -29,9 +29,9 @@ use crate::core::validator::validate_config;
 use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
-    delete_ssh_key_to_trash, generate_ssh_key, probe_environment, probe_git_health,
-    probe_ssh_identity, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
-    validate_safe_key_filename,
+    delete_ssh_key_to_trash, generate_ssh_key, open_ssh_host_in_terminal, probe_environment,
+    probe_git_health, probe_ssh_identity, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
+    test_ssh_host_connectivity, validate_safe_key_filename,
 };
 use crate::infra::perm_fixer::{fix_key_permission, fix_ssh_dir_permission};
 use crate::infra::snapshot::{
@@ -44,7 +44,7 @@ use crate::infra::snapshot::{
 use crate::models::{
     AppSettings, ApplyResult, BatchRepoActionResult, BootstrapPayload, CloneUrlPreview,
     CloseBehavior, DiffPreview, DiscoveredSshHost, FileChangeKind, FileDiff, FileHashes,
-    GenerateKeyRequest, GitIncludeRule, InstalledEditor, IssueSeverity, LocalDirStatus,
+    GenerateKeyRequest, GitIncludeRule, InstalledEditor, IssueSeverity, KeyPurpose, LocalDirStatus,
     ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode, Protocol, PublishRepoRequest,
     PublishRepoResult, RawConfigFileView, RepoSwitchMode, RewriteUrlPreview, RouteStrategy,
     RouteTestResult, RuleKind, RulePackImportMode, RulePackImportPlan, ScanReposResult,
@@ -668,6 +668,7 @@ pub async fn generate_key(
 ) -> AppResult<SshKeyMeta> {
     let _write_guard = state.write_lock.lock().await;
     let paths = state.paths.clone();
+    let purpose = request.purpose;
     let (cfg, tool_paths) = {
         let store = state
             .store
@@ -678,9 +679,86 @@ pub async fn generate_key(
         }
         (store.config.clone(), store.settings.tool_paths.clone())
     };
-    tokio::task::spawn_blocking(move || generate_ssh_key(&paths, &cfg, &tool_paths, &request))
+    let mut created =
+        tokio::task::spawn_blocking(move || generate_ssh_key(&paths, &cfg, &tool_paths, &request))
+            .await
+            .map_err(|e| AppError::Other(e.to_string()))??;
+
+    if let Some(p) = purpose {
+        let paths_save = state.paths.clone();
+        let next_store = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+            let mut copy = store.clone();
+            copy.config.key_purposes.insert(created.filename.clone(), p);
+            copy
+        };
+        let to_save = next_store.clone();
+        tokio::task::spawn_blocking(move || save_store(&paths_save, &to_save))
+            .await
+            .map_err(|e| AppError::Other(e.to_string()))??;
+        {
+            let mut store = state
+                .store
+                .lock()
+                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+            *store = next_store;
+        }
+        created.declared_purpose = Some(p);
+    }
+
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn set_key_purpose(
+    state: State<'_, AppState>,
+    key_id: String,
+    purpose: Option<KeyPurpose>,
+) -> AppResult<ManagedConfig> {
+    let _write_guard = state.write_lock.lock().await;
+    let filename = validate_safe_key_filename(&key_id)?;
+    let paths = state.paths.clone();
+    let next_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        let mut copy = store.clone();
+        // Remove any prior casing variant before inserting the canonical filename key
+        let to_remove: Vec<String> = copy
+            .config
+            .key_purposes
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&filename))
+            .cloned()
+            .collect();
+        for k in to_remove {
+            copy.config.key_purposes.remove(&k);
+        }
+        if let Some(p) = purpose {
+            copy.config.key_purposes.insert(filename, p);
+        }
+        copy
+    };
+    let to_save = next_store.clone();
+    tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
         .await
-        .map_err(|e| AppError::Other(e.to_string()))?
+        .map_err(|e| AppError::Other(e.to_string()))??;
+    let updated_config = next_store.config.clone();
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
+    }
+    Ok(updated_config)
 }
 
 #[tauri::command]
@@ -745,11 +823,14 @@ pub async fn delete_key(
         }
         (store.config.clone(), store.settings.tool_paths.clone())
     };
-    tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
-        // Check references in BOTH persisted and draft config to prevent accidental deletion
+    let key_id_for_cleanup = key_id.clone();
+    let paths_cleanup = state.paths.clone();
+    let keys = tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
+        // Check references in BOTH persisted and draft config (profiles + SSH hosts) to prevent accidental deletion
         if let Some(ref draft) = draft_config {
             let mut combined = persisted_cfg.clone();
             combined.profiles.extend(draft.profiles.clone());
+            combined.ssh_hosts.extend(draft.ssh_hosts.clone());
             delete_ssh_key_to_trash(&paths, &combined, &key_id, &confirm_filename)?;
         } else {
             delete_ssh_key_to_trash(&paths, &persisted_cfg, &key_id, &confirm_filename)?;
@@ -758,7 +839,121 @@ pub async fn delete_key(
         scan_ssh_keys(&paths, cfg, &tool_paths)
     })
     .await
-    .map_err(|e| AppError::Other(e.to_string()))?
+    .map_err(|e| AppError::Other(e.to_string()))??;
+
+    // Prune stale declared purpose entry for the deleted key if present
+    let cleaned_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        let stale: Vec<String> = store
+            .config
+            .key_purposes
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&key_id_for_cleanup))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            None
+        } else {
+            let mut copy = store.clone();
+            for k in stale {
+                copy.config.key_purposes.remove(&k);
+            }
+            Some(copy)
+        }
+    };
+    if let Some(next_store) = cleaned_store {
+        let to_save = next_store.clone();
+        let _ = tokio::task::spawn_blocking(move || save_store(&paths_cleanup, &to_save)).await;
+        if let Ok(mut store) = state.store.lock() {
+            *store = next_store;
+        }
+    }
+
+    Ok(keys)
+}
+
+#[tauri::command]
+pub async fn open_ssh_host_terminal(
+    state: State<'_, AppState>,
+    host_id: String,
+) -> AppResult<()> {
+    let (alias, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        let host = store
+            .config
+            .ssh_hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "This SSH host is not yet applied to ~/.ssh/config; apply pending changes first"
+                        .to_string(),
+                )
+            })?;
+        if !host.enabled {
+            return Err(AppError::Validation(
+                "This SSH host is currently disabled; enable and apply it before connecting"
+                    .to_string(),
+            ));
+        }
+        (host.alias.clone(), store.settings.tool_paths.clone())
+    };
+    tokio::task::spawn_blocking(move || open_ssh_host_in_terminal(&alias, &tool_paths))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn test_ssh_host(
+    state: State<'_, AppState>,
+    host_id: String,
+) -> AppResult<SshTestResult> {
+    let (alias, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        let host = store
+            .config
+            .ssh_hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "This SSH host is not yet applied to ~/.ssh/config; apply pending changes first"
+                        .to_string(),
+                )
+            })?;
+        if !host.enabled {
+            return Err(AppError::Validation(
+                "This SSH host is currently disabled; enable and apply it before testing"
+                    .to_string(),
+            ));
+        }
+        (host.alias.clone(), store.settings.tool_paths.clone())
+    };
+    let cfg_path = state.paths.ssh_config_path.clone();
+    let res = test_ssh_host_connectivity(&tool_paths, host_id.clone(), alias, Some(&cfg_path)).await;
+    let _write_guard = state.write_lock.lock().await;
+    let next_store = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        store
+            .last_tests
+            .insert(format!("ssh_host:{host_id}"), res.clone());
+        store.clone()
+    };
+    let paths = state.paths.clone();
+    let _ = tokio::task::spawn_blocking(move || save_store(&paths, &next_store)).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2224,6 +2419,7 @@ mod tests {
             managed_profile_ids: vec![],
             disabled_rule_conditions: vec![],
             rule_order: vec![],
+            ..Default::default()
         };
 
         let (planned, _rules) = build_apply_plan(&ctx, &cfg, &[], None).unwrap();
@@ -2336,6 +2532,7 @@ mod tests {
             passphrase: "super-secret-passphrase".to_string(),
             add_to_agent: false,
             use_apple_keychain: false,
+            purpose: None,
         };
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("super-secret-passphrase"));

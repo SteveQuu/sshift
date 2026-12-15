@@ -10,6 +10,7 @@ import type {
   EnvironmentHealth,
   FileHashes,
   GitIncludeRule,
+  KeyPurpose,
   ManagedConfig,
   NavPage,
   RepoFilterState,
@@ -59,6 +60,7 @@ interface AppStoreState {
   systemLocale: string;
 
   testingEndpoints: Record<string, boolean>;
+  testingHosts: Record<string, boolean>;
   testingAll: boolean;
   applying: boolean;
   pendingDiff: PendingDiffDialog | null;
@@ -71,6 +73,9 @@ interface AppStoreState {
   repoFilter: RepoFilterState;
   showCloneModal: boolean;
   cloneInitialUrl: string;
+  showSshHostsDrawer: boolean;
+  pendingFocusHostId: string | null;
+  pendingHostKeyPrefill: { keyId: string; keyPath: string; suggestedName?: string } | null;
   pendingConfigTab: "diff" | "viewer" | "snapshots" | null;
   pendingFocusKeyId: string | null;
   pendingFocusProfileId: string | null;
@@ -79,6 +84,17 @@ interface AppStoreState {
   setPage: (page: NavPage) => void;
   setShowWizard: (show: boolean) => void;
   setShowCloneModal: (show: boolean, initialUrl?: string) => void;
+  openSshHostsDrawer: (opts?: {
+    focusHostId?: string;
+    createWithKey?: { keyId: string; keyPath: string; suggestedName?: string };
+  }) => void;
+  closeSshHostsDrawer: () => void;
+  consumePendingSshHostAction: () => {
+    focusHostId: string | null;
+    createWithKey: { keyId: string; keyPath: string; suggestedName?: string } | null;
+  };
+  setKeyPurpose: (keyId: string, purpose: KeyPurpose | null) => Promise<boolean>;
+  testSshHost: (hostId: string) => Promise<SshTestResult | null>;
   navigateToConfigTab: (tab: "diff" | "viewer" | "snapshots") => void;
   consumePendingConfigTab: () => "diff" | "viewer" | "snapshots" | null;
   navigateToKey: (keyId: string) => void;
@@ -138,7 +154,17 @@ const emptyConfig: ManagedConfig = {
   managedProfileIds: [],
   disabledRuleConditions: [],
   ruleOrder: [],
+  sshHosts: [],
+  keyPurposes: {},
 };
+
+function normalizeConfig(cfg: ManagedConfig): ManagedConfig {
+  return {
+    ...cfg,
+    sshHosts: cfg.sshHosts ?? [],
+    keyPurposes: cfg.keyPurposes ?? {},
+  };
+}
 
 const defaultSettings: AppSettings = {
   theme: "system",
@@ -189,6 +215,14 @@ export function countDraftChanges(committed: ManagedConfig, draft: ManagedConfig
   if (JSON.stringify(committed.ruleOrder) !== JSON.stringify(draft.ruleOrder)) {
     count++;
   }
+  const cHosts = new Map((committed.sshHosts ?? []).map((h) => [h.id, JSON.stringify(h)]));
+  const dHosts = new Map((draft.sshHosts ?? []).map((h) => [h.id, JSON.stringify(h)]));
+  for (const [id, v] of dHosts) {
+    if (cHosts.get(id) !== v) count++;
+  }
+  for (const id of cHosts.keys()) {
+    if (!dHosts.has(id)) count++;
+  }
   return count;
 }
 
@@ -214,6 +248,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   systemLocale: typeof navigator !== "undefined" ? navigator.language : "zh-CN",
 
   testingEndpoints: {},
+  testingHosts: {},
   testingAll: false,
   applying: false,
   pendingDiff: null,
@@ -225,6 +260,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   repoFilter: { ...defaultRepoFilter },
   showCloneModal: false,
   cloneInitialUrl: "",
+  showSshHostsDrawer: false,
+  pendingFocusHostId: null,
+  pendingHostKeyPrefill: null,
   pendingConfigTab: null,
   pendingFocusKeyId: null,
   pendingFocusProfileId: null,
@@ -233,6 +271,63 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setShowWizard: (showWizard) => set({ showWizard }),
   setShowCloneModal: (showCloneModal, initialUrl) =>
     set({ showCloneModal, cloneInitialUrl: showCloneModal ? (initialUrl ?? "") : "" }),
+  openSshHostsDrawer: (opts) =>
+    set({
+      showSshHostsDrawer: true,
+      pendingFocusHostId: opts?.focusHostId ?? null,
+      pendingHostKeyPrefill: opts?.createWithKey ?? null,
+    }),
+  closeSshHostsDrawer: () =>
+    set({
+      showSshHostsDrawer: false,
+      pendingFocusHostId: null,
+      pendingHostKeyPrefill: null,
+    }),
+  consumePendingSshHostAction: () => {
+    const focusHostId = get().pendingFocusHostId;
+    const createWithKey = get().pendingHostKeyPrefill;
+    if (focusHostId !== null || createWithKey !== null) {
+      set({ pendingFocusHostId: null, pendingHostKeyPrefill: null });
+    }
+    return { focusHostId, createWithKey };
+  },
+  setKeyPurpose: async (keyId, purpose) => {
+    try {
+      const updated = normalizeConfig(await api.setKeyPurpose(keyId, purpose));
+      set((s) => ({
+        committedConfig: { ...s.committedConfig, keyPurposes: updated.keyPurposes },
+        draftConfig: { ...s.draftConfig, keyPurposes: updated.keyPurposes },
+      }));
+      await get().refreshKeys();
+      return true;
+    } catch (err) {
+      get().addToast("error", parseBackendError(err).message);
+      return false;
+    }
+  },
+  testSshHost: async (hostId) => {
+    set((s) => ({
+      testingHosts: { ...s.testingHosts, [hostId]: true },
+    }));
+    try {
+      const res = await api.testSshHost(hostId);
+      set((s) => ({
+        testingHosts: { ...s.testingHosts, [hostId]: false },
+        lastTests: { ...s.lastTests, [`ssh_host:${hostId}`]: res },
+      }));
+      get().addToast(
+        res.success ? "success" : "error",
+        `${res.targetHost}: ${res.summary} (${res.latencyMs}ms)`,
+      );
+      return res;
+    } catch (err) {
+      set((s) => ({
+        testingHosts: { ...s.testingHosts, [hostId]: false },
+      }));
+      get().addToast("error", parseBackendError(err).message);
+      return null;
+    }
+  },
   navigateToConfigTab: (tab) => set({ page: "config", pendingConfigTab: tab }),
   consumePendingConfigTab: () => {
     const val = get().pendingConfigTab;
@@ -325,14 +420,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         prev.bootstrapped && ((opts?.preserveDraft && hasPendingDraft) || concurrentDraftEdit),
       );
       const keepNewerKeys = prev.bootstrapped && refreshKeysSeq !== startKeysSeq;
+      const normalizedCfg = normalizeConfig(data.config);
       set({
         loading: false,
         bootstrapped: true,
         bootstrapError: null,
         health: data.health,
         discovery: data.discovery,
-        committedConfig: structuredClone(data.config),
-        draftConfig: keepDraft ? prev.draftConfig : structuredClone(data.config),
+        committedConfig: structuredClone(normalizedCfg),
+        draftConfig: keepDraft ? prev.draftConfig : structuredClone(normalizedCfg),
         settings: data.settings,
         keys: keepNewerKeys ? prev.keys : data.keys,
         compiledRules: keepDraft ? prev.compiledRules : data.compiledRules,

@@ -752,7 +752,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
 
 /// Generate the inner content for the `~/.ssh/config` managed block.
 pub fn generate_ssh_managed_inner(config: &ManagedConfig) -> String {
-    let mut blocks = Vec::new();
+    let mut git_blocks = Vec::new();
     for profile in config.profiles.iter().filter(|p| p.enabled) {
         for ep in &profile.endpoints {
             let hn = ep.hostname.trim();
@@ -820,18 +820,86 @@ pub fn generate_ssh_managed_inner(config: &ManagedConfig) -> String {
                     lines.push(format!("    ProxyCommand {}", pc.trim()));
                 }
             }
-            blocks.push(lines.join("\n"));
+            git_blocks.push(lines.join("\n"));
         }
     }
 
-    if blocks.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "# Managed by SSHift — standard OpenSSH syntax\n\n{}",
-            blocks.join("\n\n")
-        )
+    let mut host_blocks = Vec::new();
+    for host in config.ssh_hosts.iter().filter(|h| h.enabled) {
+        let alias = host.alias.trim();
+        let hn = host.hostname.trim();
+        if alias.is_empty() || hn.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        let label = if host.name.trim().is_empty() {
+            alias
+        } else {
+            host.name.trim()
+        };
+        lines.push(format!("# SSHift host: {} ({})", host.id.trim(), label));
+        lines.push(format!("Host {alias}"));
+        lines.push(format!("    HostName {hn}"));
+        let user = if host.user.trim().is_empty() {
+            "root"
+        } else {
+            host.user.trim()
+        };
+        lines.push(format!("    User {user}"));
+        if host.port != 22 && host.port != 0 {
+            lines.push(format!("    Port {}", host.port));
+        }
+        if !host.key_path.trim().is_empty() {
+            lines.push(format!("    IdentityFile {}", quote_ssh_path(&host.key_path)));
+            if host.identities_only {
+                lines.push("    IdentitiesOnly yes".to_string());
+            }
+        }
+        if host.add_keys_to_agent {
+            lines.push("    AddKeysToAgent yes".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        if host.use_keychain {
+            lines.push("    IgnoreUnknown UseKeychain".to_string());
+            lines.push("    UseKeychain yes".to_string());
+        }
+        if let Some(secs) = host.server_alive_interval {
+            if secs > 0 {
+                lines.push(format!("    ServerAliveInterval {secs}"));
+            }
+        }
+        if let Some(ref pj) = host.proxy_jump {
+            if !pj.trim().is_empty() {
+                lines.push(format!("    ProxyJump {}", pj.trim()));
+            }
+        }
+        if let Some(ref pc) = host.proxy_command {
+            if !pc.trim().is_empty() {
+                lines.push(format!("    ProxyCommand {}", pc.trim()));
+            }
+        }
+        host_blocks.push(lines.join("\n"));
     }
+
+    if git_blocks.is_empty() && host_blocks.is_empty() {
+        return String::new();
+    }
+
+    let mut sections = vec!["# Managed by SSHift — standard OpenSSH syntax".to_string()];
+    if !git_blocks.is_empty() {
+        sections.push(git_blocks.join("\n\n"));
+    }
+    if !host_blocks.is_empty() {
+        if !git_blocks.is_empty() {
+            sections.push(format!(
+                "# --- Managed SSH Hosts ---\n\n{}",
+                host_blocks.join("\n\n")
+            ));
+        } else {
+            sections.push(host_blocks.join("\n\n"));
+        }
+    }
+    sections.join("\n\n")
 }
 
 /// Generate the inner content for the `~/.gitconfig` managed block.
@@ -1032,6 +1100,16 @@ pub fn build_rule_pack(config: &ManagedConfig, home_dir: &Path, app_version: &st
         })
         .collect();
 
+    let ssh_hosts = config
+        .ssh_hosts
+        .iter()
+        .map(|h| {
+            let mut copy = h.clone();
+            copy.key_path = sanitize_portable_key_path(&copy.key_path, home_dir);
+            copy
+        })
+        .collect();
+
     RulePack {
         schema: RULE_PACK_SCHEMA.to_string(),
         exported_at: chrono::Utc::now().to_rfc3339(),
@@ -1041,6 +1119,8 @@ pub fn build_rule_pack(config: &ManagedConfig, home_dir: &Path, app_version: &st
         profiles,
         custom_rules,
         rule_order: config.rule_order.clone(),
+        ssh_hosts,
+        key_purposes: config.key_purposes.clone(),
     }
 }
 
@@ -1078,6 +1158,9 @@ pub fn prepare_rule_pack_import(
             ep.proxy_command = None;
         }
     }
+    for host in &mut pack.ssh_hosts {
+        host.proxy_command = None;
+    }
 
     let total_in_pack = pack.profiles.len();
     let mut added_profiles = Vec::new();
@@ -1103,6 +1186,8 @@ pub fn prepare_rule_pack_import(
                 managed_profile_ids: current.managed_profile_ids.clone(),
                 disabled_rule_conditions: Vec::new(),
                 rule_order: pack.rule_order,
+                ssh_hosts: pack.ssh_hosts,
+                key_purposes: pack.key_purposes,
             }
         }
         RulePackImportMode::Merge => {
@@ -1165,6 +1250,22 @@ pub fn prepare_rule_pack_import(
                     merged.custom_rules.push(cr);
                     added_custom_rules += 1;
                 }
+            }
+            for incoming_host in pack.ssh_hosts {
+                let alias_low = incoming_host.alias.trim().to_lowercase();
+                if alias_low.is_empty() {
+                    continue;
+                }
+                let exists = merged
+                    .ssh_hosts
+                    .iter()
+                    .any(|h| h.alias.trim().eq_ignore_ascii_case(&alias_low));
+                if !exists {
+                    merged.ssh_hosts.push(incoming_host);
+                }
+            }
+            for (k, v) in pack.key_purposes {
+                merged.key_purposes.entry(k).or_insert(v);
             }
             merged
         }
@@ -1411,6 +1512,8 @@ mod tests {
             managed_profile_ids: vec![],
             disabled_rule_conditions: vec![],
             rule_order: vec![],
+            ssh_hosts: vec![],
+            key_purposes: BTreeMap::new(),
         }
     }
 
@@ -1688,5 +1791,60 @@ mod tests {
         assert_eq!(format_git_ini_value("Alice #1"), "\"Alice #1\"");
         assert_eq!(format_git_ini_value("Bob;Dev"), "\"Bob;Dev\"");
         assert_eq!(format_git_ini_value("A\"B\\C"), "\"A\\\"B\\\\C\"");
+    }
+
+    #[test]
+    fn generates_and_recovers_standalone_ssh_hosts_without_touching_git_rules() {
+        use crate::core::managed_block::upsert_managed_block;
+        use crate::core::parser::{parse_gitconfig, parse_ssh_config, recover_managed_config};
+        use crate::models::SshHost;
+
+        let mut cfg = sample_config();
+        cfg.ssh_hosts.push(SshHost {
+            id: "host-vps-1".to_string(),
+            name: "Tokyo VPS".to_string(),
+            alias: "vps-tokyo".to_string(),
+            hostname: "203.0.113.10".to_string(),
+            port: 2222,
+            user: "root".to_string(),
+            key_id: "id_ed25519_vps".to_string(),
+            key_path: "~/.ssh/id_ed25519_vps".to_string(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: Some(60),
+            proxy_jump: Some("bastion".to_string()),
+            proxy_command: None,
+            notes: Some("Primary server".to_string()),
+            enabled: true,
+        });
+
+        let ssh_inner = generate_ssh_managed_inner(&cfg);
+        assert!(ssh_inner.contains("# --- Managed SSH Hosts ---"));
+        assert!(ssh_inner.contains("# SSHift host: host-vps-1 (Tokyo VPS)"));
+        assert!(ssh_inner.contains("Host vps-tokyo"));
+        assert!(ssh_inner.contains("HostName 203.0.113.10"));
+        assert!(ssh_inner.contains("Port 2222"));
+        assert!(ssh_inner.contains("ServerAliveInterval 60"));
+        assert!(ssh_inner.contains("ProxyJump bastion"));
+
+        // Must NOT leak into compiled Git rules or gitconfig
+        let rules = compile_rules(&cfg);
+        let git_inner = generate_gitconfig_managed_inner(&cfg, &rules);
+        assert!(!git_inner.contains("vps-tokyo"));
+        assert!(!git_inner.contains("203.0.113.10"));
+
+        // Reinstall recovery restores it as SshHost, not a Git profile stub
+        let ssh_full = upsert_managed_block("", &ssh_inner).unwrap();
+        let git_full = upsert_managed_block("", &git_inner).unwrap();
+        let parsed_git = parse_gitconfig(&git_full, Path::new("/Users/alice"));
+        let parsed_ssh = parse_ssh_config(&ssh_full, &HashSet::new());
+        let recovered = recover_managed_config(&parsed_ssh, &parsed_git);
+        assert_eq!(recovered.ssh_hosts.len(), 1);
+        assert_eq!(recovered.ssh_hosts[0].alias, "vps-tokyo");
+        assert_eq!(recovered.ssh_hosts[0].name, "Tokyo VPS");
+        assert_eq!(recovered.ssh_hosts[0].port, 2222);
+        assert_eq!(recovered.ssh_hosts[0].server_alive_interval, Some(60));
+        assert!(!recovered.profiles.iter().any(|p| p.id.contains("vps-tokyo")));
     }
 }

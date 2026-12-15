@@ -9,10 +9,20 @@ import {
   ExternalLink,
   KeyRound,
   RefreshCw,
+  Server,
   UserPlus,
 } from "lucide-react";
 import { PlatformIcon } from "@/components/PlatformIcon";
-import { Badge, Button, Drawer, InfoTip, Input, Select, Switch } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  Drawer,
+  InfoTip,
+  Input,
+  SegmentedControl,
+  Select,
+  Switch,
+} from "@/components/ui";
 import type { ProfilePrefill } from "@/features/profiles/ProfileDrawer";
 import { api } from "@/lib/ipc";
 import {
@@ -25,7 +35,7 @@ import {
   validateKeyFilename,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { KeyAlgorithm, PlatformKind, SshKeyMeta } from "@/types/models";
+import type { KeyAlgorithm, KeyPurpose, PlatformKind, SshKeyMeta } from "@/types/models";
 
 const PLATFORM_OPTIONS = [
   { value: "github", label: "GitHub" },
@@ -68,16 +78,24 @@ export function KeyGenerateDrawer({
   open,
   onClose,
   emailHint = "",
+  defaultPurpose = "git",
   rotateTarget = null,
   onGenerated,
   onCreateProfileWithKey,
+  onCreateHostWithKey,
 }: {
   open: boolean;
   onClose: () => void;
   emailHint?: string;
+  defaultPurpose?: KeyPurpose;
   rotateTarget?: SshKeyMeta | null;
   onGenerated?: (created: SshKeyMeta) => void;
   onCreateProfileWithKey?: (prefill: ProfilePrefill) => void;
+  onCreateHostWithKey?: (prefill: {
+    keyId: string;
+    keyPath: string;
+    suggestedName?: string;
+  }) => void;
 }) {
   const { zh, t } = useI18n();
   const health = useAppStore((s) => s.health);
@@ -100,6 +118,7 @@ export function KeyGenerateDrawer({
     [existingNames],
   );
 
+  const [purpose, setPurpose] = useState<KeyPurpose>(defaultPurpose);
   const [algorithm, setAlgorithm] = useState<KeyAlgorithm>("ed25519");
   const [bits, setBits] = useState<number>(4096);
   const [scene, setScene] = useState("personal");
@@ -115,6 +134,11 @@ export function KeyGenerateDrawer({
   const [busy, setBusy] = useState(false);
   const [createdKey, setCreatedKey] = useState<SshKeyMeta | null>(null);
   const [createdPrefill, setCreatedPrefill] = useState<ProfilePrefill | null>(null);
+  const [createdHostPrefill, setCreatedHostPrefill] = useState<{
+    keyId: string;
+    keyPath: string;
+    suggestedName?: string;
+  } | null>(null);
   const [copiedPub, setCopiedPub] = useState(false);
 
   const sanitizedAccount = useMemo(() => sanitizeAsciiTag(accountTag), [accountTag]);
@@ -125,9 +149,12 @@ export function KeyGenerateDrawer({
       const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, "");
       return `${rotateTarget.filename}_${dateTag}`;
     }
+    if (purpose === "ssh_host") {
+      return sanitizedAccount ? `id_${algorithm}_${sanitizedAccount}` : `id_${algorithm}_vps`;
+    }
     const parts = ["id", algorithm, scene, platformTag, sanitizedAccount].filter(Boolean);
     return parts.join("_");
-  }, [rotateTarget, algorithm, scene, platformTag, sanitizedAccount]);
+  }, [rotateTarget, purpose, algorithm, scene, platformTag, sanitizedAccount]);
 
   const suggestedUniqueName = useMemo(
     () => deduplicateKeyFilename(baseAutoName, existingNames),
@@ -136,6 +163,7 @@ export function KeyGenerateDrawer({
 
   useEffect(() => {
     if (!open) return;
+    setPurpose(defaultPurpose);
     setPassphrase("");
     setAddToAgent(false);
     setUseAppleKeychain(false);
@@ -143,6 +171,7 @@ export function KeyGenerateDrawer({
     setShowAdvanced(false);
     setCreatedKey(null);
     setCreatedPrefill(null);
+    setCreatedHostPrefill(null);
     setCopiedPub(false);
     if (rotateTarget) {
       const algo = rotateTarget.algorithm === "unknown" ? "ed25519" : rotateTarget.algorithm;
@@ -159,7 +188,7 @@ export function KeyGenerateDrawer({
     }
     // Sync ~/.ssh/ in case a key was created externally right before opening
     void refreshKeys();
-  }, [open, rotateTarget, emailHint, refreshKeys]);
+  }, [open, rotateTarget, emailHint, defaultPurpose, refreshKeys]);
 
   useEffect(() => {
     if (!open || filenameTouched) return;
@@ -195,6 +224,16 @@ export function KeyGenerateDrawer({
     setBusy(true);
     try {
       const effectiveAgent = addToAgent && !passphrase;
+      const effectivePurpose: KeyPurpose | null = isRotate
+        ? rotateTarget?.declaredPurpose ??
+          (rotateTarget &&
+          rotateTarget.hostReferences.length > 0 &&
+          rotateTarget.referencedBy.length === 0
+            ? "ssh_host"
+            : rotateTarget && rotateTarget.referencedBy.length > 0
+              ? "git"
+              : null)
+        : purpose;
       const created = await api.generateKey({
         filename: trimmedFilename,
         algorithm,
@@ -210,7 +249,26 @@ export function KeyGenerateDrawer({
         passphrase,
         addToAgent: effectiveAgent,
         useAppleKeychain: isMac && effectiveAgent && useAppleKeychain,
+        purpose: effectivePurpose,
       });
+      if (effectivePurpose) {
+        useAppStore.setState((s) => ({
+          committedConfig: {
+            ...s.committedConfig,
+            keyPurposes: {
+              ...(s.committedConfig.keyPurposes ?? {}),
+              [created.filename]: effectivePurpose,
+            },
+          },
+          draftConfig: {
+            ...s.draftConfig,
+            keyPurposes: {
+              ...(s.draftConfig.keyPurposes ?? {}),
+              [created.filename]: effectivePurpose,
+            },
+          },
+        }));
+      }
       await refreshKeys();
       addToast(
         "success",
@@ -221,6 +279,7 @@ export function KeyGenerateDrawer({
         const next = structuredClone(useAppStore.getState().draftConfig);
         let replacedEndpoints = 0;
         let replacedSigning = 0;
+        let replacedHosts = 0;
         const oldPubDisplay = `${rotateTarget.displayPath}.pub`;
         const oldPubAbs = `${rotateTarget.path}.pub`;
         const newPubDisplay = `${created.displayPath}.pub`;
@@ -245,17 +304,50 @@ export function KeyGenerateDrawer({
             replacedSigning++;
           }
         }
+        for (const h of next.sshHosts ?? []) {
+          if (
+            h.keyId === rotateTarget.id ||
+            h.keyPath === rotateTarget.displayPath ||
+            h.keyPath === rotateTarget.path
+          ) {
+            h.keyId = created.id;
+            h.keyPath = created.displayPath;
+            replacedHosts++;
+          }
+        }
         onClose();
-        if (replacedEndpoints > 0 || replacedSigning > 0) {
+        if (replacedEndpoints > 0 || replacedSigning > 0 || replacedHosts > 0) {
+          const partsZh: string[] = [];
+          const partsEn: string[] = [];
+          if (replacedEndpoints > 0) {
+            partsZh.push(`${replacedEndpoints} 个端点`);
+            partsEn.push(`${replacedEndpoints} endpoint(s)`);
+          }
+          if (replacedHosts > 0) {
+            partsZh.push(`${replacedHosts} 台 SSH 主机`);
+            partsEn.push(`${replacedHosts} SSH host(s)`);
+          }
+          if (replacedSigning > 0) {
+            partsZh.push(`${replacedSigning} 处签名公钥`);
+            partsEn.push(`${replacedSigning} signing key(s)`);
+          }
           await commitOrStage({
             nextConfig: next,
             reason: zh
-              ? `密钥轮换：${rotateTarget.filename} → ${created.filename}（更新 ${replacedEndpoints} 个端点${replacedSigning > 0 ? `、${replacedSigning} 处签名公钥` : ""}）`
-              : `Rotate key: ${rotateTarget.filename} → ${created.filename} (${replacedEndpoints} endpoint(s)${replacedSigning > 0 ? `, ${replacedSigning} signing key(s)` : ""})`,
+              ? `密钥轮换：${rotateTarget.filename} → ${created.filename}（更新 ${partsZh.join("、")}）`
+              : `Rotate key: ${rotateTarget.filename} → ${created.filename} (${partsEn.join(", ")})`,
             forceDiff: true,
           });
         }
-      } else if (onCreateProfileWithKey) {
+      } else if (purpose === "ssh_host" && onCreateHostWithKey) {
+        setCreatedKey(created);
+        setCreatedPrefill(null);
+        setCreatedHostPrefill({
+          keyId: created.id,
+          keyPath: created.displayPath,
+          suggestedName: sanitizedAccount ? sanitizedAccount.replace(/_/g, "-") : undefined,
+        });
+      } else if (purpose === "git" && onCreateProfileWithKey) {
         const resolvedPlatform: PlatformKind =
           platformTag === "github" ||
           platformTag === "gitlab" ||
@@ -264,6 +356,7 @@ export function KeyGenerateDrawer({
             ? platformTag
             : "custom";
         setCreatedKey(created);
+        setCreatedHostPrefill(null);
         setCreatedPrefill({
           keyId: created.id,
           keyPath: created.displayPath,
@@ -341,6 +434,22 @@ export function KeyGenerateDrawer({
             <Button variant="ghost" size="sm" onClick={onClose}>
               {zh ? "稍后再说" : "Done"}
             </Button>
+            {onCreateHostWithKey && createdHostPrefill && (
+              <Button
+                size="sm"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyTip : undefined}
+                onClick={() => {
+                  const nextPrefill = createdHostPrefill;
+                  onClose();
+                  onCreateHostWithKey(nextPrefill);
+                }}
+              >
+                <Server className="h-3.5 w-3.5" />
+                {zh ? "用此密钥新增 SSH 主机" : "Add SSH Host with Key"}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            )}
             {onCreateProfileWithKey && createdPrefill && (
               <Button
                 size="sm"
@@ -423,7 +532,13 @@ export function KeyGenerateDrawer({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-medium text-foreground/90">
-                {zh ? "1. 复制公钥并添加到代码平台" : "1. Copy & add public key to host"}
+                {createdHostPrefill
+                  ? zh
+                    ? "1. 复制公钥并填到 VPS / 服务器"
+                    : "1. Copy & paste public key to your VPS / server"
+                  : zh
+                    ? "1. 复制公钥并添加到代码平台"
+                    : "1. Copy & add public key to host"}
               </span>
               {createdKey.publicKeyText && (
                 <Button variant="outline" size="xs" onClick={() => void handleCopyCreatedPub()}>
@@ -441,41 +556,53 @@ export function KeyGenerateDrawer({
                 {createdKey.publicKeyText}
               </pre>
             )}
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              {orderedUploadPlatforms.map((pk, idx) => (
-                <Button
-                  key={pk}
-                  variant={idx === 0 && createdPrefill?.platform === pk ? "secondary" : "outline"}
-                  size="xs"
-                  onClick={() =>
-                    void openExternalUrl(PLATFORM_PRESETS[pk].keySettingsUrl).catch((err) =>
-                      addToast("error", parseBackendError(err).message),
-                    )
-                  }
-                >
-                  <PlatformIcon platform={pk} className="h-3 w-3 opacity-80" />
-                  {PLATFORM_PRESETS[pk].label}
-                  <ExternalLink className="h-2.5 w-2.5 opacity-55" />
-                </Button>
-              ))}
-            </div>
+            {!createdHostPrefill && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {orderedUploadPlatforms.map((pk, idx) => (
+                  <Button
+                    key={pk}
+                    variant={idx === 0 && createdPrefill?.platform === pk ? "secondary" : "outline"}
+                    size="xs"
+                    onClick={() =>
+                      void openExternalUrl(PLATFORM_PRESETS[pk].keySettingsUrl).catch((err) =>
+                        addToast("error", parseBackendError(err).message),
+                      )
+                    }
+                  >
+                    <PlatformIcon platform={pk} className="h-3 w-3 opacity-80" />
+                    {PLATFORM_PRESETS[pk].label}
+                    <ExternalLink className="h-2.5 w-2.5 opacity-55" />
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="h-px bg-border/80" />
 
-          {/* Step 2: Hint to bind profile */}
+          {/* Step 2: Hint to bind profile or SSH host */}
           <div className="space-y-1 text-[12px]">
             <div className="font-medium text-foreground/90">
-              {zh ? "2. 绑定到账号档案" : "2. Link to a Git profile"}
+              {createdHostPrefill
+                ? zh
+                  ? "2. 绑定到 SSH 主机（可选，可等服务器开通后再填）"
+                  : "2. Add an SSH Host (optional — add once your VPS IP is ready)"
+                : zh
+                  ? "2. 绑定到账号档案"
+                  : "2. Link to a Git profile"}
             </div>
             <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-              {isReadOnly
+              {createdHostPrefill
                 ? zh
-                  ? "当前处于只读观察模式，切换防串号模式后可在「SSH 密钥」卡片上随时一键关联账号。"
-                  : "You're in Read-Only mode. Exit it to create a profile linked to this key anytime."
-                : zh
-                  ? "点击右下角「用此密钥新建账号」，将自动回填这把私钥、平台与邮箱。"
-                  : "Click \"Create Profile with Key\" below to pre-fill this key, platform, and email."}
+                  ? "这把密钥已标记为「SSH 主机」用途，不会出现在新建 Git 账号的默认选项中。拿到服务器 IP 后，随时可点右下角或右上角「SSH 主机」添加连接。"
+                  : "Marked as an SSH Host key (hidden by default in Git profile dropdowns). Add the host now or later via the top-right SSH Hosts drawer."
+                : isReadOnly
+                  ? zh
+                    ? "当前处于只读观察模式，切换防串号模式后可在「SSH 密钥」卡片上随时一键关联账号。"
+                    : "You're in Read-Only mode. Exit it to create a profile linked to this key anytime."
+                  : zh
+                    ? "点击右下角「用此密钥新建账号」，将自动回填这把私钥、平台与邮箱。"
+                    : "Click \"Create Profile with Key\" below to pre-fill this key, platform, and email."}
             </p>
           </div>
         </div>
@@ -485,8 +612,20 @@ export function KeyGenerateDrawer({
           <div className="rounded-[9px] border border-border bg-muted/45 px-3 py-2.5 text-[12px] text-foreground">
             <p className="leading-relaxed">{t.keys.rotateDesc}</p>
             <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-              {rotateTarget.referencedBy.length}{" "}
-              {zh ? "个关联端点将同步更新" : "referencing endpoint(s) will update"}
+              {rotateTarget.referencedBy.length > 0 && (
+                <span>
+                  {rotateTarget.referencedBy.length}{" "}
+                  {zh ? "个 Git 端点" : "Git endpoint(s)"}
+                </span>
+              )}
+              {rotateTarget.referencedBy.length > 0 && rotateTarget.hostReferences.length > 0 && " · "}
+              {rotateTarget.hostReferences.length > 0 && (
+                <span>
+                  {rotateTarget.hostReferences.length}{" "}
+                  {zh ? "台 SSH 主机" : "SSH host(s)"}
+                </span>
+              )}{" "}
+              {zh ? "将同步更新" : "will update"}
             </p>
           </div>
         )}
@@ -495,61 +634,118 @@ export function KeyGenerateDrawer({
         <div className="space-y-3.5">
           {!isRotate && (
             <>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <FieldHeader label={t.keys.scene} />
-                  <Select
-                    value={scene}
-                    onChange={(e) => {
-                      setScene(e.target.value);
-                      setFilenameTouched(false);
-                    }}
-                  >
-                    <option value="personal">{t.keys.scenePersonal}</option>
-                    <option value="work">{t.keys.sceneWork}</option>
-                    <option value="client">{t.keys.sceneClient}</option>
-                    <option value="oss">{t.keys.sceneOss}</option>
-                  </Select>
-                </div>
-
-                <div>
-                  <FieldHeader label={t.keys.platformTag} tip={t.keys.namingNote} />
-                  <Select
-                    value={platformTag}
-                    onChange={(e) => {
-                      setPlatformTag(e.target.value);
-                      setFilenameTouched(false);
-                    }}
-                  >
-                    {PLATFORM_OPTIONS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.value === "codeup" && !zh ? "Codeup" : p.label}
-                      </option>
-                    ))}
-                    <option value="">{t.keys.platformNone}</option>
-                  </Select>
-                </div>
-              </div>
-
               <div>
-                <FieldHeader label={t.keys.accountTag} right={optionalLabel} />
-                <Input
-                  className="font-mono"
-                  value={accountTag}
-                  placeholder={zh ? "如 alice / dev2，自动拼到文件名末尾" : "e.g. alice / dev2 (appended to filename)"}
-                  onChange={(e) => {
-                    setAccountTag(e.target.value);
+                <FieldHeader
+                  label={zh ? "密钥用途" : "Key Purpose"}
+                  tip={
+                    zh
+                      ? "按用途自动隔离：选择「SSH 主机 / VPS」生成的密钥会在密钥页标明主机用途，且新建 Git 账号时默认隐藏不干扰。"
+                      : "Keys created for SSH Hosts are labeled as server keys and hidden by default in Git profile dropdowns."
+                  }
+                />
+                <SegmentedControl<KeyPurpose>
+                  value={purpose}
+                  onChange={(next) => {
+                    setPurpose(next);
                     setFilenameTouched(false);
                   }}
+                  options={[
+                    { value: "git", label: zh ? "Git 平台账号" : "Git Platform" },
+                    { value: "ssh_host", label: zh ? "SSH 主机 / VPS" : "SSH Host / VPS" },
+                  ]}
                 />
-                {accountDroppedNonAscii && (
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    {zh
-                      ? "仅支持英文与数字自动拼接，可直接修改下方文件名"
-                      : "ASCII letters/numbers only — edit the filename directly below"}
-                  </p>
-                )}
               </div>
+
+              {purpose === "git" ? (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <FieldHeader label={t.keys.scene} />
+                      <Select
+                        value={scene}
+                        onChange={(e) => {
+                          setScene(e.target.value);
+                          setFilenameTouched(false);
+                        }}
+                      >
+                        <option value="personal">{t.keys.scenePersonal}</option>
+                        <option value="work">{t.keys.sceneWork}</option>
+                        <option value="client">{t.keys.sceneClient}</option>
+                        <option value="oss">{t.keys.sceneOss}</option>
+                      </Select>
+                    </div>
+
+                    <div>
+                      <FieldHeader label={t.keys.platformTag} tip={t.keys.namingNote} />
+                      <Select
+                        value={platformTag}
+                        onChange={(e) => {
+                          setPlatformTag(e.target.value);
+                          setFilenameTouched(false);
+                        }}
+                      >
+                        {PLATFORM_OPTIONS.map((p) => (
+                          <option key={p.value} value={p.value}>
+                            {p.value === "codeup" && !zh ? "Codeup" : p.label}
+                          </option>
+                        ))}
+                        <option value="">{t.keys.platformNone}</option>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <FieldHeader label={t.keys.accountTag} right={optionalLabel} />
+                    <Input
+                      className="font-mono"
+                      value={accountTag}
+                      placeholder={
+                        zh
+                          ? "如 alice / dev2，自动拼到文件名末尾"
+                          : "e.g. alice / dev2 (appended to filename)"
+                      }
+                      onChange={(e) => {
+                        setAccountTag(e.target.value);
+                        setFilenameTouched(false);
+                      }}
+                    />
+                    {accountDroppedNonAscii && (
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        {zh
+                          ? "仅支持英文与数字自动拼接，可直接修改下方文件名"
+                          : "ASCII letters/numbers only — edit the filename directly below"}
+                      </p>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <FieldHeader
+                    label={zh ? "服务器 / VPS 标识" : "Server / VPS Tag"}
+                    right={optionalLabel}
+                  />
+                  <Input
+                    className="font-mono"
+                    value={accountTag}
+                    placeholder={
+                      zh
+                        ? "如 dmit / prod-hk，自动生成 id_ed25519_dmit"
+                        : "e.g. dmit / prod-hk -> id_ed25519_dmit"
+                    }
+                    onChange={(e) => {
+                      setAccountTag(e.target.value);
+                      setFilenameTouched(false);
+                    }}
+                  />
+                  {accountDroppedNonAscii && (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      {zh
+                        ? "仅支持英文与数字自动拼接，可直接修改下方文件名"
+                        : "ASCII letters/numbers only — edit the filename directly below"}
+                    </p>
+                  )}
+                </div>
+              )}
             </>
           )}
 
