@@ -190,7 +190,7 @@ export function App() {
       case "keys":
         return (
           <KeysPage
-            onOpenGenerate={() => openNewKey()}
+            onOpenGenerate={(defaultPurpose) => openNewKey("", undefined, defaultPurpose)}
             onOpenRotate={openRotateKey}
             onCreateProfileFromKey={openCreateProfileFromKey}
           />

@@ -35,14 +35,28 @@ import {
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { KeyPurpose, PlatformKind, SshKeyMeta } from "@/types/models";
 
-const FILTER_AUTO_THRESHOLD = 5;
+const SEARCH_AUTO_THRESHOLD = 5;
+
+function classifyKeyTab(k: SshKeyMeta): {
+  isGit: boolean;
+  isSshHost: boolean;
+  isUnassigned: boolean;
+} {
+  const hasGit = k.referencedBy.length > 0;
+  const hasHost = k.hostReferences.length > 0;
+  const hasExt = k.externalHostReferences.length > 0;
+  const isGit = hasGit || (k.declaredPurpose === "git" && !hasHost);
+  const isSshHost = hasHost || k.declaredPurpose === "ssh_host" || (hasExt && !hasGit);
+  const isUnassigned = !isKeyReferencedAnywhere(k) && !k.declaredPurpose;
+  return { isGit, isSshHost, isUnassigned };
+}
 
 export function KeysPage({
   onOpenGenerate,
   onOpenRotate,
   onCreateProfileFromKey,
 }: {
-  onOpenGenerate: () => void;
+  onOpenGenerate: (defaultPurpose?: KeyPurpose) => void;
   onOpenRotate: (key: SshKeyMeta) => void;
   onCreateProfileFromKey: (key: SshKeyMeta) => void;
 }) {
@@ -62,46 +76,50 @@ export function KeysPage({
   const consumePendingFocusKey = useAppStore((s) => s.consumePendingFocusKey);
 
   const [highlightKeyId, setHighlightKeyId] = useState<string | null>(null);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "git" | "ssh_host" | "unused" | "unsafe">("all");
+  const [activeTab, setActiveTab] = useState<"all" | "git" | "ssh_host" | "unused" | "unsafe">("all");
   const [updatingPurposeId, setUpdatingPurposeId] = useState<string | null>(null);
 
-  const unsafeCount = useMemo(
-    () => keys.filter((k) => k.hasPrivateKey && !k.permissionOk).length,
-    [keys],
-  );
+  const tabCounts = useMemo(() => {
+    let git = 0;
+    let sshHost = 0;
+    let unused = 0;
+    let unsafe = 0;
+    for (const k of keys) {
+      const c = classifyKeyTab(k);
+      if (c.isGit) git++;
+      if (c.isSshHost) sshHost++;
+      if (c.isUnassigned) unused++;
+      if (k.hasPrivateKey && !k.permissionOk) unsafe++;
+    }
+    return { git, sshHost, unused, unsafe };
+  }, [keys]);
 
   useEffect(() => {
-    if (statusFilter === "unsafe" && unsafeCount === 0) {
-      setStatusFilter("all");
+    if (activeTab === "unsafe" && tabCounts.unsafe === 0) {
+      setActiveTab("all");
+    } else if (activeTab === "unused" && tabCounts.unused === 0) {
+      setActiveTab("all");
     }
-  }, [statusFilter, unsafeCount]);
+  }, [activeTab, tabCounts.unsafe, tabCounts.unused]);
 
   const resetFilters = () => {
     setSearchQuery("");
-    setStatusFilter("all");
+    setActiveTab("all");
   };
 
-  const hasActiveFilter = Boolean(searchQuery.trim() || statusFilter !== "all");
-  const autoShowFilter = keys.length >= FILTER_AUTO_THRESHOLD;
-  const showFilterBar = keys.length > 0 && (autoShowFilter || filterOpen || hasActiveFilter);
+  const autoShowSearch = keys.length >= SEARCH_AUTO_THRESHOLD;
+  const showSearchInput = keys.length > 0 && (autoShowSearch || searchOpen || Boolean(searchQuery.trim()));
 
   const filteredKeys = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return keys.filter((k) => {
-      const hasGit = k.referencedBy.length > 0;
-      const hasHost = k.hostReferences.length > 0;
-      const hasExt = k.externalHostReferences.length > 0;
-      const isGitTagged = hasGit || (k.declaredPurpose === "git" && !hasHost);
-      const isHostTagged =
-        hasHost || k.declaredPurpose === "ssh_host" || (hasExt && !hasGit);
-      const isUnassigned = !isKeyReferencedAnywhere(k) && !k.declaredPurpose;
-
-      if (statusFilter === "git" && !isGitTagged) return false;
-      if (statusFilter === "ssh_host" && !isHostTagged) return false;
-      if (statusFilter === "unused" && !isUnassigned) return false;
-      if (statusFilter === "unsafe" && !(k.hasPrivateKey && !k.permissionOk)) return false;
+      const c = classifyKeyTab(k);
+      if (activeTab === "git" && !c.isGit) return false;
+      if (activeTab === "ssh_host" && !c.isSshHost) return false;
+      if (activeTab === "unused" && !c.isUnassigned) return false;
+      if (activeTab === "unsafe" && !(k.hasPrivateKey && !k.permissionOk)) return false;
       if (!q) return true;
       const hay = [
         k.filename,
@@ -117,7 +135,43 @@ export function KeysPage({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [keys, searchQuery, statusFilter]);
+  }, [keys, searchQuery, activeTab]);
+
+  // Partition into visual sections when viewing the "All" tab with multiple categories present
+  const groupedAllSections = useMemo(() => {
+    if (activeTab !== "all") return null;
+    const gitKeys: SshKeyMeta[] = [];
+    const sshHostKeys: SshKeyMeta[] = [];
+    const unassignedKeys: SshKeyMeta[] = [];
+    for (const k of filteredKeys) {
+      const c = classifyKeyTab(k);
+      if (c.isGit) {
+        gitKeys.push(k);
+      } else if (c.isSshHost) {
+        sshHostKeys.push(k);
+      } else {
+        unassignedKeys.push(k);
+      }
+    }
+    const sections = [
+      {
+        id: "git",
+        title: zh ? "Git 平台密钥" : "Git Platform Keys",
+        items: gitKeys,
+      },
+      {
+        id: "ssh_host",
+        title: zh ? "SSH 主机密钥" : "SSH Host Keys",
+        items: sshHostKeys,
+      },
+      {
+        id: "unassigned",
+        title: zh ? "未分类密钥" : "Unassigned Keys",
+        items: unassignedKeys,
+      },
+    ].filter((s) => s.items.length > 0);
+    return sections.length > 1 ? sections : null;
+  }, [activeTab, filteredKeys, zh]);
 
   const inferHostAliasFromKey = (k: SshKeyMeta): string => {
     const cleaned = k.filename
@@ -142,7 +196,7 @@ export function KeysPage({
     const targetId = consumePendingFocusKey();
     if (!targetId) return;
     setSearchQuery("");
-    setStatusFilter("all");
+    setActiveTab("all");
     setExpanded((prev) => ({ ...prev, [targetId]: true }));
     setHighlightKeyId(targetId);
     const raf = window.requestAnimationFrame(() => {
@@ -269,18 +323,18 @@ export function KeysPage({
             <ShieldCheck className="h-3.5 w-3.5" />
             {t.keys.privateZeroNotice}
           </Badge>
-          {keys.length > 0 && !autoShowFilter && (
+          {keys.length > 0 && !autoShowSearch && (
             <Button
-              variant={showFilterBar ? "secondary" : "outline"}
+              variant={showSearchInput ? "secondary" : "outline"}
               size="icon"
-              aria-label={zh ? "搜索与筛选密钥" : "Search & filter keys"}
-              title={zh ? "搜索与筛选密钥" : "Search & filter keys"}
+              aria-label={zh ? "搜索密钥" : "Search keys"}
+              title={zh ? "搜索密钥" : "Search keys"}
               onClick={() => {
-                if (showFilterBar) {
-                  setFilterOpen(false);
-                  resetFilters();
+                if (showSearchInput) {
+                  setSearchOpen(false);
+                  setSearchQuery("");
                 } else {
-                  setFilterOpen(true);
+                  setSearchOpen(true);
                 }
               }}
             >
@@ -290,64 +344,81 @@ export function KeysPage({
           <Button
             disabled={isReadOnly}
             title={isReadOnly ? readOnlyTip : undefined}
-            onClick={onOpenGenerate}
+            onClick={() => onOpenGenerate(activeTab === "ssh_host" ? "ssh_host" : "git")}
           >
             <Plus className="h-3.5 w-3.5" />
-            {t.keys.generateBtn}
+            {activeTab === "ssh_host"
+              ? zh
+                ? "新建主机密钥"
+                : "New Host Key"
+              : t.keys.generateBtn}
           </Button>
         </div>
       </div>
 
-      {showFilterBar && (
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-            <Input
-              autoFocus={filterOpen && !autoShowFilter}
-              className="pl-8 pr-7 text-[12px]"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && searchQuery) {
-                  e.stopPropagation();
-                  setSearchQuery("");
-                }
-              }}
-              placeholder={
-                zh
-                  ? "搜索文件名、邮箱备注、平台、关联账号或 SSH 主机..."
-                  : "Search filename, comment, platform, profile, or SSH host..."
-              }
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label={zh ? "清空搜索" : "Clear search"}
-                onClick={() => setSearchQuery("")}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground/70 hover:bg-muted hover:text-foreground cursor-pointer"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
-          </div>
+      {/* Persistent purpose tabs + optional search input */}
+      {keys.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <SegmentedControl<"all" | "git" | "ssh_host" | "unused" | "unsafe">
             size="sm"
-            value={statusFilter}
-            onChange={setStatusFilter}
+            value={activeTab}
+            onChange={setActiveTab}
             options={[
-              { value: "all", label: t.common.all },
-              { value: "git", label: "Git" },
-              { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host" },
-              { value: "unused", label: zh ? "未关联" : "Unused" },
-              ...(unsafeCount > 0
-                ? [{ value: "unsafe" as const, label: zh ? "权限异常" : "Unsafe", badge: unsafeCount }]
+              { value: "all", label: t.common.all, badge: keys.length },
+              { value: "git", label: "Git", badge: tabCounts.git },
+              { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host", badge: tabCounts.sshHost },
+              ...(tabCounts.unused > 0
+                ? [
+                    {
+                      value: "unused" as const,
+                      label: zh ? "未分类" : "Unassigned",
+                      badge: tabCounts.unused,
+                    },
+                  ]
+                : []),
+              ...(tabCounts.unsafe > 0
+                ? [
+                    {
+                      value: "unsafe" as const,
+                      label: zh ? "权限异常" : "Unsafe",
+                      badge: tabCounts.unsafe,
+                    },
+                  ]
                 : []),
             ]}
           />
-          {hasActiveFilter && (
-            <Button variant="ghost" size="xs" onClick={resetFilters}>
-              {zh ? "重置" : "Reset"}
-            </Button>
+
+          {showSearchInput && (
+            <div className="relative min-w-[200px] flex-1 max-w-sm">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <Input
+                autoFocus={searchOpen && !autoShowSearch}
+                className="pl-8 pr-7 text-[12px]"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && searchQuery) {
+                    e.stopPropagation();
+                    setSearchQuery("");
+                  }
+                }}
+                placeholder={
+                  zh
+                    ? "搜索文件名、备注、平台、账号或 SSH 主机..."
+                    : "Search filename, comment, platform, profile, or host..."
+                }
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={zh ? "清空搜索" : "Clear search"}
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground/70 hover:bg-muted hover:text-foreground cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -363,7 +434,7 @@ export function KeysPage({
             className="mt-5"
             disabled={isReadOnly}
             title={isReadOnly ? readOnlyTip : undefined}
-            onClick={onOpenGenerate}
+            onClick={() => onOpenGenerate("git")}
           >
             <Plus className="h-3.5 w-3.5" />
             {t.keys.generateBtn}
@@ -372,15 +443,52 @@ export function KeysPage({
       ) : filteredKeys.length === 0 ? (
         <Card className="px-6 py-12 text-center">
           <p className="text-[13px] text-muted-foreground">
-            {zh ? "没有匹配的 SSH 密钥" : "No matching SSH keys"}
+            {activeTab === "ssh_host" && !searchQuery.trim()
+              ? zh
+                ? "还没有 SSH 主机密钥"
+                : "No SSH host keys yet"
+              : activeTab === "git" && !searchQuery.trim()
+                ? zh
+                  ? "还没有 Git 平台密钥"
+                  : "No Git platform keys yet"
+                : zh
+                  ? "没有匹配的 SSH 密钥"
+                  : "No matching SSH keys"}
           </p>
-          <Button variant="outline" size="xs" className="mt-3" onClick={resetFilters}>
-            {zh ? "清除筛选" : "Clear filters"}
-          </Button>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            {(activeTab === "ssh_host" || activeTab === "git") && !searchQuery.trim() && (
+              <Button
+                size="xs"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyTip : undefined}
+                onClick={() => onOpenGenerate(activeTab === "ssh_host" ? "ssh_host" : "git")}
+              >
+                <Plus className="h-3 w-3" />
+                {activeTab === "ssh_host"
+                  ? zh
+                    ? "新建主机密钥"
+                    : "New Host Key"
+                  : zh
+                    ? "新建 Git 密钥"
+                    : "New Git Key"}
+              </Button>
+            )}
+            {(searchQuery.trim() || activeTab !== "all") && (
+              <Button variant="outline" size="xs" onClick={resetFilters}>
+                {searchQuery.trim()
+                  ? zh
+                    ? "清除筛选"
+                    : "Clear filters"
+                  : zh
+                    ? "查看全部密钥"
+                    : "View all keys"}
+              </Button>
+            )}
+          </div>
         </Card>
       ) : (
-        <div className="space-y-3">
-          {filteredKeys.map((k) => {
+        (() => {
+          const renderKeyCard = (k: SshKeyMeta) => {
             const isOpen = Boolean(expanded[k.id]);
             const hasGitRefs = k.referencedBy.length > 0;
             const hasHostRefs = k.hostReferences.length > 0;
@@ -897,8 +1005,30 @@ export function KeysPage({
                 )}
               </Card>
             );
-          })}
-        </div>
+          };
+
+          if (groupedAllSections) {
+            return (
+              <div className="space-y-5">
+                {groupedAllSections.map((section) => (
+                  <section key={section.id} className="space-y-2.5">
+                    <div className="flex items-center gap-2 px-0.5">
+                      <h2 className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
+                        {section.title}
+                      </h2>
+                      <span className="rounded-full bg-muted px-1.5 py-[1px] font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                        {section.items.length}
+                      </span>
+                    </div>
+                    <div className="space-y-3">{section.items.map(renderKeyCard)}</div>
+                  </section>
+                ))}
+              </div>
+            );
+          }
+
+          return <div className="space-y-3">{filteredKeys.map(renderKeyCard)}</div>;
+        })()
       )}
 
       {/* Custom Platform SSH Settings URL Modal (replaces unsupported WKWebView window.prompt) */}
