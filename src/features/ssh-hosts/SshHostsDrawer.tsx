@@ -228,9 +228,7 @@ export function SshHostsDrawer({
     const existingAliases = new Set(hosts.map((h) => h.alias.trim().toLowerCase()));
     return externalHosts.filter((eh) => {
       if (eh.inManagedBlock || eh.category !== "non_git_host") return false;
-      const primary = eh.patterns.find(
-        (p) => p !== "*" && !p.startsWith("!") && !p.includes("*") && !p.includes("?"),
-      );
+      const primary = eh.patterns.find((p) => isSafeAliasFormat(p));
       if (!primary) return false;
       if (existingAliases.has(primary.toLowerCase())) return false;
       return true;
@@ -475,10 +473,7 @@ export function SshHostsDrawer({
 
   const handleImportExternalHost = async (eh: DiscoveredSshHost) => {
     if (actionBlocked) return;
-    const primaryAlias =
-      eh.patterns.find(
-        (p) => p !== "*" && !p.startsWith("!") && !p.includes("*") && !p.includes("?"),
-      ) ?? "";
+    const primaryAlias = eh.patterns.find((p) => isSafeAliasFormat(p)) ?? "";
     if (!primaryAlias) return;
     const keyPath = eh.identityFiles[0] ?? "";
     const matched = keys.find(
@@ -675,10 +670,7 @@ export function SshHostsDrawer({
                 <div className="space-y-1.5">
                   {importableExternalHosts.map((eh) => {
                     const primary =
-                      eh.patterns.find(
-                        (p) =>
-                          p !== "*" && !p.startsWith("!") && !p.includes("*") && !p.includes("?"),
-                      ) ?? eh.patterns[0];
+                      eh.patterns.find((p) => isSafeAliasFormat(p)) ?? eh.patterns[0];
                     return (
                       <div
                         key={eh.id}

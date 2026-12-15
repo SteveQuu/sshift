@@ -836,14 +836,32 @@ export function KeyGenerateDrawer({
         <div className="space-y-3.5">
           <div>
             <FieldHeader
-              label={t.keys.comment}
-              tip={t.keys.commentHint}
+              label={
+                purpose === "ssh_host"
+                  ? zh
+                    ? "公钥备注（-C）"
+                    : "Public Key Comment (-C)"
+                  : t.keys.comment
+              }
+              tip={
+                purpose === "ssh_host"
+                  ? zh
+                    ? "仅写在 .pub 末尾方便辨认（如设备或服务器名），不参与加密也不影响登录认证，可留空。"
+                    : "Appended to the end of .pub for human identification only; does not affect authentication and can be left blank."
+                  : t.keys.commentHint
+              }
               right={optionalLabel}
             />
             <Input
               className="font-mono"
               value={comment}
-              placeholder="alice@example.com"
+              placeholder={
+                purpose === "ssh_host"
+                  ? zh
+                    ? "如 macbook-dmit（可留空）"
+                    : "e.g. macbook-dmit (optional)"
+                  : "alice@example.com"
+              }
               onChange={(e) => setComment(e.target.value)}
             />
           </div>
@@ -851,13 +869,27 @@ export function KeyGenerateDrawer({
           <div>
             <FieldHeader
               label={t.keys.passphraseInput}
-              tip={t.keys.passphraseHint}
+              tip={
+                purpose === "ssh_host"
+                  ? zh
+                    ? "不是服务器登录密码。留空则免密登录；设置后可防止本地私钥文件被盗用。"
+                    : "Not your server login password. Leave blank for passwordless login, or set one to lock the local key file."
+                  : t.keys.passphraseHint
+              }
               right={optionalLabel}
             />
             <Input
               type="password"
               value={passphrase}
-              placeholder={zh ? "留空则免密推送" : "Leave blank for no passphrase"}
+              placeholder={
+                purpose === "ssh_host"
+                  ? zh
+                    ? "留空则免密登录"
+                    : "Leave blank for no passphrase"
+                  : zh
+                    ? "留空则免密推送"
+                    : "Leave blank for no passphrase"
+              }
               onChange={(e) => setPassphrase(e.target.value)}
             />
           </div>

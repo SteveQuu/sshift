@@ -97,6 +97,7 @@ export function DashboardPage({
   const scanResult = useAppStore((s) => s.scanResult);
   const setPage = useAppStore((s) => s.setPage);
   const navigateToConfigTab = useAppStore((s) => s.navigateToConfigTab);
+  const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
   const navigateToKey = useAppStore((s) => s.navigateToKey);
   const setShowWizard = useAppStore((s) => s.setShowWizard);
@@ -184,6 +185,16 @@ export function DashboardPage({
         };
       }
       return { onClick: () => setPage("profiles"), label: zh ? "前往账号" : "Profiles" };
+    }
+    if (
+      issue.endpointId &&
+      (draft.sshHosts ?? []).some((h) => h.id === issue.endpointId)
+    ) {
+      const targetHostId = issue.endpointId;
+      return {
+        onClick: () => openSshHostsDrawer({ focusHostId: targetHostId }),
+        label: zh ? "查看主机" : "View Host",
+      };
     }
     if (issue.code === "HOST_CONFLICT_EXTERNAL") {
       return {

@@ -664,11 +664,14 @@ pub fn scan_ssh_keys(
                 }
             }
             let _ = parts.next();
-            if comment.is_empty() || comment == "no comment" {
+            if comment.is_empty() || comment.eq_ignore_ascii_case("no comment") {
                 if let Some(c) = parts.next() {
                     comment = c.trim().to_string();
                 }
             }
+        }
+        if comment.eq_ignore_ascii_case("no comment") {
+            comment.clear();
         }
 
         // Skip unrecognized non-key files that have neither a valid `.pub` nor fingerprint

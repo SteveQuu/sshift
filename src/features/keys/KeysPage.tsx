@@ -28,6 +28,7 @@ import {
   cn,
   copyToClipboard,
   isKeyReferencedAnywhere,
+  isSshHostPreferredKey,
   openExternalUrl,
   parseBackendError,
 } from "@/lib/utils";
@@ -386,11 +387,17 @@ export function KeysPage({
             const hasExternalRefs = k.externalHostReferences.length > 0;
             const inManagedUse = hasGitRefs || hasHostRefs;
             const anyUse = inManagedUse || hasExternalRefs;
+            const isSshHostKey = isSshHostPreferredKey(k);
             const gitPlatforms: PlatformKind[] = Array.from(
               new Set(k.referencedBy.map((r) => r.platform ?? "custom")),
             );
-            const preferHostAction =
-              !inManagedUse && (k.declaredPurpose === "ssh_host" || hasExternalRefs);
+            const preferHostAction = !inManagedUse && isSshHostKey;
+            const firstLinkedHost = hasHostRefs
+              ? (draft.sshHosts ?? []).find((h) => h.id === k.hostReferences[0].hostId) ?? null
+              : null;
+            const sshCopyIdCmd = firstLinkedHost
+              ? `ssh-copy-id -i ~/.ssh/${k.filename}.pub${firstLinkedHost.port && firstLinkedHost.port !== 22 ? ` -p ${firstLinkedHost.port}` : ""} ${firstLinkedHost.user || "root"}@${firstLinkedHost.hostname}`
+              : `ssh-copy-id -i ~/.ssh/${k.filename}.pub root@<server-ip>`;
             return (
               <Card
                 key={k.id}
@@ -623,7 +630,7 @@ export function KeysPage({
 
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11.5px] text-muted-foreground">
                         <span className="font-mono break-all">{k.displayPath}</span>
-                        {k.comment && (
+                        {k.comment && k.comment.trim().toLowerCase() !== "no comment" && (
                           <span className="font-mono text-foreground/80 break-all">{k.comment}</span>
                         )}
                       </div>
@@ -757,7 +764,7 @@ export function KeysPage({
                       )}
                     </div>
 
-                    {/* Key purpose classification & quick bind actions */}
+                    {/* Key purpose classification & contextual bind action */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[11px] text-muted-foreground">
@@ -784,65 +791,92 @@ export function KeysPage({
                       </div>
                       {k.hasPrivateKey && !isReadOnly && (
                         <div className="flex items-center gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() =>
-                              openSshHostsDrawer({
-                                createWithKey: {
-                                  keyId: k.id,
-                                  keyPath: k.displayPath,
-                                  suggestedName: inferHostAliasFromKey(k),
-                                },
-                              })
-                            }
-                          >
-                            <Server className="h-3 w-3" />
-                            {zh ? "新建 SSH 主机" : "New SSH Host"}
-                          </Button>
-                          {!hasGitRefs && (
+                          {((isSshHostKey && inManagedUse) ||
+                            (!isSshHostKey && !hasGitRefs && k.declaredPurpose !== "git")) && (
                             <Button
                               variant="outline"
                               size="xs"
-                              onClick={() => onCreateProfileFromKey(k)}
+                              onClick={() =>
+                                openSshHostsDrawer({
+                                  createWithKey: {
+                                    keyId: k.id,
+                                    keyPath: k.displayPath,
+                                    suggestedName: inferHostAliasFromKey(k),
+                                  },
+                                })
+                              }
                             >
-                              <UserPlus className="h-3 w-3" />
-                              {zh ? "关联 Git 账号" : "Link Git Profile"}
+                              <Server className="h-3 w-3" />
+                              {isSshHostKey
+                                ? zh
+                                  ? "绑定更多主机"
+                                  : "Link Another Host"
+                                : zh
+                                  ? "绑定为 SSH 主机"
+                                  : "Link as SSH Host"}
                             </Button>
                           )}
                         </div>
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-muted-foreground mr-1">
-                        {t.keys.openPlatform}:
-                      </span>
-                      {(["github", "gitlab", "gitee", "bitbucket"] as const).map((pk) => (
+                    {isSshHostKey ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-border/75 bg-card/70 px-3 py-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          {zh
+                            ? "部署到服务器：将上方公钥粘进云厂商控制台（如 VPS 创建页），或写入目标机 ~/.ssh/authorized_keys"
+                            : "Deploy to server: paste the public key into your cloud provider panel or append it to ~/.ssh/authorized_keys"}
+                        </span>
+                        {k.publicKeyText && (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={async () => {
+                              const ok = await copyToClipboard(sshCopyIdCmd);
+                              if (ok) {
+                                addToast(
+                                  "success",
+                                  zh ? `已复制：${sshCopyIdCmd}` : `Copied: ${sshCopyIdCmd}`,
+                                );
+                              }
+                            }}
+                          >
+                            <Terminal className="h-3 w-3" />
+                            {zh ? "复制 ssh-copy-id 命令" : "Copy ssh-copy-id"}
+                          </Button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-muted-foreground mr-1">
+                          {t.keys.openPlatform}:
+                        </span>
+                        {(["github", "gitlab", "gitee", "bitbucket"] as const).map((pk) => (
+                          <Button
+                            key={pk}
+                            variant="outline"
+                            size="xs"
+                            onClick={() => void handleOpenPlatformUrl(PLATFORM_PRESETS[pk].keySettingsUrl)}
+                          >
+                            <PlatformIcon platform={pk} className="h-3 w-3 opacity-80" />
+                            {PLATFORM_PRESETS[pk].label}
+                            <ExternalLink className="h-2.5 w-2.5 opacity-55" />
+                          </Button>
+                        ))}
                         <Button
-                          key={pk}
-                          variant="outline"
+                          variant="ghost"
                           size="xs"
-                          onClick={() => void handleOpenPlatformUrl(PLATFORM_PRESETS[pk].keySettingsUrl)}
+                          onClick={() => {
+                            setCustomUrlInput("https://");
+                            setCustomUrlError(null);
+                            setCustomUrlOpen(true);
+                          }}
                         >
-                          <PlatformIcon platform={pk} className="h-3 w-3 opacity-80" />
-                          {PLATFORM_PRESETS[pk].label}
-                          <ExternalLink className="h-2.5 w-2.5 opacity-55" />
+                          {zh ? "自定义地址" : "Custom URL"}
+                          <ExternalLink className="h-2.5 w-2.5 opacity-60" />
                         </Button>
-                      ))}
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => {
-                          setCustomUrlInput("https://");
-                          setCustomUrlError(null);
-                          setCustomUrlOpen(true);
-                        }}
-                      >
-                        {zh ? "自定义地址" : "Custom URL"}
-                        <ExternalLink className="h-2.5 w-2.5 opacity-60" />
-                      </Button>
-                    </div>
+                      </div>
+                    )}
 
                     <div className="text-[11px] text-muted-foreground">
                       {t.keys.permission}
