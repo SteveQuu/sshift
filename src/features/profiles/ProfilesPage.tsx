@@ -7,6 +7,7 @@ import {
   KeyRound,
   LayoutGrid,
   List,
+  PanelLeft,
   Pencil,
   Plus,
   Search,
@@ -17,6 +18,7 @@ import {
 import { AliasChipList } from "@/components/OverflowList";
 import { PlatformBadge } from "@/components/PlatformIcon";
 import { Badge, Button, Card, Input, SegmentedControl, Select, Switch } from "@/components/ui";
+import { ProfileWorkbench } from "@/features/profiles/ProfileWorkbench";
 import {
   PLATFORM_PRESETS,
   cn,
@@ -86,13 +88,31 @@ export function ProfilesPage({
   const pendingFocusProfileId = useAppStore((s) => s.pendingFocusProfileId);
   const consumePendingFocusProfile = useAppStore((s) => s.consumePendingFocusProfile);
 
-  const [view, setView] = useState<"card" | "table">("card");
+  const [view, setView] = useState<"workbench" | "card" | "table">("workbench");
+  const [isWideScreen, setIsWideScreen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1040 : true,
+  );
+  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(
+    () => draft.profiles[0]?.id ?? null,
+  );
   const [expandedEndpoints, setExpandedEndpoints] = useState<Record<string, boolean>>({});
   const [highlightProfileId, setHighlightProfileId] = useState<string | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [platformFilter, setPlatformFilter] = useState<"all" | PlatformKind>("all");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1040px)");
+    const sync = () => setIsWideScreen(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  const effectiveView: "workbench" | "card" | "table" =
+    view === "workbench" && !isWideScreen ? "card" : view;
 
   const resetFilters = () => {
     setSearchQuery("");
@@ -151,6 +171,7 @@ export function ProfilesPage({
     setSearchQuery("");
     setStatusFilter("all");
     setPlatformFilter("all");
+    setSelectedProfileId(targetId);
     setHighlightProfileId(targetId);
     const raf = window.requestAnimationFrame(() => {
       document
@@ -311,16 +332,24 @@ export function ProfilesPage({
           <p className="mt-0.5 text-[12.5px] text-muted-foreground">{t.profiles.subtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <SegmentedControl<"card" | "table">
+          <SegmentedControl<"workbench" | "card" | "table">
             size="sm"
-            value={view}
+            value={effectiveView}
             onChange={setView}
-            options={[
-              { value: "card", label: t.profiles.cardView, icon: LayoutGrid },
-              { value: "table", label: t.profiles.tableView, icon: List },
-            ]}
+            options={
+              isWideScreen
+                ? [
+                    { value: "workbench", label: zh ? "工作台" : "Split", icon: PanelLeft },
+                    { value: "card", label: t.profiles.cardView, icon: LayoutGrid },
+                    { value: "table", label: t.profiles.tableView, icon: List },
+                  ]
+                : [
+                    { value: "card", label: t.profiles.cardView, icon: LayoutGrid },
+                    { value: "table", label: t.profiles.tableView, icon: List },
+                  ]
+            }
           />
-          {draft.profiles.length > 0 && !autoShowFilter && (
+          {effectiveView !== "workbench" && draft.profiles.length > 0 && !autoShowFilter && (
             <Button
               variant={showFilterBar ? "secondary" : "outline"}
               size="icon"
@@ -412,7 +441,7 @@ export function ProfilesPage({
         </div>
       )}
 
-      {showFilterBar && (
+      {effectiveView !== "workbench" && showFilterBar && (
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-[200px] flex-1">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
@@ -495,6 +524,32 @@ export function ProfilesPage({
             {t.profiles.newProfile}
           </Button>
         </Card>
+      ) : effectiveView === "workbench" ? (
+        <ProfileWorkbench
+          allProfilesCount={draft.profiles.length}
+          filteredProfiles={filteredProfiles}
+          selectedId={selectedProfileId}
+          onSelect={setSelectedProfileId}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter}
+          onStatusFilterChange={setStatusFilter}
+          platformFilter={platformFilter}
+          onPlatformFilterChange={setPlatformFilter}
+          availablePlatforms={availablePlatforms}
+          hasActiveFilter={hasActiveFilter}
+          onResetFilters={resetFilters}
+          isEndpointCommitted={isEndpointCommitted}
+          findPubKeyForProfile={findPubKeyForProfile}
+          mutateDisabled={mutateDisabled}
+          mutateTip={mutateTip}
+          uncommittedTestTip={uncommittedTestTip}
+          onEditProfile={onEditProfile}
+          onDeleteProfile={(p) => void deleteProfile(p)}
+          onToggleEnabled={(p, enabled) => void toggleEnabled(p, enabled)}
+          onRunProfileTest={runProfileTest}
+          onCopyPub={(p) => void copyPubForProfile(p)}
+        />
       ) : filteredProfiles.length === 0 ? (
         <Card className="px-6 py-12 text-center">
           <p className="text-[13px] text-muted-foreground">
@@ -504,7 +559,7 @@ export function ProfilesPage({
             {zh ? "清除筛选" : "Clear filters"}
           </Button>
         </Card>
-      ) : view === "card" ? (
+      ) : effectiveView === "card" ? (
         <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
           {filteredProfiles.map((p) => {
             const pRules = compiledRules.filter((r) => r.profileId === p.id && r.enabled);
