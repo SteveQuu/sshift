@@ -19,9 +19,9 @@ use crate::infra::perm_fixer::{
     check_key_permission, check_ssh_dir_permission, fix_key_permission, fix_ssh_dir_permission,
 };
 use crate::models::{
-    EnvironmentHealth, GenerateKeyRequest, InstalledTerminal, KeyAlgorithm, KeyHostReference,
-    KeyPurpose, KeyReference, ManagedConfig, PlatformKind, RegeneratePublicKeyResult, SshKeyMeta,
-    SshResolvedConfig, SshTestResult, ToolPaths,
+    EnvironmentHealth, GenerateKeyRequest, ImportKeyRequest, ImportKeyResult, InstalledTerminal,
+    KeyAlgorithm, KeyHostReference, KeyPurpose, KeyReference, ManagedConfig, PlatformKind,
+    RegeneratePublicKeyResult, SshKeyMeta, SshResolvedConfig, SshTestResult, ToolPaths,
 };
 
 #[cfg(target_os = "windows")]
@@ -1181,6 +1181,214 @@ pub fn regenerate_ssh_public_key(
     })
 }
 
+fn find_valid_sibling_pub(src_path: &Path) -> Option<String> {
+    let mut candidates = vec![PathBuf::from(format!("{}.pub", src_path.display()))];
+    if let Some(ext) = src_path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key") {
+            let alt = src_path.with_extension("pub");
+            if alt != candidates[0] {
+                candidates.push(alt);
+            }
+        }
+    }
+    for cand in candidates {
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 65_536 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&cand) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || contains_private_key_header(trimmed) {
+            continue;
+        }
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if first_tok.starts_with("ssh-")
+            || first_tok.starts_with("ecdsa-")
+            || first_tok.starts_with("sk-")
+        {
+            return Some(format!("{trimmed}\n"));
+        }
+    }
+    None
+}
+
+/// Safely import an existing external SSH private key (`.pem`, `.key`, or extensionless OpenSSH key)
+/// by copying it into `~/.ssh/<filename>` with `0600` permissions, never reading private key bytes
+/// into Rust Strings and never deleting or modifying the source file.
+pub fn import_ssh_key(
+    paths: &PathContext,
+    config: &ManagedConfig,
+    tool_paths: &ToolPaths,
+    req: &ImportKeyRequest,
+) -> AppResult<ImportKeyResult> {
+    let filename = validate_safe_key_filename(&req.filename)?;
+    let trimmed_src = req.source_path.trim();
+    if trimmed_src.is_empty() || contains_control_chars(trimmed_src) {
+        return Err(AppError::Validation(
+            "Please select a valid private key file path".to_string(),
+        ));
+    }
+
+    let src_path = expand_tilde(trimmed_src, &paths.home_dir);
+    let src_name = src_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let src_lower = src_name.to_lowercase();
+    if src_lower.ends_with(".ppk") {
+        return Err(AppError::Validation(
+            "PuTTY .ppk files are not directly supported by OpenSSH. Please convert it to OpenSSH format (e.g. via PuTTYgen) first.".to_string(),
+        ));
+    }
+    if src_lower.ends_with(".pub") {
+        return Err(AppError::Validation(
+            "Selected file is a .pub public key. Please choose the corresponding private key file instead.".to_string(),
+        ));
+    }
+    if src_lower.ends_with(".zip")
+        || src_lower.ends_with(".tar")
+        || src_lower.ends_with(".gz")
+        || src_lower.ends_with(".7z")
+        || src_lower.ends_with(".rar")
+    {
+        return Err(AppError::Validation(
+            "Compressed archives are not supported directly. Extract the private key file first, then import it.".to_string(),
+        ));
+    }
+
+    let src_meta = match fs::symlink_metadata(&src_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound(trimmed_src.to_string()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+        return Err(AppError::Validation(
+            "Refusing to import a symlink or non-regular file".to_string(),
+        ));
+    }
+    if src_meta.len() == 0 || src_meta.len() > 131_072 {
+        return Err(AppError::Validation(
+            "File size does not look like a valid SSH private key".to_string(),
+        ));
+    }
+
+    // Validate genuine SSH private key format via native `ssh-keygen -y` (zero private key bytes read in Rust)
+    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
+    let probe_out = std_cmd(&keygen_bin)
+        .args(["-y", "-P", "", "-f"])
+        .arg(&src_path)
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::null())
+        .output()?;
+    if !probe_out.status.success() {
+        let stderr = String::from_utf8_lossy(&probe_out.stderr);
+        if !looks_like_passphrase_error(&stderr) {
+            return Err(AppError::Validation(
+                "Selected file is not a valid OpenSSH or PEM private key".to_string(),
+            ));
+        }
+    }
+
+    fix_ssh_dir_permission(&paths.ssh_dir)?;
+    let target_priv = paths.ssh_dir.join(&filename);
+    let target_pub = paths.ssh_dir.join(format!("{filename}.pub"));
+
+    // Reject name collisions (including case-insensitive matches on macOS/Windows and dangling symlinks)
+    if fs::symlink_metadata(&target_priv).is_ok() || fs::symlink_metadata(&target_pub).is_ok() {
+        return Err(AppError::Validation(format!(
+            "A key named '{filename}' already exists in ~/.ssh/"
+        )));
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Ok(entries) = fs::read_dir(&paths.ssh_dir) {
+        let pub_lower = format!("{filename}.pub").to_lowercase();
+        for entry in entries.flatten() {
+            let existing = entry.file_name().to_string_lossy().to_lowercase();
+            if existing == filename.to_lowercase() || existing == pub_lower {
+                return Err(AppError::Validation(format!(
+                    "A key named '{filename}' already exists in ~/.ssh/"
+                )));
+            }
+        }
+    }
+
+    // Copy private key atomically into `~/.ssh/` with `0600` permissions from creation
+    let tmp_priv = paths
+        .ssh_dir
+        .join(format!(".sshift-import-{}", uuid::Uuid::new_v4()));
+    let copy_res = (|| -> AppResult<()> {
+        let mut src_file = fs::File::open(&src_path)?;
+        let mut dst_opts = fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600);
+        }
+        let mut dst_file = dst_opts.open(&tmp_priv)?;
+        std::io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()?;
+        drop(dst_file);
+        fs::rename(&tmp_priv, &target_priv)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp_priv);
+        return Err(e);
+    }
+
+    if let Err(e) = fix_key_permission(&paths.ssh_dir, &target_priv) {
+        let _ = fs::remove_file(&target_priv);
+        return Err(e);
+    }
+
+    let mut copied_sibling_pub = false;
+    let mut generated_pub = false;
+    let mut needs_passphrase_for_pub = false;
+
+    if let Some(sibling_pub_content) = find_valid_sibling_pub(&src_path) {
+        if atomic_write(&target_pub, &sibling_pub_content, false).is_ok() {
+            copied_sibling_pub = true;
+        }
+    } else {
+        match regenerate_ssh_public_key(
+            paths,
+            config,
+            tool_paths,
+            &filename,
+            req.passphrase.as_deref(),
+            None,
+        ) {
+            Ok(_) => generated_pub = true,
+            Err(AppError::PassphraseRequired) => needs_passphrase_for_pub = true,
+            Err(_) => {}
+        }
+    }
+
+    let keys = scan_ssh_keys(paths, config, tool_paths)?;
+    let key = keys
+        .iter()
+        .find(|k| k.filename == filename)
+        .cloned()
+        .ok_or_else(|| AppError::Other("Key imported but failed to re-scan metadata".to_string()))?;
+
+    Ok(ImportKeyResult {
+        key,
+        keys,
+        copied_sibling_pub,
+        generated_pub,
+        needs_passphrase_for_pub,
+    })
+}
+
 /// Interpret `ssh -T` output across GitHub / GitLab / Gitee / Bitbucket / Gitea / custom servers.
 pub fn classify_ssh_test_output(output: &str, exit_code: Option<i32>) -> (bool, Option<String>, String) {
     let trimmed = output.trim();
@@ -1290,7 +1498,14 @@ fn extract_between(hay: &str, start: &str, end: &str) -> Option<String> {
 fn first_non_empty_line(s: &str) -> String {
     s.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("Warning: Permanently added")
+                && !l.starts_with("OpenSSH_")
+                && !l.starts_with("debug1:")
+                && !l.starts_with("debug2:")
+                && !l.starts_with("debug3:")
+        })
         .unwrap_or("Connected")
         .to_string()
 }
@@ -1302,11 +1517,17 @@ pub async fn test_ssh_connection(
     target_host: String,
     ssh_config_override: Option<&Path>,
     read_only: bool,
+    verbose: bool,
 ) -> SshTestResult {
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
     let start = Instant::now();
     let tested_at = Utc::now().to_rfc3339();
     let trimmed_host = target_host.trim();
+    let display_cmd = if verbose {
+        format!("ssh -Tv {trimmed_host}")
+    } else {
+        format!("ssh -T {trimmed_host}")
+    };
     if trimmed_host.is_empty()
         || trimmed_host.starts_with('-')
         || trimmed_host.chars().any(char::is_whitespace)
@@ -1323,6 +1544,8 @@ pub async fn test_ssh_connection(
             summary: "Invalid SSH target host".to_string(),
             raw_output: "Refusing SSH test for empty, whitespace, or option-like host".to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         };
     }
 
@@ -1333,8 +1556,11 @@ pub async fn test_ssh_connection(
     };
 
     let mut cmd = tokio_cmd(&ssh_bin);
+    cmd.arg("-T");
+    if verbose {
+        cmd.arg("-v");
+    }
     cmd.args([
-        "-T",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -1385,6 +1611,8 @@ pub async fn test_ssh_connection(
                 summary,
                 raw_output: combined,
                 tested_at,
+                command: display_cmd,
+                verbose,
             }
         }
         Ok(Err(e)) => SshTestResult {
@@ -1398,6 +1626,8 @@ pub async fn test_ssh_connection(
             summary: format!("Failed to launch ssh: {e}"),
             raw_output: e.to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
         Err(_) => SshTestResult {
             endpoint_id,
@@ -1410,6 +1640,8 @@ pub async fn test_ssh_connection(
             summary: "Timed out after 12 seconds".to_string(),
             raw_output: "ssh -T timed out".to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
     }
 }
@@ -1429,6 +1661,7 @@ pub async fn probe_ssh_identity(
     proxy_jump: Option<&str>,
     proxy_command: Option<&str>,
     read_only: bool,
+    verbose: bool,
 ) -> AppResult<SshTestResult> {
     let hn = hostname.trim();
     let usr = if user.trim().is_empty() { "git" } else { user.trim() };
@@ -1462,6 +1695,18 @@ pub async fn probe_ssh_identity(
     } else {
         hn.to_string()
     };
+    let display_key = contract_tilde(&expanded_key, &paths.home_dir);
+    let display_cmd = format!(
+        "ssh {} -i {}{} {}",
+        if verbose { "-Tv" } else { "-T" },
+        display_key,
+        if port != 22 && port != 0 {
+            format!(" -p {port}")
+        } else {
+            String::new()
+        },
+        target
+    );
     let host_key_opt = if read_only {
         "StrictHostKeyChecking=yes"
     } else {
@@ -1469,8 +1714,11 @@ pub async fn probe_ssh_identity(
     };
 
     let mut cmd = tokio_cmd(&ssh_bin);
+    cmd.arg("-T");
+    if verbose {
+        cmd.arg("-v");
+    }
     cmd.args([
-        "-T",
         "-F",
         "none",
         "-o",
@@ -1539,6 +1787,8 @@ pub async fn probe_ssh_identity(
                 summary,
                 raw_output: combined,
                 tested_at,
+                command: display_cmd,
+                verbose,
             }
         }
         Ok(Err(e)) => SshTestResult {
@@ -1552,6 +1802,8 @@ pub async fn probe_ssh_identity(
             summary: format!("Failed to launch ssh: {e}"),
             raw_output: e.to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
         Err(_) => SshTestResult {
             endpoint_id: "probe".to_string(),
@@ -1564,6 +1816,8 @@ pub async fn probe_ssh_identity(
             summary: "Timed out after 12 seconds".to_string(),
             raw_output: "ssh -T timed out".to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
     };
     Ok(res)
@@ -2517,6 +2771,7 @@ pub async fn test_ssh_host_connectivity(
     host_id: String,
     alias: String,
     ssh_config_override: Option<&Path>,
+    verbose: bool,
 ) -> SshTestResult {
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
     let start = Instant::now();
@@ -2527,7 +2782,7 @@ pub async fn test_ssh_host_connectivity(
             return SshTestResult {
                 endpoint_id: host_id,
                 profile_id: "ssh_host".to_string(),
-                target_host: alias,
+                target_host: alias.clone(),
                 success: false,
                 authenticated_user: None,
                 exit_code: None,
@@ -2535,13 +2790,23 @@ pub async fn test_ssh_host_connectivity(
                 summary: e.to_string(),
                 raw_output: e.to_string(),
                 tested_at,
+                command: format!("ssh {} {} true", if verbose { "-Tv" } else { "-T" }, alias),
+                verbose,
             };
         }
     };
+    let display_cmd = if verbose {
+        format!("ssh -Tv {safe_alias} true")
+    } else {
+        format!("ssh -T {safe_alias} true")
+    };
 
     let mut cmd = tokio_cmd(&ssh_bin);
+    cmd.arg("-T");
+    if verbose {
+        cmd.arg("-v");
+    }
     cmd.args([
-        "-T",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -2604,10 +2869,7 @@ pub async fn test_ssh_host_connectivity(
             } else if lower.contains("timed out") {
                 (false, "Connection timed out".to_string())
             } else if !combined.is_empty() {
-                (
-                    false,
-                    combined.lines().next().unwrap_or("Connection failed").to_string(),
-                )
+                (false, first_non_empty_line(&combined))
             } else {
                 (
                     false,
@@ -2625,6 +2887,8 @@ pub async fn test_ssh_host_connectivity(
                 summary,
                 raw_output: combined,
                 tested_at,
+                command: display_cmd,
+                verbose,
             }
         }
         Ok(Err(e)) => SshTestResult {
@@ -2638,6 +2902,8 @@ pub async fn test_ssh_host_connectivity(
             summary: format!("Failed to launch ssh: {e}"),
             raw_output: e.to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
         Err(_) => SshTestResult {
             endpoint_id: host_id,
@@ -2650,6 +2916,8 @@ pub async fn test_ssh_host_connectivity(
             summary: "Timed out after 12 seconds".to_string(),
             raw_output: "ssh connectivity test timed out".to_string(),
             tested_at,
+            command: display_cmd,
+            verbose,
         },
     }
 }
@@ -2864,5 +3132,150 @@ mod tests {
         .unwrap();
         assert!(!restored_enc_comment.already_existed);
         assert_eq!(restored_enc_comment.public_key_text, orig_enc_pub);
+    }
+
+    #[test]
+    fn imports_external_private_key_and_rejects_invalid_formats() {
+        if std_cmd("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        let ext_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+        let cfg = ManagedConfig::default();
+        let tools = ToolPaths::default();
+
+        // 1. External .pem key without sibling .pub -> copies into ~/.ssh/ and auto-generates .pub
+        let pem_src = ext_dir.join("cloud-vps.pem");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "vps@example.com", "-f"])
+            .arg(&pem_src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let orig_pem_pub = fs::read_to_string(ext_dir.join("cloud-vps.pem.pub"))
+            .unwrap()
+            .trim()
+            .to_string();
+        fs::remove_file(ext_dir.join("cloud-vps.pem.pub")).unwrap();
+
+        let imported = import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: pem_src.to_string_lossy().to_string(),
+                filename: "id_ed25519_vps".to_string(),
+                purpose: Some(KeyPurpose::SshHost),
+                passphrase: None,
+                draft_config: None,
+            },
+        )
+        .unwrap();
+        assert!(!imported.copied_sibling_pub);
+        assert!(imported.generated_pub);
+        assert!(!imported.needs_passphrase_for_pub);
+        assert!(imported.key.has_private_key);
+        assert!(imported.key.permission_ok);
+        assert_eq!(imported.key.public_key_text.as_deref(), Some(orig_pem_pub.as_str()));
+        assert!(pem_src.is_file(), "source file must remain untouched");
+
+        // 2. Collision rejected
+        assert!(import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: pem_src.to_string_lossy().to_string(),
+                filename: "id_ed25519_vps".to_string(),
+                purpose: None,
+                passphrase: None,
+                draft_config: None,
+            },
+        )
+        .is_err());
+
+        // 3. External key pair WITH sibling .pub -> copies sibling .pub verbatim
+        let pair_src = ext_dir.join("id_ed25519_pair");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "pair@example.com", "-f"])
+            .arg(&pair_src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let imported_pair = import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: pair_src.to_string_lossy().to_string(),
+                filename: "id_ed25519_imported_pair".to_string(),
+                purpose: Some(KeyPurpose::Git),
+                passphrase: None,
+                draft_config: None,
+            },
+        )
+        .unwrap();
+        assert!(imported_pair.copied_sibling_pub);
+        assert!(!imported_pair.generated_pub);
+
+        // 4. Encrypted key without sibling .pub imports cleanly and flags needs_passphrase_for_pub
+        let enc_src = ext_dir.join("vault.key");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "s3cr3t!", "-C", "", "-f"])
+            .arg(&enc_src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_file(ext_dir.join("vault.key.pub")).unwrap();
+        let imported_enc = import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: enc_src.to_string_lossy().to_string(),
+                filename: "id_ed25519_vault".to_string(),
+                purpose: None,
+                passphrase: None,
+                draft_config: None,
+            },
+        )
+        .unwrap();
+        assert!(imported_enc.needs_passphrase_for_pub);
+        assert!(imported_enc.key.has_private_key);
+        assert!(imported_enc.key.public_key_text.is_none());
+
+        // 5. Reject .ppk, .pub, .zip, and non-key text files
+        let fake_ppk = ext_dir.join("legacy.ppk");
+        let fake_txt = ext_dir.join("notes.pem");
+        let fake_pub = ext_dir.join("id_ed25519_pair.pub");
+        fs::write(&fake_ppk, "PuTTY-User-Key-File-3: ssh-ed25519\n").unwrap();
+        fs::write(&fake_txt, "not a key file at all").unwrap();
+        for bad in [&fake_ppk, &fake_txt, &fake_pub] {
+            assert!(import_ssh_key(
+                &ctx,
+                &cfg,
+                &tools,
+                &ImportKeyRequest {
+                    source_path: bad.to_string_lossy().to_string(),
+                    filename: "id_ed25519_bad".to_string(),
+                    purpose: None,
+                    passphrase: None,
+                    draft_config: None,
+                },
+            )
+            .is_err());
+        }
     }
 }

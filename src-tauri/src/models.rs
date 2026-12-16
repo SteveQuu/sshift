@@ -638,6 +638,10 @@ pub struct SshTestResult {
     pub summary: String,
     pub raw_output: String,
     pub tested_at: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1106,6 +1110,44 @@ pub struct RegeneratePublicKeyResult {
     pub public_key_path: String,
     pub already_existed: bool,
     pub keys: Vec<SshKeyMeta>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportKeyRequest {
+    pub source_path: String,
+    pub filename: String,
+    #[serde(default)]
+    pub purpose: Option<KeyPurpose>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub draft_config: Option<ManagedConfig>,
+}
+
+impl std::fmt::Debug for ImportKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportKeyRequest")
+            .field("source_path", &self.source_path)
+            .field("filename", &self.filename)
+            .field("purpose", &self.purpose)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("draft_config", &self.draft_config.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportKeyResult {
+    pub key: SshKeyMeta,
+    pub keys: Vec<SshKeyMeta>,
+    pub copied_sibling_pub: bool,
+    pub generated_pub: bool,
+    pub needs_passphrase_for_pub: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

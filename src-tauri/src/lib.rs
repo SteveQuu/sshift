@@ -73,6 +73,7 @@ pub fn run() {
             commands::enter_read_only_mode,
             commands::list_keys,
             commands::generate_key,
+            commands::import_key,
             commands::rename_key,
             commands::read_public_key,
             commands::regenerate_public_key,

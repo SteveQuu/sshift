@@ -14,6 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import { SshiftLogo } from "@/components/PlatformIcon";
+import { SshTestTerminal } from "@/components/SshTestTerminal";
 import { Badge, Button, Modal, StatusDot } from "@/components/ui";
 import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
@@ -379,6 +380,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             {children}
           </div>
         </main>
+        <SshTestTerminal />
       </div>
 
       <Modal

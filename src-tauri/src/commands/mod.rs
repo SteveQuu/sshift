@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ use crate::core::validator::validate_config;
 use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
-    delete_ssh_key_to_trash, detect_installed_terminals, generate_ssh_key,
+    delete_ssh_key_to_trash, detect_installed_terminals, generate_ssh_key, import_ssh_key,
     open_ssh_host_in_terminal, probe_environment, probe_git_health, probe_ssh_identity,
     read_ssh_public_key, regenerate_ssh_public_key, rename_ssh_key_files, resolve_ssh_host,
     scan_ssh_keys, test_ssh_connection, test_ssh_host_connectivity, validate_safe_key_filename,
@@ -45,7 +45,8 @@ use crate::infra::snapshot::{
 use crate::models::{
     AppSettings, ApplyResult, BatchRepoActionResult, BootstrapPayload, CloneUrlPreview,
     CloseBehavior, DiffPreview, DiscoveredSshHost, FileChangeKind, FileDiff, FileHashes,
-    GenerateKeyRequest, GitIncludeRule, InstalledEditor, InstalledTerminal, IssueSeverity,
+    GenerateKeyRequest, GitIncludeRule, ImportKeyRequest, ImportKeyResult, InstalledEditor,
+    InstalledTerminal, IssueSeverity,
     KeyPurpose, LocalDirStatus, ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode,
     Protocol, PublishRepoRequest, PublishRepoResult, RawConfigFileView,
     RegeneratePublicKeyRequest, RegeneratePublicKeyResult, RenameKeyResult,
@@ -1121,6 +1122,71 @@ pub async fn regenerate_public_key(
 }
 
 #[tauri::command]
+pub async fn import_key(
+    state: State<'_, AppState>,
+    request: ImportKeyRequest,
+) -> AppResult<ImportKeyResult> {
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let purpose = request.purpose;
+    let (persisted_cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        (store.config.clone(), store.settings.tool_paths.clone())
+    };
+
+    let mut imported = tokio::task::spawn_blocking(move || {
+        let mut cfg = request.draft_config.clone().unwrap_or(persisted_cfg);
+        if let Some(p) = request.purpose {
+            if let Ok(safe_name) = validate_safe_key_filename(&request.filename) {
+                cfg.key_purposes.insert(safe_name, p);
+            }
+        }
+        import_ssh_key(&paths, &cfg, &tool_paths, &request)
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))??;
+
+    if let Some(p) = purpose {
+        let paths_save = state.paths.clone();
+        let key_fname = imported.key.filename.clone();
+        let next_store = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+            let mut copy = store.clone();
+            copy.config.key_purposes.insert(key_fname.clone(), p);
+            copy
+        };
+        let to_save = next_store.clone();
+        tokio::task::spawn_blocking(move || save_store(&paths_save, &to_save))
+            .await
+            .map_err(|e| AppError::Other(e.to_string()))??;
+        {
+            let mut store = state
+                .store
+                .lock()
+                .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+            *store = next_store;
+        }
+        imported.key.declared_purpose = Some(p);
+        for k in &mut imported.keys {
+            if k.filename == key_fname {
+                k.declared_purpose = Some(p);
+            }
+        }
+    }
+
+    Ok(imported)
+}
+
+#[tauri::command]
 pub async fn open_ssh_host_terminal(
     state: State<'_, AppState>,
     host_id: String,
@@ -1170,7 +1236,9 @@ pub async fn open_ssh_host_terminal(
 pub async fn test_ssh_host(
     state: State<'_, AppState>,
     host_id: String,
+    verbose: Option<bool>,
 ) -> AppResult<SshTestResult> {
+    let verbose = verbose.unwrap_or(false);
     let (alias, tool_paths) = {
         let store = state
             .store
@@ -1196,7 +1264,7 @@ pub async fn test_ssh_host(
         (host.alias.clone(), store.settings.tool_paths.clone())
     };
     let cfg_path = state.paths.ssh_config_path.clone();
-    let res = test_ssh_host_connectivity(&tool_paths, host_id.clone(), alias, Some(&cfg_path)).await;
+    let res = test_ssh_host_connectivity(&tool_paths, host_id.clone(), alias, Some(&cfg_path), verbose).await;
     let _write_guard = state.write_lock.lock().await;
     let next_store = {
         let mut store = state
@@ -1219,27 +1287,99 @@ pub async fn test_endpoint_ssh(
     profile_id: String,
     endpoint_id: String,
     target_host: String,
+    verbose: Option<bool>,
 ) -> AppResult<SshTestResult> {
-    let (tool_paths, read_only) = {
+    let verbose = verbose.unwrap_or(false);
+    let (tool_paths, read_only, direct_probe) = {
         let store = state
             .store
             .lock()
             .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        let direct = store
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .and_then(|p| {
+                let ep = p.endpoints.iter().find(|e| e.id == endpoint_id)?;
+                let first_alias = ep
+                    .aliases
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty());
+                if p.route_strategy == RouteStrategy::SshCommand
+                    && !ep.is_default_host
+                    && first_alias.is_none()
+                    && !ep.hostname.trim().is_empty()
+                {
+                    Some((
+                        ep.hostname.trim().to_string(),
+                        ep.port,
+                        ep.user.clone(),
+                        ep.key_path.clone(),
+                        ep.proxy_jump.clone(),
+                        ep.proxy_command.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
         (
             store.settings.tool_paths.clone(),
             store.config.protection_mode == ProtectionMode::ReadOnly,
+            direct,
         )
     };
+    let paths = state.paths.clone();
     let cfg_path = state.paths.ssh_config_path.clone();
-    let res = test_ssh_connection(
-        &tool_paths,
-        profile_id,
-        endpoint_id.clone(),
-        target_host,
-        Some(&cfg_path),
-        read_only,
-    )
-    .await;
+    let res = if let Some((hostname, port, user, key_path, proxy_jump, proxy_command)) = direct_probe
+    {
+        match probe_ssh_identity(
+            &paths,
+            &tool_paths,
+            &hostname,
+            port,
+            &user,
+            &key_path,
+            proxy_jump.as_deref(),
+            proxy_command.as_deref(),
+            read_only,
+            verbose,
+        )
+        .await
+        {
+            Ok(mut r) => {
+                r.profile_id = profile_id;
+                r.endpoint_id = endpoint_id.clone();
+                r
+            }
+            Err(e) => SshTestResult {
+                endpoint_id: endpoint_id.clone(),
+                profile_id,
+                target_host: hostname.clone(),
+                success: false,
+                authenticated_user: None,
+                exit_code: None,
+                latency_ms: 0,
+                summary: e.to_string(),
+                raw_output: e.to_string(),
+                tested_at: Utc::now().to_rfc3339(),
+                command: format!("ssh {} {}", if verbose { "-Tv" } else { "-T" }, hostname),
+                verbose,
+            },
+        }
+    } else {
+        test_ssh_connection(
+            &tool_paths,
+            profile_id,
+            endpoint_id.clone(),
+            target_host,
+            Some(&cfg_path),
+            read_only,
+            verbose,
+        )
+        .await
+    };
 
     let _write_guard = state.write_lock.lock().await;
     let next_opt = state.store.lock().ok().map(|s| {
@@ -1264,7 +1404,10 @@ pub async fn test_endpoint_ssh(
 }
 
 #[tauri::command]
-pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec<SshTestResult>> {
+pub async fn test_all_endpoints_ssh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<SshTestResult>> {
     enum EndpointProbeTarget {
         HostAlias {
             profile_id: String,
@@ -1349,7 +1492,7 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
                     profile_id,
                     endpoint_id,
                     target_host,
-                } => test_ssh_connection(&tp, profile_id, endpoint_id, target_host, Some(&cp), read_only).await,
+                } => test_ssh_connection(&tp, profile_id, endpoint_id, target_host, Some(&cp), read_only, false).await,
                 EndpointProbeTarget::DirectSshCommand {
                     profile_id,
                     endpoint_id,
@@ -1369,6 +1512,7 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
                     proxy_jump.as_deref(),
                     proxy_command.as_deref(),
                     read_only,
+                    false,
                 )
                 .await
                 {
@@ -1380,7 +1524,7 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
                     Err(e) => SshTestResult {
                         endpoint_id,
                         profile_id,
-                        target_host: hostname,
+                        target_host: hostname.clone(),
                         success: false,
                         authenticated_user: None,
                         exit_code: None,
@@ -1388,6 +1532,8 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
                         summary: e.to_string(),
                         raw_output: e.to_string(),
                         tested_at: Utc::now().to_rfc3339(),
+                        command: format!("ssh -T {hostname}"),
+                        verbose: false,
                     },
                 },
             }
@@ -1397,6 +1543,7 @@ pub async fn test_all_endpoints_ssh(state: State<'_, AppState>) -> AppResult<Vec
     let mut results = Vec::new();
     while let Some(joined) = set.join_next().await {
         if let Ok(res) = joined {
+            let _ = app.emit("ssh-test-progress", &res);
             results.push(res);
         }
     }
@@ -1457,6 +1604,7 @@ pub async fn detect_ssh_owner(
         proxy_jump.as_deref(),
         proxy_command.as_deref(),
         read_only,
+        false,
     )
     .await
 }

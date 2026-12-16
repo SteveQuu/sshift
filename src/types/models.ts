@@ -335,6 +335,8 @@ export interface SshTestResult {
   summary: string;
   rawOutput: string;
   testedAt: string;
+  command?: string;
+  verbose?: boolean;
 }
 
 export interface SshResolvedConfig {
@@ -666,6 +668,22 @@ export interface RegeneratePublicKeyResult {
   publicKeyPath: string;
   alreadyExisted: boolean;
   keys: SshKeyMeta[];
+}
+
+export interface ImportKeyRequest {
+  sourcePath: string;
+  filename: string;
+  purpose?: KeyPurpose | null;
+  passphrase?: string | null;
+  draftConfig?: ManagedConfig | null;
+}
+
+export interface ImportKeyResult {
+  key: SshKeyMeta;
+  keys: SshKeyMeta[];
+  copiedSiblingPub: boolean;
+  generatedPub: boolean;
+  needsPassphraseForPub: boolean;
 }
 
 export interface SnapshotStorageInfo {

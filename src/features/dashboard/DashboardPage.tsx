@@ -103,6 +103,7 @@ export function DashboardPage({
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
+  const inspectEndpointTest = useAppStore((s) => s.inspectEndpointTest);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -824,7 +825,37 @@ export function DashboardPage({
 
                     <div className="flex items-center gap-2 shrink-0 pt-0.5 sm:pt-0">
                       <div className="mr-1.5 text-right">
-                        {testRes ? (
+                        {testRes && ep ? (
+                          <button
+                            type="button"
+                            onClick={() => inspectEndpointTest(p.id, ep.id, targetHost)}
+                            title={`${testRes.summary} · ${zh ? "点击在测试终端查看完整输出" : "Click to inspect output in test terminal"}`}
+                            className="rounded px-1.5 py-0.5 text-right transition-colors hover:bg-accent cursor-pointer"
+                          >
+                            <div className="flex items-center justify-end gap-1.5 text-[11.5px] font-medium tabular-nums">
+                              <StatusDot
+                                tone={testRes.success ? "success" : "danger"}
+                              />
+                              <span
+                                className={
+                                  testRes.success
+                                    ? "text-emerald-700 dark:text-emerald-300"
+                                    : "text-red-600 dark:text-red-400"
+                                }
+                              >
+                                {testRes.success
+                                  ? `${testRes.latencyMs}ms`
+                                  : t.dashboard.failed}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-muted-foreground tabular-nums">
+                              {testRes.success && testRes.authenticatedUser
+                                ? `@${testRes.authenticatedUser} · `
+                                : ""}
+                              {formatRelativeTime(testRes.testedAt, zh)}
+                            </div>
+                          </button>
+                        ) : testRes ? (
                           <div title={testRes.summary}>
                             <div className="flex items-center justify-end gap-1.5 text-[11.5px] font-medium tabular-nums">
                               <StatusDot

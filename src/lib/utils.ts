@@ -477,6 +477,19 @@ export async function pickOpenJsonFile(title?: string): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function pickOpenAnyFile(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return window.prompt(title || "Private key file path", "~/Downloads/id_ed25519") || null;
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title,
+    multiple: false,
+    directory: false,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
 export function parseBackendError(err: unknown): BackendError {
   if (typeof err === "object" && err !== null) {
     const rec = err as Record<string, unknown>;

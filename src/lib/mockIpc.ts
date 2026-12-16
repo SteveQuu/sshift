@@ -10,6 +10,8 @@ import type {
   FileDiff,
   FileHashes,
   GenerateKeyRequest,
+  ImportKeyRequest,
+  ImportKeyResult,
   InstalledEditor,
   InstalledTerminal,
   KeyPurpose,
@@ -591,6 +593,43 @@ export const mockApi = {
     return created;
   },
 
+  async importKey(request: ImportKeyRequest): Promise<ImportKeyResult> {
+    const imported: SshKeyMeta = {
+      id: request.filename,
+      filename: request.filename,
+      path: `/Users/demo/.ssh/${request.filename}`,
+      displayPath: `~/.ssh/${request.filename}`,
+      publicKeyPath: `/Users/demo/.ssh/${request.filename}.pub`,
+      algorithm: "ed25519",
+      bits: 256,
+      fingerprintSha256: `SHA256:mockImport${Math.random().toString(36).slice(2, 12)}`,
+      comment: "",
+      publicKeyText: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5MockImported`,
+      hasPrivateKey: true,
+      permissionOk: true,
+      permissionMode: "0600",
+      permissionDetail: "Owner-only (0600)",
+      hasPassphrase: false,
+      inSshAgent: false,
+      modifiedAt: new Date().toISOString(),
+      referencedBy: [],
+      hostReferences: [],
+      externalHostReferences: [],
+      declaredPurpose: request.purpose ?? null,
+    };
+    if (request.purpose) {
+      mockState.config.keyPurposes[imported.filename] = request.purpose;
+    }
+    mockState.keys.push(imported);
+    return {
+      key: imported,
+      keys: structuredClone(mockState.keys),
+      copiedSiblingPub: false,
+      generatedPub: true,
+      needsPassphraseForPub: false,
+    };
+  },
+
   async renameKey(keyId: string, newFilename: string): Promise<RenameKeyResult> {
     mockState.keys = mockState.keys.map((k) =>
       k.id === keyId
@@ -673,20 +712,25 @@ export const mockApi = {
     return;
   },
 
-  async testSshHost(hostId: string): Promise<SshTestResult> {
+  async testSshHost(hostId: string, verbose = false): Promise<SshTestResult> {
     await new Promise((r) => setTimeout(r, 350));
     const host = mockState.config.sshHosts.find((h) => h.id === hostId);
+    const alias = host?.alias ?? hostId;
     return {
       endpointId: hostId,
       profileId: "ssh_host",
-      targetHost: host?.alias ?? hostId,
+      targetHost: alias,
       success: true,
       authenticatedUser: null,
       exitCode: 0,
       latencyMs: 120,
       summary: "SSH key authentication succeeded (browser mock)",
-      rawOutput: "",
+      rawOutput: verbose
+        ? `OpenSSH_9.9p1 (browser mock)\ndebug1: Connecting to ${alias}...\ndebug1: Authentication succeeded (publickey).`
+        : "",
       testedAt: new Date().toISOString(),
+      command: `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`,
+      verbose,
     };
   },
 
@@ -712,6 +756,7 @@ export const mockApi = {
     profileId: string,
     endpointId: string,
     targetHost: string,
+    verbose = false,
   ): Promise<SshTestResult> {
     await new Promise((r) => setTimeout(r, 450));
     return {
@@ -723,26 +768,35 @@ export const mockApi = {
       exitCode: 1,
       latencyMs: 245,
       summary: `Authenticated to ${targetHost} (browser mock)`,
-      rawOutput: `Hi demo! Mock ssh -T response for ${targetHost}`,
+      rawOutput: verbose
+        ? `OpenSSH_9.9p1 (browser mock)\ndebug1: Offering public key...\nHi demo! You've successfully authenticated, but ${targetHost} does not provide shell access.`
+        : `Hi demo! You've successfully authenticated, but ${targetHost} does not provide shell access.`,
       testedAt: new Date().toISOString(),
+      command: `ssh ${verbose ? "-Tv" : "-T"} ${targetHost}`,
+      verbose,
     };
   },
 
   async testAllEndpointsSsh(): Promise<SshTestResult[]> {
     await new Promise((r) => setTimeout(r, 600));
     return mockState.config.profiles.flatMap((p) =>
-      p.endpoints.map((ep) => ({
-        endpointId: ep.id,
-        profileId: p.id,
-        targetHost: ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname,
-        success: true,
-        authenticatedUser: p.gitUserName,
-        exitCode: 0,
-        latencyMs: 180 + Math.floor(Math.random() * 180),
-        summary: `Authenticated as ${p.gitUserName} (browser mock)`,
-        rawOutput: `Mock ssh -T OK for ${ep.hostname}`,
-        testedAt: new Date().toISOString(),
-      })),
+      p.endpoints.map((ep) => {
+        const target = ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname;
+        return {
+          endpointId: ep.id,
+          profileId: p.id,
+          targetHost: target,
+          success: true,
+          authenticatedUser: p.gitUserName,
+          exitCode: 1,
+          latencyMs: 180 + Math.floor(Math.random() * 180),
+          summary: `Authenticated as ${p.gitUserName} (browser mock)`,
+          rawOutput: `Hi ${p.gitUserName}! You've successfully authenticated, but ${ep.hostname} does not provide shell access.`,
+          testedAt: new Date().toISOString(),
+          command: `ssh -T ${target}`,
+          verbose: false,
+        };
+      }),
     );
   },
 

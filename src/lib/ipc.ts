@@ -12,6 +12,8 @@ import type {
   FileDiff,
   FileHashes,
   GenerateKeyRequest,
+  ImportKeyRequest,
+  ImportKeyResult,
   InstalledEditor,
   InstalledTerminal,
   KeyPurpose,
@@ -98,6 +100,11 @@ export const api = {
     return invoke<SshKeyMeta>("generate_key", { request });
   },
 
+  async importKey(request: ImportKeyRequest): Promise<ImportKeyResult> {
+    if (!isTauriRuntime()) return (await getMockApi()).importKey(request);
+    return invoke<ImportKeyResult>("import_key", { request });
+  },
+
   async renameKey(keyId: string, newFilename: string): Promise<RenameKeyResult> {
     if (!isTauriRuntime()) return (await getMockApi()).renameKey(keyId, newFilename);
     return invoke<RenameKeyResult>("rename_key", { keyId, newFilename });
@@ -125,9 +132,9 @@ export const api = {
     return invoke<void>("open_ssh_host_terminal", { hostId });
   },
 
-  async testSshHost(hostId: string): Promise<SshTestResult> {
-    if (!isTauriRuntime()) return (await getMockApi()).testSshHost(hostId);
-    return invoke<SshTestResult>("test_ssh_host", { hostId });
+  async testSshHost(hostId: string, verbose = false): Promise<SshTestResult> {
+    if (!isTauriRuntime()) return (await getMockApi()).testSshHost(hostId, verbose);
+    return invoke<SshTestResult>("test_ssh_host", { hostId, verbose });
   },
 
   async fixKeyPermissions(keyId: string): Promise<SshKeyMeta[]> {
@@ -154,16 +161,27 @@ export const api = {
     profileId: string,
     endpointId: string,
     targetHost: string,
+    verbose = false,
   ): Promise<SshTestResult> {
     if (!isTauriRuntime()) {
-      return (await getMockApi()).testEndpointSsh(profileId, endpointId, targetHost);
+      return (await getMockApi()).testEndpointSsh(profileId, endpointId, targetHost, verbose);
     }
-    return invoke<SshTestResult>("test_endpoint_ssh", { profileId, endpointId, targetHost });
+    return invoke<SshTestResult>("test_endpoint_ssh", {
+      profileId,
+      endpointId,
+      targetHost,
+      verbose,
+    });
   },
 
   async testAllEndpointsSsh(): Promise<SshTestResult[]> {
     if (!isTauriRuntime()) return (await getMockApi()).testAllEndpointsSsh();
     return invoke<SshTestResult[]>("test_all_endpoints_ssh");
+  },
+
+  async onSshTestProgress(cb: (res: SshTestResult) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<SshTestResult>("ssh-test-progress", (e) => cb(e.payload));
   },
 
   async detectSshOwner(params: {

@@ -76,6 +76,8 @@ export function ProfilesPage({
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
   const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
+  const inspectEndpointTest = useAppStore((s) => s.inspectEndpointTest);
+  const setActiveTerminalTab = useAppStore((s) => s.setActiveTerminalTab);
   const addToast = useAppStore((s) => s.addToast);
   const setPage = useAppStore((s) => s.setPage);
   const scanResult = useAppStore((s) => s.scanResult);
@@ -282,9 +284,21 @@ export function ProfilesPage({
   };
 
   const runProfileTest = (profile: Profile) => {
-    for (const ep of profile.endpoints) {
-      const target = ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname;
-      if (target) void testEndpoint(profile.id, ep.id, target);
+    const targets = profile.endpoints
+      .map((ep) => ({
+        ep,
+        target: ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname,
+      }))
+      .filter((x) => Boolean(x.target));
+    if (targets.length === 0) return;
+    targets.forEach(({ ep, target }, idx) => {
+      void testEndpoint(profile.id, ep.id, target, {
+        openTerminal: true,
+        focusTab: targets.length === 1 || idx === 0,
+      });
+    });
+    if (targets.length > 1) {
+      setActiveTerminalTab("all");
     }
   };
 
@@ -602,14 +616,22 @@ export function ProfilesPage({
                                 )}
                               </div>
                               {testRes && (
-                                <span
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    inspectEndpointTest(
+                                      p.id,
+                                      ep.id,
+                                      ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname,
+                                    )
+                                  }
                                   className={cn(
-                                    "inline-flex items-center gap-1 font-mono text-[10.5px] shrink-0",
+                                    "inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[10.5px] shrink-0 transition-colors hover:bg-accent cursor-pointer",
                                     testRes.success
                                       ? "text-emerald-600 dark:text-emerald-400"
                                       : "text-red-600 dark:text-red-400",
                                   )}
-                                  title={testRes.summary}
+                                  title={`${testRes.summary} · ${zh ? "点击在测试终端查看完整输出" : "Click to view output in test terminal"}`}
                                 >
                                   <span
                                     className={cn(
@@ -618,7 +640,7 @@ export function ProfilesPage({
                                     )}
                                   />
                                   {testRes.success ? `${testRes.latencyMs}ms` : t.dashboard.failed}
-                                </span>
+                                </button>
                               )}
                             </div>
 

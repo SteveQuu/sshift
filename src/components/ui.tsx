@@ -542,6 +542,7 @@ export function Drawer({
   title,
   subtitle,
   widthClass = "max-w-[600px]",
+  bottomSlot,
   footer,
   children,
 }: {
@@ -550,6 +551,7 @@ export function Drawer({
   title: string;
   subtitle?: string;
   widthClass?: string;
+  bottomSlot?: React.ReactNode;
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -609,6 +611,7 @@ export function Drawer({
             )}
           </div>
           <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+          {bottomSlot}
           {footer && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
               {footer}

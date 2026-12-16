@@ -28,6 +28,22 @@ export interface ToastItem {
   message: string;
 }
 
+export interface TestTerminalEntry {
+  key: string;
+  profileId: string;
+  endpointId: string;
+  profileName: string;
+  profileColor: string;
+  targetHost: string;
+  keyPath: string;
+  keyAlgorithm: string | null;
+  command: string;
+  status: "running" | "success" | "error";
+  verbose: boolean;
+  result: SshTestResult | null;
+  startedAt: string;
+}
+
 export interface PendingDiffDialog {
   draftConfig: ManagedConfig;
   reason: string;
@@ -65,6 +81,11 @@ interface AppStoreState {
   testingEndpoints: Record<string, boolean>;
   testingHosts: Record<string, boolean>;
   testingAll: boolean;
+  testLogs: TestTerminalEntry[];
+  terminalOpen: boolean;
+  terminalCollapsed: boolean;
+  terminalExpandedHeight: boolean;
+  activeTerminalTab: "all" | string;
   applying: boolean;
   pendingDiff: PendingDiffDialog | null;
   toasts: ToastItem[];
@@ -97,7 +118,7 @@ interface AppStoreState {
     createWithKey: { keyId: string; keyPath: string; suggestedName?: string } | null;
   };
   setKeyPurpose: (keyId: string, purpose: KeyPurpose | null) => Promise<boolean>;
-  testSshHost: (hostId: string) => Promise<SshTestResult | null>;
+  testSshHost: (hostId: string, opts?: { verbose?: boolean; silentToast?: boolean }) => Promise<SshTestResult | null>;
   navigateToConfigTab: (tab: "diff" | "viewer" | "snapshots") => void;
   consumePendingConfigTab: () => "diff" | "viewer" | "snapshots" | null;
   navigateToKey: (keyId: string) => void;
@@ -146,8 +167,19 @@ interface AppStoreState {
   enterReadOnly: (completeOnboarding: boolean) => Promise<void>;
   saveSettings: (patch: Partial<AppSettings>, opts?: { silentToast?: boolean }) => Promise<boolean>;
 
-  testEndpoint: (profileId: string, endpointId: string, targetHost: string) => Promise<SshTestResult | null>;
+  testEndpoint: (
+    profileId: string,
+    endpointId: string,
+    targetHost: string,
+    opts?: { verbose?: boolean; openTerminal?: boolean; focusTab?: boolean },
+  ) => Promise<SshTestResult | null>;
   testAllEndpoints: () => Promise<void>;
+  inspectEndpointTest: (profileId: string, endpointId: string, targetHost: string) => void;
+  setActiveTerminalTab: (tab: "all" | string) => void;
+  setTerminalCollapsed: (collapsed: boolean) => void;
+  toggleTerminalExpandedHeight: () => void;
+  closeTestTerminal: () => void;
+  clearTestLogs: () => void;
 }
 
 const emptyConfig: ManagedConfig = {
@@ -257,6 +289,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   testingEndpoints: {},
   testingHosts: {},
   testingAll: false,
+  testLogs: [],
+  terminalOpen: false,
+  terminalCollapsed: false,
+  terminalExpandedHeight: false,
+  activeTerminalTab: "all",
   applying: false,
   pendingDiff: null,
   toasts: [],
@@ -312,20 +349,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return false;
     }
   },
-  testSshHost: async (hostId) => {
+  testSshHost: async (hostId, opts) => {
+    const verbose = Boolean(opts?.verbose);
     set((s) => ({
       testingHosts: { ...s.testingHosts, [hostId]: true },
     }));
     try {
-      const res = await api.testSshHost(hostId);
+      const res = await api.testSshHost(hostId, verbose);
       set((s) => ({
         testingHosts: { ...s.testingHosts, [hostId]: false },
         lastTests: { ...s.lastTests, [`ssh_host:${hostId}`]: res },
       }));
-      get().addToast(
-        res.success ? "success" : "error",
-        `${res.targetHost}: ${res.summary} (${res.latencyMs}ms)`,
-      );
+      if (!opts?.silentToast) {
+        get().addToast(
+          res.success ? "success" : "error",
+          `${res.targetHost}: ${res.summary} (${res.latencyMs}ms)`,
+        );
+      }
       return res;
     } catch (err) {
       set((s) => ({
@@ -783,56 +823,276 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     return resultPromise;
   },
 
-  testEndpoint: async (profileId, endpointId, targetHost) => {
-    set((s) => ({
-      testingEndpoints: { ...s.testingEndpoints, [endpointId]: true },
-    }));
+  testEndpoint: async (profileId, endpointId, targetHost, opts) => {
+    const verbose = Boolean(opts?.verbose);
+    const openTerminal = opts?.openTerminal ?? true;
+    const focusTab = opts?.focusTab ?? true;
+
+    const st = get();
+    const profile =
+      st.committedConfig.profiles.find((p) => p.id === profileId) ??
+      st.draftConfig.profiles.find((p) => p.id === profileId);
+    const ep = profile?.endpoints.find((e) => e.id === endpointId);
+    const keyMeta = ep
+      ? st.keys.find(
+          (k) =>
+            (ep.keyId && k.id === ep.keyId) ||
+            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
+        )
+      : undefined;
+    const keyPath = keyMeta?.displayPath || ep?.keyPath || ep?.keyId || "";
+    const keyAlgorithm = keyMeta ? keyMeta.algorithm.toUpperCase() : null;
+    const isDirect =
+      profile?.routeStrategy === "ssh_command" &&
+      !ep?.isDefaultHost &&
+      !(ep?.aliases ?? []).some((a) => a.trim());
+    const initialCommand = isDirect && ep
+      ? `ssh ${verbose ? "-Tv" : "-T"} -i ${keyPath || ep.keyPath}${ep.port && ep.port !== 22 ? ` -p ${ep.port}` : ""} ${ep.user || "git"}@${ep.hostname}`
+      : `ssh ${verbose ? "-Tv" : "-T"} ${targetHost}`;
+
+    const runningEntry: TestTerminalEntry = {
+      key: endpointId,
+      profileId,
+      endpointId,
+      profileName: profile?.name ?? profileId,
+      profileColor: profile?.color ?? "#3b82f6",
+      targetHost,
+      keyPath,
+      keyAlgorithm,
+      command: initialCommand,
+      status: "running",
+      verbose,
+      result: null,
+      startedAt: new Date().toISOString(),
+    };
+
+    set((s) => {
+      const idx = s.testLogs.findIndex((e) => e.key === endpointId);
+      const nextLogs =
+        idx >= 0
+          ? s.testLogs.map((e, i) => (i === idx ? runningEntry : e))
+          : [...s.testLogs.slice(-24), runningEntry];
+      return {
+        testingEndpoints: { ...s.testingEndpoints, [endpointId]: true },
+        testLogs: nextLogs,
+        ...(openTerminal
+          ? {
+              terminalOpen: true,
+              terminalCollapsed: false,
+              ...(focusTab ? { activeTerminalTab: endpointId } : {}),
+            }
+          : {}),
+      };
+    });
+
     try {
-      const res = await api.testEndpointSsh(profileId, endpointId, targetHost);
+      const res = await api.testEndpointSsh(profileId, endpointId, targetHost, verbose);
       set((s) => ({
         testingEndpoints: { ...s.testingEndpoints, [endpointId]: false },
         lastTests: { ...s.lastTests, [endpointId]: res },
+        testLogs: s.testLogs.map((e) =>
+          e.key === endpointId
+            ? {
+                ...e,
+                targetHost: res.targetHost || e.targetHost,
+                command: res.command || e.command,
+                verbose: res.verbose ?? verbose,
+                status: res.success ? "success" : "error",
+                result: res,
+              }
+            : e,
+        ),
       }));
-      get().addToast(
-        res.success ? "success" : "error",
-        `${targetHost}: ${res.summary} (${res.latencyMs}ms)`,
-      );
       return res;
     } catch (err) {
+      const msg = parseBackendError(err).message;
+      const errResult: SshTestResult = {
+        endpointId,
+        profileId,
+        targetHost,
+        success: false,
+        authenticatedUser: null,
+        exitCode: null,
+        latencyMs: 0,
+        summary: msg,
+        rawOutput: msg,
+        testedAt: new Date().toISOString(),
+        command: initialCommand,
+        verbose,
+      };
       set((s) => ({
         testingEndpoints: { ...s.testingEndpoints, [endpointId]: false },
+        testLogs: s.testLogs.map((e) =>
+          e.key === endpointId ? { ...e, status: "error", result: errResult } : e,
+        ),
       }));
-      get().addToast("error", parseBackendError(err).message);
       return null;
     }
   },
 
   testAllEndpoints: async () => {
-    const zh = resolveLocale(get().settings.language, get().systemLocale) === "zh";
-    set({ testingAll: true });
+    const st = get();
+    const zh = resolveLocale(st.settings.language, st.systemLocale) === "zh";
+    const batchEntries: TestTerminalEntry[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const p of st.committedConfig.profiles.filter((p) => p.enabled)) {
+      for (const ep of p.endpoints) {
+        const firstAlias = ep.aliases.map((a) => a.trim()).find((a) => Boolean(a));
+        const isDirect =
+          p.routeStrategy === "ssh_command" && !ep.isDefaultHost && !firstAlias;
+        const targetHost = isDirect
+          ? ep.hostname.trim()
+          : ep.isDefaultHost
+            ? ep.hostname.trim()
+            : firstAlias || ep.hostname.trim();
+        if (!targetHost) continue;
+        const keyMeta = st.keys.find(
+          (k) =>
+            (ep.keyId && k.id === ep.keyId) ||
+            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
+        );
+        const keyPath = keyMeta?.displayPath || ep.keyPath || ep.keyId || "";
+        const keyAlgorithm = keyMeta ? keyMeta.algorithm.toUpperCase() : null;
+        const cmd = isDirect
+          ? `ssh -T -i ${keyPath || ep.keyPath}${ep.port && ep.port !== 22 ? ` -p ${ep.port}` : ""} ${ep.user || "git"}@${ep.hostname.trim()}`
+          : `ssh -T ${targetHost}`;
+        batchEntries.push({
+          key: ep.id,
+          profileId: p.id,
+          endpointId: ep.id,
+          profileName: p.name,
+          profileColor: p.color,
+          targetHost: isDirect && ep.port && ep.port !== 22 ? `${ep.hostname.trim()}:${ep.port}` : targetHost,
+          keyPath,
+          keyAlgorithm,
+          command: cmd,
+          status: "running",
+          verbose: false,
+          result: null,
+          startedAt: nowIso,
+        });
+      }
+    }
+
+    if (batchEntries.length === 0) {
+      get().addToast("info", zh ? "没有已启用的连接可供测试" : "No enabled endpoints to test");
+      return;
+    }
+
+    set({
+      testingAll: true,
+      testLogs: batchEntries,
+      terminalOpen: true,
+      terminalCollapsed: false,
+      activeTerminalTab: batchEntries.length > 1 ? "all" : batchEntries[0].key,
+    });
+
+    const applyResult = (r: SshTestResult) => {
+      set((s) => ({
+        lastTests: { ...s.lastTests, [r.endpointId]: r },
+        testLogs: s.testLogs.map((e) =>
+          e.key === r.endpointId
+            ? {
+                ...e,
+                targetHost: r.targetHost || e.targetHost,
+                command: r.command || e.command,
+                verbose: r.verbose ?? false,
+                status: r.success ? "success" : "error",
+                result: r,
+              }
+            : e,
+        ),
+      }));
+    };
+
+    const unlisten = await api.onSshTestProgress(applyResult);
     try {
       const results = await api.testAllEndpointsSsh();
       const map = { ...get().lastTests };
+      const byId = new Map<string, SshTestResult>();
       for (const r of results) {
         map[r.endpointId] = r;
+        byId.set(r.endpointId, r);
       }
-      set({ testingAll: false, lastTests: map });
-      const ok = results.filter((r) => r.success).length;
-      if (results.length === 0) {
-        get().addToast("info", zh ? "没有已启用的连接可供测试" : "No enabled endpoints to test");
-      } else {
-        get().addToast(
-          ok === results.length ? "success" : "warning",
-          zh
-            ? `连接测试完成：${ok}/${results.length} 个端点连通`
-            : `SSH test complete: ${ok}/${results.length} endpoints connected`,
-        );
-      }
+      set((s) => ({
+        testingAll: false,
+        lastTests: map,
+        testLogs: s.testLogs.map((e) => {
+          const r = byId.get(e.key);
+          if (!r) return e;
+          return {
+            ...e,
+            targetHost: r.targetHost || e.targetHost,
+            command: r.command || e.command,
+            verbose: r.verbose ?? false,
+            status: r.success ? "success" : "error",
+            result: r,
+          };
+        }),
+      }));
     } catch (err) {
       set({ testingAll: false });
       get().addToast("error", parseBackendError(err).message);
+    } finally {
+      unlisten();
     }
   },
+
+  inspectEndpointTest: (profileId, endpointId, targetHost) => {
+    const st = get();
+    const existing = st.testLogs.find((e) => e.key === endpointId);
+    if (existing) {
+      set({
+        terminalOpen: true,
+        terminalCollapsed: false,
+        activeTerminalTab: endpointId,
+      });
+      return;
+    }
+    const last = st.lastTests[endpointId];
+    if (!last) return;
+    const profile =
+      st.committedConfig.profiles.find((p) => p.id === profileId) ??
+      st.draftConfig.profiles.find((p) => p.id === profileId);
+    const ep = profile?.endpoints.find((e) => e.id === endpointId);
+    const keyMeta = ep
+      ? st.keys.find(
+          (k) =>
+            (ep.keyId && k.id === ep.keyId) ||
+            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
+        )
+      : undefined;
+    const entry: TestTerminalEntry = {
+      key: endpointId,
+      profileId,
+      endpointId,
+      profileName: profile?.name ?? profileId,
+      profileColor: profile?.color ?? "#3b82f6",
+      targetHost: last.targetHost || targetHost,
+      keyPath: keyMeta?.displayPath || ep?.keyPath || ep?.keyId || "",
+      keyAlgorithm: keyMeta ? keyMeta.algorithm.toUpperCase() : null,
+      command: last.command || `ssh -T ${last.targetHost || targetHost}`,
+      status: last.success ? "success" : "error",
+      verbose: Boolean(last.verbose),
+      result: last,
+      startedAt: last.testedAt,
+    };
+    set((s) => ({
+      testLogs: [...s.testLogs.slice(-24), entry],
+      terminalOpen: true,
+      terminalCollapsed: false,
+      activeTerminalTab: endpointId,
+    }));
+  },
+
+  setActiveTerminalTab: (tab) => set({ activeTerminalTab: tab, terminalCollapsed: false }),
+  setTerminalCollapsed: (collapsed) => set({ terminalCollapsed: collapsed }),
+  toggleTerminalExpandedHeight: () =>
+    set((s) => ({ terminalExpandedHeight: !s.terminalExpandedHeight, terminalCollapsed: false })),
+  closeTestTerminal: () => set({ terminalOpen: false }),
+  clearTestLogs: () =>
+    set({ testLogs: [], terminalOpen: false, terminalCollapsed: false, activeTerminalTab: "all" }),
 }));
 
 export function useI18n(): { locale: Locale; zh: boolean; t: Dict } {

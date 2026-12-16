@@ -1,0 +1,712 @@
+import { useMemo } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui";
+import { cn, copyToClipboard } from "@/lib/utils";
+import { useAppStore, useI18n, type TestTerminalEntry } from "@/stores/appStore";
+import type { SshTestResult } from "@/types/models";
+
+function extractBannerPreview(result: SshTestResult | null): string {
+  if (!result) return "";
+  const raw = (result.rawOutput || "").trim();
+  if (raw) {
+    const line = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(
+        (l) =>
+          l.length > 0 &&
+          !l.startsWith("Warning: Permanently added") &&
+          !l.startsWith("OpenSSH_") &&
+          !l.startsWith("debug1:") &&
+          !l.startsWith("debug2:") &&
+          !l.startsWith("debug3:"),
+      );
+    if (line) return line;
+  }
+  return result.summary || "";
+}
+
+function renderOutputLines(raw: string, fallbackSummary: string, verbose: boolean) {
+  const text = raw.trim() || fallbackSummary.trim();
+  if (!text) return null;
+  return text.split(/\r?\n/).map((line, i) => {
+    const trimmed = line.trim();
+    const isDebug =
+      verbose &&
+      (trimmed.startsWith("debug1:") ||
+        trimmed.startsWith("debug2:") ||
+        trimmed.startsWith("debug3:") ||
+        trimmed.startsWith("OpenSSH_"));
+    const isErrorLine =
+      /permission denied|host key verification failed|connection refused|timed out|could not resolve|bad permissions/i.test(
+        trimmed,
+      );
+    const isAuthSuccess =
+      /successfully authenticated|welcome to gitlab|authenticated via ssh key|authentication succeeded/i.test(
+        trimmed,
+      );
+    return (
+      <div
+        key={i}
+        className={cn(
+          "whitespace-pre-wrap break-words",
+          isErrorLine
+            ? "text-red-300"
+            : isAuthSuccess
+              ? "text-emerald-300"
+              : isDebug
+                ? "text-[#929088]"
+                : "text-[#e6e4de]",
+        )}
+      >
+        {line || " "}
+      </div>
+    );
+  });
+}
+
+function formatEntryCopyText(entry: TestTerminalEntry, zh: boolean): string {
+  const lines = [`$ ${entry.command}`];
+  if (entry.result) {
+    const body = entry.result.rawOutput.trim() || entry.result.summary.trim();
+    if (body) lines.push(body);
+    const keyPart = entry.keyPath
+      ? `${entry.keyPath}${entry.keyAlgorithm ? ` (${entry.keyAlgorithm})` : ""}`
+      : zh
+        ? "系统默认"
+        : "System default";
+    const exitPart =
+      entry.result.exitCode !== null && entry.result.exitCode !== undefined
+        ? ` · exit ${entry.result.exitCode}`
+        : "";
+    lines.push(
+      zh
+        ? `[SSHift] 账号: ${entry.profileName} · 密钥: ${keyPart} · 延迟 ${entry.result.latencyMs}ms${exitPart}`
+        : `[SSHift] Profile: ${entry.profileName} · Key: ${keyPart} · Latency ${entry.result.latencyMs}ms${exitPart}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Global Flex bottom dock live SSH connection test terminal.
+ * Mounted below `<main className="flex-1 overflow-y-auto">` so it NEVER overlaps cards.
+ * Occupies 0px when closed and opens automatically when running or inspecting any SSH test.
+ */
+export function SshTestTerminal() {
+  const { zh } = useI18n();
+  const testLogs = useAppStore((s) => s.testLogs);
+  const terminalOpen = useAppStore((s) => s.terminalOpen);
+  const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
+  const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
+  const activeTerminalTab = useAppStore((s) => s.activeTerminalTab);
+  const testingAll = useAppStore((s) => s.testingAll);
+  const testEndpoint = useAppStore((s) => s.testEndpoint);
+  const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
+  const setActiveTerminalTab = useAppStore((s) => s.setActiveTerminalTab);
+  const setTerminalCollapsed = useAppStore((s) => s.setTerminalCollapsed);
+  const toggleTerminalExpandedHeight = useAppStore((s) => s.toggleTerminalExpandedHeight);
+  const closeTestTerminal = useAppStore((s) => s.closeTestTerminal);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const stats = useMemo(() => {
+    let running = 0;
+    let ok = 0;
+    let fail = 0;
+    for (const e of testLogs) {
+      if (e.status === "running") running++;
+      else if (e.status === "success") ok++;
+      else fail++;
+    }
+    return { total: testLogs.length, running, ok, fail, done: ok + fail };
+  }, [testLogs]);
+
+  const profileCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const e of testLogs) {
+      map.set(e.profileId, (map.get(e.profileId) ?? 0) + 1);
+    }
+    return map;
+  }, [testLogs]);
+
+  if (!terminalOpen || testLogs.length === 0) return null;
+
+  const showBatchSwitcher = testLogs.length >= 2;
+  const activeEntry =
+    activeTerminalTab === "all" && showBatchSwitcher
+      ? null
+      : testLogs.find((e) => e.key === activeTerminalTab) ?? testLogs[testLogs.length - 1];
+  const isBatchView = activeEntry === null;
+
+  const handleCopyOutput = async () => {
+    const text = isBatchView
+      ? [
+          `$ ssh -T (batch · ${testLogs.length} endpoints)`,
+          ...testLogs.map((e) => {
+            const mark = e.status === "success" ? "✓" : e.status === "error" ? "✗" : "...";
+            const preview =
+              e.status === "running"
+                ? zh
+                  ? "测试中..."
+                  : "Testing..."
+                : extractBannerPreview(e.result);
+            const meta =
+              e.result != null
+                ? `${e.keyPath || "default"} · ${e.result.latencyMs}ms${e.result.exitCode !== null ? ` · exit ${e.result.exitCode}` : ""}`
+                : "";
+            return `${mark} ${e.targetHost} (${e.profileName}) — ${preview}${meta ? ` [${meta}]` : ""}`;
+          }),
+        ].join("\n")
+      : formatEntryCopyText(activeEntry, zh);
+    const copied = await copyToClipboard(text);
+    addToast(
+      copied ? "success" : "error",
+      copied
+        ? zh
+          ? "已复制终端测试输出"
+          : "Copied terminal test output"
+        : zh
+          ? "复制失败"
+          : "Copy failed",
+    );
+  };
+
+  return (
+    <section
+      aria-label={zh ? "实时连接测试终端" : "Live SSH Test Terminal"}
+      className="shrink-0 border-t border-border bg-card/95"
+    >
+      {/* Compact Header Bar */}
+      <div className="flex h-9 items-center justify-between gap-2 px-4">
+        <button
+          type="button"
+          onClick={() => setTerminalCollapsed(!terminalCollapsed)}
+          className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
+        >
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="text-[12px] font-semibold tracking-[-0.01em] text-foreground truncate">
+            {zh ? "实时连接测试终端" : "Live SSH Test Terminal"}
+          </span>
+
+          {/* Status Pill */}
+          {isBatchView ? (
+            stats.running > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/12 px-2 py-[1px] font-mono text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                {zh ? `测试中 ${stats.done}/${stats.total}` : `Testing ${stats.done}/${stats.total}`}
+              </span>
+            ) : stats.fail === 0 ? (
+              <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-[1px] font-mono text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                {zh ? `全部通过 ${stats.ok}/${stats.total}` : `All passed ${stats.ok}/${stats.total}`}
+              </span>
+            ) : (
+              <span className="inline-flex items-center rounded-full border border-red-500/30 bg-red-500/12 px-2 py-[1px] font-mono text-[10.5px] font-medium text-red-700 dark:text-red-300">
+                {zh
+                  ? `成功 ${stats.ok} · 失败 ${stats.fail}`
+                  : `${stats.ok} OK · ${stats.fail} Failed`}
+              </span>
+            )
+          ) : activeEntry.status === "running" ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/12 px-2 py-[1px] font-mono text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              {activeEntry.verbose
+                ? zh
+                  ? "-v 诊断中..."
+                  : "Running -v..."
+                : zh
+                  ? "连接中..."
+                  : "Connecting..."}
+            </span>
+          ) : activeEntry.status === "success" ? (
+            <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-[1px] font-mono text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+              {zh ? "认证成功" : "Authenticated"}
+              {activeEntry.result?.exitCode !== null && activeEntry.result?.exitCode !== undefined
+                ? ` · exit ${activeEntry.result.exitCode}`
+                : ""}
+            </span>
+          ) : (
+            <span className="inline-flex items-center rounded-full border border-red-500/30 bg-red-500/12 px-2 py-[1px] font-mono text-[10.5px] font-medium text-red-700 dark:text-red-300">
+              {zh ? "连接失败" : "Failed"}
+              {activeEntry.result?.exitCode !== null && activeEntry.result?.exitCode !== undefined
+                ? ` · exit ${activeEntry.result.exitCode}`
+                : ""}
+            </span>
+          )}
+
+          {terminalCollapsed && activeEntry && (
+            <span className="hidden sm:inline truncate font-mono text-[11px] text-muted-foreground">
+              {activeEntry.targetHost}
+              {activeEntry.result ? ` · ${activeEntry.result.latencyMs}ms` : ""}
+            </span>
+          )}
+        </button>
+
+        {/* Actions */}
+        <div className="flex shrink-0 items-center gap-1">
+          {isBatchView ? (
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={testingAll}
+              onClick={() => void testAllEndpoints()}
+              title={zh ? "重新测试全部已启用连接" : "Re-test all enabled endpoints"}
+            >
+              <RefreshCw className={cn("h-3 w-3", testingAll && "animate-spin")} />
+              <span className="hidden sm:inline">{zh ? "全部重测" : "Re-test All"}</span>
+            </Button>
+          ) : (
+            <>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={activeEntry.status === "running"}
+                onClick={() =>
+                  void testEndpoint(
+                    activeEntry.profileId,
+                    activeEntry.endpointId,
+                    activeEntry.targetHost,
+                    { verbose: false },
+                  )
+                }
+                title={zh ? "重新执行 ssh -T 测试" : "Re-run ssh -T"}
+              >
+                <RefreshCw
+                  className={cn("h-3 w-3", activeEntry.status === "running" && "animate-spin")}
+                />
+                <span className="hidden sm:inline">{zh ? "重测" : "Retry"}</span>
+              </Button>
+              <Button
+                variant={activeEntry.status === "error" ? "subtle" : "ghost"}
+                size="xs"
+                disabled={activeEntry.status === "running"}
+                onClick={() =>
+                  void testEndpoint(
+                    activeEntry.profileId,
+                    activeEntry.endpointId,
+                    activeEntry.targetHost,
+                    { verbose: true },
+                  )
+                }
+                title={
+                  zh
+                    ? "执行 ssh -Tv 输出完整握手与密钥尝试过程（排查 Permission denied）"
+                    : "Run ssh -Tv to inspect full handshake & offered keys"
+                }
+              >
+                <Wrench className="h-3 w-3" />
+                <span>{zh ? "-v 诊断" : "-v Debug"}</span>
+              </Button>
+            </>
+          )}
+
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => void handleCopyOutput()}
+            title={zh ? "复制终端输出" : "Copy output"}
+            aria-label={zh ? "复制终端输出" : "Copy output"}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
+
+          {!terminalCollapsed && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={toggleTerminalExpandedHeight}
+              title={
+                terminalExpandedHeight
+                  ? zh
+                    ? "恢复紧凑高度"
+                    : "Compact height"
+                  : zh
+                    ? "增高终端区域"
+                    : "Expand height"
+              }
+              aria-label={zh ? "切换终端高度" : "Toggle terminal height"}
+            >
+              {terminalExpandedHeight ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          )}
+
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setTerminalCollapsed(!terminalCollapsed)}
+            title={terminalCollapsed ? (zh ? "展开" : "Expand") : zh ? "折叠" : "Collapse"}
+            aria-label={terminalCollapsed ? "Expand" : "Collapse"}
+          >
+            {terminalCollapsed ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={closeTestTerminal}
+            title={zh ? "关闭测试终端" : "Close test terminal"}
+            aria-label={zh ? "关闭测试终端" : "Close test terminal"}
+          >
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Body */}
+      {!terminalCollapsed && (
+        <div className="px-4 pb-3 space-y-2">
+          {/* Multi-entry Chip Switcher (hidden when testing a single endpoint) */}
+          {showBatchSwitcher && (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveTerminalTab("all")}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                  isBatchView
+                    ? "border-foreground/30 bg-foreground text-background"
+                    : "border-border bg-muted/50 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <span>{zh ? "全部汇总" : "Summary"}</span>
+                <span className="font-mono text-[10px] opacity-80">{stats.total}</span>
+              </button>
+              {testLogs.map((entry) => {
+                const selected = !isBatchView && activeEntry?.key === entry.key;
+                const multiForProfile = (profileCounts.get(entry.profileId) ?? 0) > 1;
+                const chipName = multiForProfile
+                  ? `${entry.profileName} · ${entry.targetHost}`
+                  : entry.profileName;
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    onClick={() => setActiveTerminalTab(entry.key)}
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer",
+                      selected
+                        ? "border-foreground/30 bg-foreground text-background font-medium"
+                        : entry.status === "error"
+                          ? "border-red-500/35 bg-red-500/[0.08] text-red-700 dark:text-red-300 hover:bg-red-500/[0.14]"
+                          : "border-border bg-muted/50 text-muted-foreground hover:text-foreground",
+                    )}
+                    title={`${entry.profileName} · ${entry.targetHost}`}
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        entry.status === "running"
+                          ? "bg-sky-400 animate-pulse"
+                          : entry.status === "success"
+                            ? "bg-emerald-500"
+                            : "bg-red-500",
+                      )}
+                    />
+                    <span className="max-w-[160px] truncate">{chipName}</span>
+                    <span className="font-mono text-[10px] opacity-80">
+                      {entry.status === "running"
+                        ? "..."
+                        : entry.status === "success"
+                          ? `${entry.result?.latencyMs ?? 0}ms`
+                          : zh
+                            ? "失败"
+                            : "Fail"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Warm Dark Terminal Output Box */}
+          <div
+            className={cn(
+              "rounded-[9px] border border-black/15 dark:border-white/10 bg-[#1f1e1b] dark:bg-[#141311] px-3.5 py-2.5 font-mono text-[11.5px] leading-[1.6] text-[#ebeae6] overflow-y-auto select-text",
+              terminalExpandedHeight ? "max-h-[320px]" : "max-h-[148px]",
+            )}
+          >
+            {isBatchView ? (
+              <div className="space-y-1">
+                <div className="text-[#8e8c84]">
+                  <span className="text-emerald-400/80">$</span>{" "}
+                  <span className="text-[#f3f2ee]">
+                    ssh -T (batch · {stats.total} {stats.total === 1 ? "endpoint" : "endpoints"})
+                  </span>
+                </div>
+                {testLogs.map((entry) => {
+                  const preview =
+                    entry.status === "running"
+                      ? zh
+                        ? "正在连接握手..."
+                        : "Connecting..."
+                      : extractBannerPreview(entry.result);
+                  return (
+                    <div
+                      key={entry.key}
+                      onClick={() => setActiveTerminalTab(entry.key)}
+                      className={cn(
+                        "group flex items-start justify-between gap-3 rounded-[5px] px-1.5 py-1 transition-colors cursor-pointer hover:bg-white/[0.06]",
+                        entry.status === "error" && "bg-red-500/[0.08]",
+                      )}
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                        <span className="mt-[2px] shrink-0">
+                          {entry.status === "running" ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
+                          ) : entry.status === "success" ? (
+                            <span className="text-emerald-400">✓</span>
+                          ) : (
+                            <span className="text-red-400">✗</span>
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-x-2">
+                            <span className="font-semibold text-[#f5f4f0]">{entry.targetHost}</span>
+                            <span className="text-[10.5px] text-[#9b9990]">
+                              ({entry.profileName})
+                            </span>
+                            <span
+                              className={cn(
+                                "truncate",
+                                entry.status === "error"
+                                  ? "text-red-300"
+                                  : entry.status === "running"
+                                    ? "text-sky-300/85"
+                                    : "text-[#d5d3cc]",
+                              )}
+                            >
+                              {preview}
+                            </span>
+                          </div>
+                          {entry.keyPath && (
+                            <div className="text-[10.5px] text-[#8a8880]">
+                              {entry.keyPath}
+                              {entry.keyAlgorithm ? ` (${entry.keyAlgorithm})` : ""}
+                              {entry.result
+                                ? ` · ${entry.result.latencyMs}ms${entry.result.exitCode !== null ? ` · exit ${entry.result.exitCode}` : ""}`
+                                : ""}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                        {entry.status === "error" && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void testEndpoint(
+                                entry.profileId,
+                                entry.endpointId,
+                                entry.targetHost,
+                                { verbose: true },
+                              );
+                            }}
+                            className="rounded border border-red-400/35 bg-red-500/15 px-1.5 py-[1px] text-[10px] text-red-200 hover:bg-red-500/25 cursor-pointer"
+                          >
+                            {zh ? "-v 诊断" : "-v Debug"}
+                          </button>
+                        )}
+                        <span className="text-[10px] text-[#8a8880] opacity-0 group-hover:opacity-100 transition-opacity">
+                          {zh ? "查看" : "View"} →
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <div>
+                  <span className="text-emerald-400/80">$</span>{" "}
+                  <span className="text-[#f5f4f0]">{activeEntry.command}</span>
+                </div>
+                {activeEntry.status === "running" ? (
+                  <div className="flex items-center gap-2 text-sky-300/90">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>
+                      {zh
+                        ? `正在连接 ${activeEntry.targetHost} 并验证 SSH 密钥...`
+                        : `Connecting to ${activeEntry.targetHost} and verifying SSH key...`}
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {activeEntry.result &&
+                      renderOutputLines(
+                        activeEntry.result.rawOutput,
+                        activeEntry.result.summary,
+                        activeEntry.verbose,
+                      )}
+                    {activeEntry.result && (
+                      <div className="pt-0.5 text-[11px] text-[#9b9990]">
+                        [SSHift]{" "}
+                        {zh ? "账号: " : "Profile: "}
+                        {activeEntry.profileName}
+                        {activeEntry.result.authenticatedUser
+                          ? ` (@${activeEntry.result.authenticatedUser})`
+                          : ""}
+                        {" · "}
+                        {zh ? "密钥: " : "Key: "}
+                        {activeEntry.keyPath || (zh ? "系统默认" : "System default")}
+                        {activeEntry.keyAlgorithm ? ` (${activeEntry.keyAlgorithm})` : ""}
+                        {" · "}
+                        {zh ? `延迟 ${activeEntry.result.latencyMs}ms` : `${activeEntry.result.latencyMs}ms`}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Compact dark SSH test terminal reused inside the SSH Hosts Drawer.
+ */
+export function InlineSshHostTerminal({
+  hostName,
+  alias,
+  keyPath,
+  keyAlgorithm,
+  running,
+  verbose,
+  result,
+  onRetry,
+  onVerboseDebug,
+  onClose,
+}: {
+  hostName: string;
+  alias: string;
+  keyPath: string;
+  keyAlgorithm: string | null;
+  running: boolean;
+  verbose: boolean;
+  result: SshTestResult | null;
+  onRetry: () => void;
+  onVerboseDebug: () => void;
+  onClose: () => void;
+}) {
+  const { zh } = useI18n();
+  const addToast = useAppStore((s) => s.addToast);
+  const command =
+    result?.command || `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`;
+
+  const handleCopy = async () => {
+    const lines = [`$ ${command}`];
+    if (result) {
+      const body = result.rawOutput.trim() || result.summary.trim();
+      if (body) lines.push(body);
+      lines.push(
+        `[SSHift] ${hostName} · ${keyPath || (zh ? "系统默认密钥" : "Default key")}${keyAlgorithm ? ` (${keyAlgorithm})` : ""} · ${result.latencyMs}ms`,
+      );
+    }
+    const ok = await copyToClipboard(lines.join("\n"));
+    addToast(ok ? "success" : "error", ok ? (zh ? "已复制终端输出" : "Copied") : zh ? "复制失败" : "Copy failed");
+  };
+
+  return (
+    <div className="shrink-0 border-t border-border bg-card/95 px-4 py-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate text-[11.5px] font-semibold text-foreground">
+            {hostName}
+          </span>
+          {running ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/12 px-2 py-[1px] font-mono text-[10px] text-sky-700 dark:text-sky-300">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              {zh ? "测试中..." : "Testing..."}
+            </span>
+          ) : result?.success ? (
+            <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-[1px] font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+              {zh ? "握手成功" : "Connected"}
+              {result.exitCode !== null && result.exitCode !== undefined
+                ? ` · exit ${result.exitCode}`
+                : ""}
+            </span>
+          ) : result ? (
+            <span className="inline-flex items-center rounded-full border border-red-500/30 bg-red-500/12 px-2 py-[1px] font-mono text-[10px] text-red-700 dark:text-red-300">
+              {zh ? "连接失败" : "Failed"}
+              {result.exitCode !== null && result.exitCode !== undefined
+                ? ` · exit ${result.exitCode}`
+                : ""}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <Button variant="ghost" size="xs" disabled={running} onClick={onRetry}>
+            <RefreshCw className={cn("h-3 w-3", running && "animate-spin")} />
+            {zh ? "重测" : "Retry"}
+          </Button>
+          <Button
+            variant={result && !result.success ? "subtle" : "ghost"}
+            size="xs"
+            disabled={running}
+            onClick={onVerboseDebug}
+            title={zh ? "使用 ssh -Tv 查看详细握手日志" : "Run ssh -Tv for verbose handshake logs"}
+          >
+            <Wrench className="h-3 w-3" />
+            {zh ? "-v 诊断" : "-v"}
+          </Button>
+          <Button variant="ghost" size="icon-sm" onClick={() => void handleCopy()} title={zh ? "复制输出" : "Copy"}>
+            <Copy className="h-3 w-3" />
+          </Button>
+          <Button variant="ghost" size="icon-sm" onClick={onClose} title={zh ? "关闭" : "Close"}>
+            <X className="h-3 w-3" />
+          </Button>
+        </div>
+      </div>
+
+      <div className="max-h-[150px] overflow-y-auto rounded-[8px] border border-black/15 dark:border-white/10 bg-[#1f1e1b] dark:bg-[#141311] px-3 py-2 font-mono text-[11px] leading-[1.55] text-[#ebeae6] select-text space-y-1">
+        <div>
+          <span className="text-emerald-400/80">$</span>{" "}
+          <span className="text-[#f5f4f0]">{command}</span>
+        </div>
+        {running ? (
+          <div className="flex items-center gap-2 text-sky-300/90">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>
+              {zh ? `正在与 ${alias} 进行 SSH 握手测试...` : `Testing SSH handshake with ${alias}...`}
+            </span>
+          </div>
+        ) : (
+          result && (
+            <>
+              {renderOutputLines(result.rawOutput, result.summary, Boolean(result.verbose))}
+              <div className="pt-0.5 text-[10.5px] text-[#9b9990]">
+                [SSHift] {zh ? "密钥: " : "Key: "}
+                {keyPath || (zh ? "系统默认" : "System default")}
+                {keyAlgorithm ? ` (${keyAlgorithm})` : ""}
+                {" · "}
+                {zh ? `延迟 ${result.latencyMs}ms` : `${result.latencyMs}ms`}
+              </div>
+            </>
+          )
+        )}
+      </div>
+    </div>
+  );
+}

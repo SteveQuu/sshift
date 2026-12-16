@@ -19,6 +19,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
+import { InlineSshHostTerminal } from "@/components/SshTestTerminal";
 import {
   Badge,
   Button,
@@ -176,6 +177,8 @@ export function SshHostsDrawer({
   const [highlightHostId, setHighlightHostId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [terminalHostId, setTerminalHostId] = useState<string | null>(null);
+  const [terminalVerbose, setTerminalVerbose] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SshHost | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -570,6 +573,26 @@ export function SshHostsDrawer({
         ? "管理 VPS / Linux 服务器 SSH 连接，支持终端一键直连与托盘快捷入口"
         : "Manage VPS / Linux server hosts in ~/.ssh/config with 1-click Terminal & tray quick-connect";
 
+  const handleTestHost = (host: SshHost, verbose = false) => {
+    setTerminalHostId(host.id);
+    setTerminalVerbose(verbose);
+    void testSshHost(host.id, { verbose, silentToast: true });
+  };
+
+  const activeTerminalHost =
+    mode === "list" && terminalHostId
+      ? hosts.find((h) => h.id === terminalHostId) ?? null
+      : null;
+  const activeTerminalKeyMeta = activeTerminalHost
+    ? keys.find(
+        (k) =>
+          (activeTerminalHost.keyId && k.id === activeTerminalHost.keyId) ||
+          (activeTerminalHost.keyPath &&
+            (k.displayPath === activeTerminalHost.keyPath ||
+              k.path === activeTerminalHost.keyPath)),
+      ) ?? null
+    : null;
+
   return (
     <>
       <Drawer
@@ -578,6 +601,29 @@ export function SshHostsDrawer({
         title={drawerTitle}
         subtitle={drawerSubtitle}
         widthClass="max-w-[640px]"
+        bottomSlot={
+          activeTerminalHost ? (
+            <InlineSshHostTerminal
+              hostName={activeTerminalHost.name || activeTerminalHost.alias}
+              alias={activeTerminalHost.alias}
+              keyPath={
+                activeTerminalKeyMeta?.displayPath ||
+                activeTerminalHost.keyPath ||
+                activeTerminalHost.keyId ||
+                ""
+              }
+              keyAlgorithm={
+                activeTerminalKeyMeta ? activeTerminalKeyMeta.algorithm.toUpperCase() : null
+              }
+              running={Boolean(testingHosts[activeTerminalHost.id])}
+              verbose={terminalVerbose}
+              result={lastTests[`ssh_host:${activeTerminalHost.id}`] ?? null}
+              onRetry={() => handleTestHost(activeTerminalHost, false)}
+              onVerboseDebug={() => handleTestHost(activeTerminalHost, true)}
+              onClose={() => setTerminalHostId(null)}
+            />
+          ) : undefined
+        }
         footer={
           mode === "form" ? (
             <>
@@ -801,23 +847,34 @@ export function SshHostsDrawer({
                               <Badge variant="warning">{zh ? "待应用" : "Pending"}</Badge>
                             )}
                             {testRes && (
-                              <Badge
-                                variant={testRes.success ? "success" : "destructive"}
-                                title={testRes.rawOutput || testRes.summary}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTerminalHostId(host.id);
+                                  setTerminalVerbose(Boolean(testRes.verbose));
+                                }}
+                                title={
+                                  zh
+                                    ? "点击在下方终端查看完整测试输出"
+                                    : "Click to inspect full test output below"
+                                }
+                                className="cursor-pointer"
                               >
-                                {testRes.success ? (
-                                  <CheckCircle2 className="h-3 w-3" />
-                                ) : (
-                                  <AlertTriangle className="h-3 w-3" />
-                                )}
-                                <span>
-                                  {testRes.success
-                                    ? `${testRes.latencyMs}ms`
-                                    : zh
-                                      ? "未连通"
-                                      : "Failed"}
-                                </span>
-                              </Badge>
+                                <Badge variant={testRes.success ? "success" : "destructive"}>
+                                  {testRes.success ? (
+                                    <CheckCircle2 className="h-3 w-3" />
+                                  ) : (
+                                    <AlertTriangle className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {testRes.success
+                                      ? `${testRes.latencyMs}ms`
+                                      : zh
+                                        ? "未连通"
+                                        : "Failed"}
+                                  </span>
+                                </Badge>
+                              </button>
                             )}
                           </div>
 
@@ -930,7 +987,7 @@ export function SshHostsDrawer({
                                   ? "测试非交互公钥连通性（首次连接需先在终端确认服务器指纹）"
                                   : "Test batch key auth (connect in Terminal first to trust new host key)"
                             }
-                            onClick={() => void testSshHost(host.id)}
+                            onClick={() => handleTestHost(host, false)}
                           >
                             {isTesting ? (
                               <Loader2 className="h-3 w-3 animate-spin" />

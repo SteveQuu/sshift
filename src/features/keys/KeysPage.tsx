@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  Upload,
   UserPlus,
   Wrench,
   X,
@@ -28,10 +29,12 @@ import {
   PLATFORM_PRESETS,
   cn,
   copyToClipboard,
+  deduplicateKeyFilename,
   isKeyReferencedAnywhere,
   isSshHostPreferredKey,
   openExternalUrl,
   parseBackendError,
+  pickOpenAnyFile,
   validateKeyFilename,
 } from "@/lib/utils";
 import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
@@ -240,6 +243,13 @@ export function KeysPage({
   const [renameTarget, setRenameTarget] = useState<SshKeyMeta | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [renaming, setRenaming] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importSourcePath, setImportSourcePath] = useState("");
+  const [importFilename, setImportFilename] = useState("");
+  const [importPurpose, setImportPurpose] = useState<KeyPurpose>("git");
+  const [importPurposeTouched, setImportPurposeTouched] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SshKeyMeta | null>(null);
   const [confirmName, setConfirmName] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -582,6 +592,195 @@ export function KeysPage({
     }
   };
 
+  const openImportModal = () => {
+    setImportSourcePath("");
+    setImportFilename("");
+    setImportPurpose(activeTab === "ssh_host" ? "ssh_host" : "git");
+    setImportPurposeTouched(false);
+    setImportError(null);
+    setImportOpen(true);
+  };
+
+  const suggestImportedFilename = (rawPath: string) => {
+    const normalized = rawPath.trim().replace(/\\/g, "/");
+    const base = normalized.split("/").pop() ?? "";
+    const stripped = base.replace(/\.(pem|key)$/i, "");
+    const cleaned = stripped
+      .replace(/\s+/g, "_")
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .replace(/^\.+/, "")
+      .replace(/\.pub$/i, "")
+      .replace(/_+/g, "_")
+      .replace(/^_|_$/g, "");
+    const fallback = cleaned && !validateKeyFilename(cleaned) ? cleaned : "id_ed25519_imported";
+    return deduplicateKeyFilename(
+      fallback,
+      keys.map((k) => k.filename),
+    );
+  };
+
+  const handlePickImportKeyFile = async () => {
+    try {
+      const picked = await pickOpenAnyFile(
+        zh ? "选择要导入的 SSH 私钥文件" : "Select SSH Private Key File to Import",
+      );
+      if (!picked) return;
+      setImportSourcePath(picked);
+      setImportError(null);
+      setImportFilename(suggestImportedFilename(picked));
+      if (!importPurposeTouched && /\.(pem|key)$/i.test(picked.trim())) {
+        setImportPurpose("ssh_host");
+      }
+    } catch (err) {
+      setImportError(parseBackendError(err).message);
+    }
+  };
+
+  const importValidation = useMemo(() => {
+    const src = importSourcePath.trim();
+    const fname = importFilename.trim();
+    if (!src) {
+      return { valid: false, sourceError: null as string | null, nameError: null as string | null };
+    }
+    const lowSrc = src.toLowerCase();
+    if (lowSrc.endsWith(".ppk")) {
+      return {
+        valid: false,
+        sourceError: zh
+          ? "OpenSSH 不支持直接读取 PuTTY .ppk 格式，请先使用 PuTTYgen 转换为 OpenSSH 格式后再导入。"
+          : "PuTTY .ppk format is not supported directly by OpenSSH. Convert it to OpenSSH format first.",
+        nameError: null,
+      };
+    }
+    if (lowSrc.endsWith(".pub")) {
+      return {
+        valid: false,
+        sourceError: zh
+          ? "你选择的是 .pub 公钥文件，请选择对应的私钥文件（导入时会自动带入同目录的 .pub）。"
+          : "Selected file is a .pub public key. Pick the private key file instead (sibling .pub is copied automatically).",
+        nameError: null,
+      };
+    }
+    if (/\.(zip|tar|gz|tgz|7z|rar)$/i.test(lowSrc)) {
+      return {
+        valid: false,
+        sourceError: zh
+          ? "暂不支持直接导入压缩包，请先解压后再选择里面的私钥文件。"
+          : "Compressed archives are not supported directly. Extract the private key file first.",
+        nameError: null,
+      };
+    }
+    if (!fname) {
+      return { valid: false, sourceError: null, nameError: null };
+    }
+    const fnErr = validateKeyFilename(fname);
+    if (fnErr === "invalid") {
+      return {
+        valid: false,
+        sourceError: null,
+        nameError: zh
+          ? "文件名不能包含路径分隔符、空格、..、以 . 开头或以 .pub 结尾"
+          : "Cannot contain slashes, spaces, '..', start with '.', or end with '.pub'",
+      };
+    }
+    if (fnErr === "reserved") {
+      return {
+        valid: false,
+        sourceError: null,
+        nameError: zh
+          ? "该名称为 OpenSSH 保留文件名，不能用作密钥名"
+          : "Reserved OpenSSH filename cannot be used",
+      };
+    }
+    const conflict = keys.some((k) => k.filename.toLowerCase() === fname.toLowerCase());
+    if (conflict) {
+      return {
+        valid: false,
+        sourceError: null,
+        nameError: zh
+          ? `已存在同名密钥 ~/.ssh/${fname}，请换一个名字`
+          : `Key ~/.ssh/${fname} already exists`,
+      };
+    }
+    return { valid: true, sourceError: null, nameError: null };
+  }, [importSourcePath, importFilename, keys, zh]);
+
+  const handleImportKey = async () => {
+    if (!importValidation.valid || isReadOnly) return;
+    setImporting(true);
+    setImportError(null);
+    try {
+      const res = await api.importKey({
+        sourcePath: importSourcePath.trim(),
+        filename: importFilename.trim(),
+        purpose: importPurpose,
+        draftConfig: draft,
+      });
+      useAppStore.setState((s) => ({
+        keys: res.keys,
+        committedConfig: {
+          ...s.committedConfig,
+          keyPurposes: {
+            ...(s.committedConfig.keyPurposes ?? {}),
+            [res.key.filename]: importPurpose,
+          },
+        },
+        draftConfig: {
+          ...s.draftConfig,
+          keyPurposes: {
+            ...(s.draftConfig.keyPurposes ?? {}),
+            [res.key.filename]: importPurpose,
+          },
+        },
+      }));
+      setImportOpen(false);
+      setImportSourcePath("");
+      setImportFilename("");
+      if (
+        (activeTab === "git" && importPurpose === "ssh_host") ||
+        (activeTab === "ssh_host" && importPurpose === "git") ||
+        activeTab === "unused" ||
+        activeTab === "unsafe"
+      ) {
+        setActiveTab(importPurpose);
+      }
+      setHighlightKeyId(res.key.filename);
+
+      const name = res.key.filename;
+      if (res.copiedSiblingPub) {
+        addToast(
+          "success",
+          zh
+            ? `已导入 ~/.ssh/${name}（已同步复制同名 .pub 并设为 0600 权限）`
+            : `Imported ~/.ssh/${name} with sibling .pub (0600)`,
+        );
+      } else if (res.generatedPub) {
+        addToast(
+          "success",
+          zh
+            ? `已导入 ~/.ssh/${name}，并自动生成对应 .pub 公钥（0600 权限）`
+            : `Imported ~/.ssh/${name} and auto-generated .pub (0600)`,
+        );
+      } else if (res.needsPassphraseForPub) {
+        addToast(
+          "info",
+          zh
+            ? `已导入加密私钥 ~/.ssh/${name}（0600 权限）；如需生成 .pub，可点击「恢复公钥」解锁导出`
+            : `Imported encrypted private key ~/.ssh/${name} (0600); click Restore .pub anytime to export .pub`,
+        );
+      } else {
+        addToast(
+          "success",
+          zh ? `已导入 ~/.ssh/${name}（0600 权限）` : `Imported ~/.ssh/${name} (0600)`,
+        );
+      }
+    } catch (err) {
+      setImportError(parseBackendError(err).message);
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const handleDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -634,6 +833,21 @@ export function KeysPage({
               <Search className="h-3.5 w-3.5" />
             </Button>
           )}
+          <Button
+            variant="outline"
+            disabled={isReadOnly}
+            title={
+              isReadOnly
+                ? readOnlyTip
+                : zh
+                  ? "从本机任意目录导入已有私钥（支持无后缀 / .pem / .key），安全复制到 ~/.ssh/ 并修复 0600 权限"
+                  : "Import an existing private key (extensionless / .pem / .key) into ~/.ssh/ with 0600 permissions"
+            }
+            onClick={openImportModal}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {zh ? "导入已有密钥" : "Import Key"}
+          </Button>
           <Button
             disabled={isReadOnly}
             title={isReadOnly ? readOnlyTip : undefined}
@@ -1448,6 +1662,141 @@ export function KeysPage({
           />
           {customUrlError && (
             <p className="text-[11.5px] text-red-600 dark:text-red-400">{customUrlError}</p>
+          )}
+        </div>
+      </Modal>
+
+      {/* Import Existing SSH Private Key Modal */}
+      <Modal
+        open={importOpen}
+        onClose={importing ? undefined : () => setImportOpen(false)}
+        title={zh ? "导入已有 SSH 私钥" : "Import Existing SSH Key"}
+        subtitle={
+          zh
+            ? "安全复制到 ~/.ssh/ 并自动设置 0600 权限，不改动源文件，私钥内容不经过前端"
+            : "Safely copies into ~/.ssh/ with 0600 permissions without modifying the source file"
+        }
+        widthClass="max-w-md"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={importing}
+                onClick={() => setImportOpen(false)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                size="sm"
+                disabled={importing || isReadOnly || !importValidation.valid}
+                onClick={() => void handleImportKey()}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {importing ? t.common.loading : zh ? "导入到 ~/.ssh/" : "Import into ~/.ssh/"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3.5 text-[12.5px]">
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+              {zh ? "私钥文件" : "Private key file"}
+            </label>
+            <div className="flex items-center gap-2">
+              <Input
+                className="font-mono text-[12px]"
+                value={importSourcePath}
+                disabled={importing}
+                placeholder={zh ? "例如 ~/Downloads/my-server.pem" : "e.g. ~/Downloads/my-server.pem"}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setImportSourcePath(val);
+                  if (importError) setImportError(null);
+                  if (!importFilename.trim() && val.trim()) {
+                    setImportFilename(suggestImportedFilename(val));
+                  }
+                }}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                disabled={importing}
+                onClick={() => void handlePickImportKeyFile()}
+              >
+                {zh ? "选择文件" : "Browse"}
+              </Button>
+            </div>
+            {importValidation.sourceError ? (
+              <p className="mt-1.5 text-[11.5px] text-red-600 dark:text-red-400">
+                {importValidation.sourceError}
+              </p>
+            ) : (
+              <p className="mt-1.5 text-[11px] text-muted-foreground">
+                {zh
+                  ? "支持无后缀 OpenSSH 私钥、.pem、.key。同目录若有同名 .pub 会一起带入；无 .pub 时会自动无损生成。"
+                  : "Supports extensionless OpenSSH keys, .pem, and .key. Copies sibling .pub if present, or auto-generates it."}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+              {zh ? "保存到 ~/.ssh/ 的文件名" : "Filename in ~/.ssh/"}
+            </label>
+            <div className="flex items-center">
+              <span className="inline-flex h-8 shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
+                ~/.ssh/
+              </span>
+              <Input
+                className="rounded-l-none font-mono text-[12px]"
+                value={importFilename}
+                disabled={importing}
+                placeholder="id_ed25519_server"
+                onChange={(e) => {
+                  setImportFilename(e.target.value);
+                  if (importError) setImportError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !importing && importValidation.valid) {
+                    void handleImportKey();
+                  }
+                }}
+              />
+            </div>
+            {importValidation.nameError && (
+              <p className="mt-1.5 text-[11.5px] text-red-600 dark:text-red-400">
+                {importValidation.nameError}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+              {zh ? "用途分类" : "Key purpose"}
+            </label>
+            <SegmentedControl<KeyPurpose>
+              size="sm"
+              value={importPurpose}
+              onChange={(v) => {
+                setImportPurpose(v);
+                setImportPurposeTouched(true);
+              }}
+              options={[
+                { value: "git", label: zh ? "Git 平台账号" : "Git Profile" },
+                { value: "ssh_host", label: zh ? "SSH 主机 / VPS" : "SSH Host / VPS" },
+              ]}
+            />
+          </div>
+
+          {importError && (
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11.5px] text-red-700 dark:text-red-300">
+              {importError}
+            </div>
           )}
         </div>
       </Modal>
