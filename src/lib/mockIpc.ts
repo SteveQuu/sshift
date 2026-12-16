@@ -19,6 +19,8 @@ import type {
   PublishRepoRequest,
   PublishRepoResult,
   RawConfigFileView,
+  RegeneratePublicKeyRequest,
+  RegeneratePublicKeyResult,
   RenameKeyResult,
   RepoSwitchMode,
   RewriteUrlPreview,
@@ -613,6 +615,45 @@ export const mockApi = {
       updatedHosts: 0,
       updatedSigning: 0,
       snapshotId: null,
+    };
+  },
+
+  async readPublicKey(keyId: string): Promise<string | null> {
+    const found = mockState.keys.find((k) => k.id === keyId);
+    return found?.publicKeyText ?? null;
+  },
+
+  async regeneratePublicKey(
+    request: RegeneratePublicKeyRequest,
+  ): Promise<RegeneratePublicKeyResult> {
+    const existing = mockState.keys.find((k) => k.id === request.keyId);
+    if (existing?.publicKeyText) {
+      return {
+        publicKeyText: existing.publicKeyText,
+        publicKeyPath: `~/.ssh/${request.keyId}.pub`,
+        alreadyExisted: true,
+        keys: structuredClone(mockState.keys),
+      };
+    }
+    const comment = request.comment?.trim() || existing?.comment || "";
+    const pubText = comment
+      ? `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5MockRestored ${comment}`
+      : "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5MockRestored";
+    mockState.keys = mockState.keys.map((k) =>
+      k.id === request.keyId
+        ? {
+            ...k,
+            publicKeyPath: `/Users/demo/.ssh/${request.keyId}.pub`,
+            publicKeyText: pubText,
+            comment,
+          }
+        : k,
+    );
+    return {
+      publicKeyText: pubText,
+      publicKeyPath: `~/.ssh/${request.keyId}.pub`,
+      alreadyExisted: false,
+      keys: structuredClone(mockState.keys),
     };
   },
 

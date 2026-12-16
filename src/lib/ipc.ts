@@ -21,6 +21,8 @@ import type {
   PublishRepoRequest,
   PublishRepoResult,
   RawConfigFileView,
+  RegeneratePublicKeyRequest,
+  RegeneratePublicKeyResult,
   RenameKeyResult,
   RepoSwitchMode,
   RewriteUrlPreview,
@@ -99,6 +101,18 @@ export const api = {
   async renameKey(keyId: string, newFilename: string): Promise<RenameKeyResult> {
     if (!isTauriRuntime()) return (await getMockApi()).renameKey(keyId, newFilename);
     return invoke<RenameKeyResult>("rename_key", { keyId, newFilename });
+  },
+
+  async readPublicKey(keyId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return (await getMockApi()).readPublicKey(keyId);
+    return invoke<string | null>("read_public_key", { keyId });
+  },
+
+  async regeneratePublicKey(
+    request: RegeneratePublicKeyRequest,
+  ): Promise<RegeneratePublicKeyResult> {
+    if (!isTauriRuntime()) return (await getMockApi()).regeneratePublicKey(request);
+    return invoke<RegeneratePublicKeyResult>("regenerate_public_key", { request });
   },
 
   async setKeyPurpose(keyId: string, purpose: KeyPurpose | null): Promise<ManagedConfig> {

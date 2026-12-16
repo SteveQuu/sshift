@@ -74,6 +74,8 @@ pub fn run() {
             commands::list_keys,
             commands::generate_key,
             commands::rename_key,
+            commands::read_public_key,
+            commands::regenerate_public_key,
             commands::set_key_purpose,
             commands::fix_key_permissions,
             commands::delete_key,

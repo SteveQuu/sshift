@@ -14,13 +14,14 @@ use crate::core::generator::{
 };
 use crate::core::parser::{contract_tilde, expand_tilde, parse_ssh_config};
 use crate::error::{AppError, AppResult};
+use crate::infra::atomic_fs::atomic_write;
 use crate::infra::perm_fixer::{
     check_key_permission, check_ssh_dir_permission, fix_key_permission, fix_ssh_dir_permission,
 };
 use crate::models::{
     EnvironmentHealth, GenerateKeyRequest, InstalledTerminal, KeyAlgorithm, KeyHostReference,
-    KeyPurpose, KeyReference, ManagedConfig, PlatformKind, SshKeyMeta, SshResolvedConfig,
-    SshTestResult, ToolPaths,
+    KeyPurpose, KeyReference, ManagedConfig, PlatformKind, RegeneratePublicKeyResult, SshKeyMeta,
+    SshResolvedConfig, SshTestResult, ToolPaths,
 };
 
 #[cfg(target_os = "windows")]
@@ -607,7 +608,8 @@ pub fn scan_ssh_keys(
             || name.contains("ecdsa")
             || refs_map.contains_key(&lookup)
             || host_refs_map.contains_key(&lookup)
-            || ext_refs_map.contains_key(&lookup);
+            || ext_refs_map.contains_key(&lookup)
+            || purpose_map.contains_key(&lookup);
 
         // Only inspect .pub-less files if they look like a key or pass `ssh-keygen -lf`
         if pub_opt.is_none() && !likely_key_name {
@@ -680,6 +682,7 @@ pub fn scan_ssh_keys(
             && !refs_map.contains_key(&lookup)
             && !host_refs_map.contains_key(&lookup)
             && !ext_refs_map.contains_key(&lookup)
+            && !purpose_map.contains_key(&lookup)
         {
             continue;
         }
@@ -903,6 +906,279 @@ pub fn delete_ssh_key_to_trash(
     }
 
     Ok(())
+}
+
+/// Read the live `~/.ssh/<key_id>.pub` file from disk without ever touching private key bytes.
+/// Returns `Ok(None)` when the `.pub` file does not exist or is empty.
+pub fn read_ssh_public_key(paths: &PathContext, key_id: &str) -> AppResult<Option<String>> {
+    let filename = validate_safe_key_filename(key_id)?;
+    let pub_path = paths.ssh_dir.join(format!("{filename}.pub"));
+    let meta = match fs::symlink_metadata(&pub_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::Validation(format!(
+            "Refusing to read non-regular public key file: ~/.ssh/{filename}.pub"
+        )));
+    }
+    if meta.len() > 65_536 {
+        return Err(AppError::Validation(format!(
+            "Public key file is unexpectedly large: ~/.ssh/{filename}.pub"
+        )));
+    }
+    let raw = fs::read_to_string(&pub_path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if contains_private_key_header(trimmed) {
+        return Err(AppError::Validation(format!(
+            "Refusing to read ~/.ssh/{filename}.pub because it contains a private key header"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+#[cfg(unix)]
+struct TempAskpassGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl TempAskpassGuard {
+    fn create() -> AppResult<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!("sshift-askpass-{}.sh", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)?;
+        file.write_all(b"#!/bin/sh\nprintf '%s\\n' \"$SSHIFT_ASKPASS_SECRET\"\n")?;
+        file.sync_all()?;
+        Ok(Self { path })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempAskpassGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn looks_like_passphrase_error(stderr: &str) -> bool {
+    let low = stderr.to_lowercase();
+    low.contains("passphrase")
+        || low.contains("incorrect")
+        || low.contains("decrypt")
+        || low.contains("load failed")
+}
+
+/// Regenerate a missing `~/.ssh/<key_id>.pub` from its private key via native `ssh-keygen -y`.
+/// Never reads private key bytes in Rust, and never overwrites an existing non-empty `.pub` file.
+pub fn regenerate_ssh_public_key(
+    paths: &PathContext,
+    config: &ManagedConfig,
+    tool_paths: &ToolPaths,
+    key_id: &str,
+    passphrase: Option<&str>,
+    comment: Option<&str>,
+) -> AppResult<RegeneratePublicKeyResult> {
+    let filename = validate_safe_key_filename(key_id)?;
+    let priv_path = paths.ssh_dir.join(&filename);
+    let pub_path = paths.ssh_dir.join(format!("{filename}.pub"));
+
+    let priv_meta = match fs::symlink_metadata(&priv_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound(format!("~/.ssh/{filename}")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if priv_meta.file_type().is_symlink() || !priv_meta.file_type().is_file() {
+        return Err(AppError::Validation(format!(
+            "Refusing to derive public key from non-regular file: ~/.ssh/{filename}"
+        )));
+    }
+
+    // Never overwrite an existing non-empty `.pub` file
+    if let Some(existing) = read_ssh_public_key(paths, &filename)? {
+        let keys = scan_ssh_keys(paths, config, tool_paths)?;
+        return Ok(RegeneratePublicKeyResult {
+            public_key_text: existing,
+            public_key_path: contract_tilde(&pub_path, &paths.home_dir),
+            already_existed: true,
+            keys,
+        });
+    }
+
+    let custom_comment = match comment {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if contains_control_chars(trimmed) {
+                return Err(AppError::Validation(
+                    "Public key comment must be a single line without control characters"
+                        .to_string(),
+                ));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
+    let provided_pass = passphrase.unwrap_or("");
+
+    let out = if provided_pass.is_empty() {
+        let mut cmd = std_cmd(&keygen_bin);
+        cmd.args(["-y", "-P", "", "-f"])
+            .arg(&priv_path)
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env_remove("DISPLAY")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null());
+        cmd.output()?
+    } else {
+        #[cfg(unix)]
+        {
+            let askpass = TempAskpassGuard::create()?;
+            let mut cmd = std_cmd(&keygen_bin);
+            cmd.args(["-y", "-f"])
+                .arg(&priv_path)
+                .env("SSH_ASKPASS", &askpass.path)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", ":0")
+                .env("SSHIFT_ASKPASS_SECRET", provided_pass)
+                .stdin(Stdio::null());
+            cmd.output()?
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = std_cmd(&keygen_bin);
+            cmd.args(["-y", "-P"])
+                .arg(provided_pass)
+                .arg("-f")
+                .arg(&priv_path)
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env_remove("DISPLAY")
+                .env_remove("SSH_ASKPASS")
+                .stdin(Stdio::null());
+            cmd.output()?
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if provided_pass.is_empty() {
+            if looks_like_passphrase_error(&stderr)
+                || probe_key_has_passphrase(&keygen_bin, &priv_path) == Some(true)
+            {
+                return Err(AppError::PassphraseRequired);
+            }
+        } else if looks_like_passphrase_error(&stderr) {
+            return Err(AppError::Validation(
+                "Incorrect passphrase for this private key".to_string(),
+            ));
+        }
+        return Err(AppError::CommandFailed {
+            cmd: keygen_bin,
+            detail: if stderr.is_empty() {
+                "ssh-keygen -y failed to derive public key".to_string()
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let derived_raw = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if derived_raw.is_empty()
+        || contains_private_key_header(derived_raw)
+        || contains_control_chars(derived_raw)
+    {
+        return Err(AppError::Other(
+            "ssh-keygen produced an invalid public key output".to_string(),
+        ));
+    }
+
+    let mut parts = derived_raw.split_whitespace();
+    let key_type = parts.next().unwrap_or("");
+    let key_blob = parts.next().unwrap_or("");
+    let valid_prefix = key_type.starts_with("ssh-")
+        || key_type.starts_with("ecdsa-")
+        || key_type.starts_with("sk-");
+    if !valid_prefix || key_blob.is_empty() {
+        return Err(AppError::Other(format!(
+            "Unexpected public key format returned by ssh-keygen: {key_type}"
+        )));
+    }
+
+    // Recover original comment embedded in OpenSSH private key metadata when caller didn't specify one
+    let recovered_comment = if custom_comment.is_some() {
+        custom_comment
+    } else {
+        std_cmd(&keygen_bin)
+            .args(["-lf"])
+            .arg(&priv_path)
+            .args(["-E", "sha256"])
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env_remove("DISPLAY")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let first = s.lines().next()?;
+                let (_, _, _, c) = parse_keygen_fingerprint_line(first);
+                let c = c.trim().to_string();
+                if c.is_empty() || c.eq_ignore_ascii_case("no comment") || contains_control_chars(&c)
+                {
+                    None
+                } else {
+                    Some(c)
+                }
+            })
+    };
+
+    let public_key_text = match recovered_comment {
+        Some(c) => format!("{key_type} {key_blob} {c}"),
+        None => format!("{key_type} {key_blob}"),
+    };
+
+    // Final non-destructive guard before writing
+    if let Some(existing) = read_ssh_public_key(paths, &filename)? {
+        let keys = scan_ssh_keys(paths, config, tool_paths)?;
+        return Ok(RegeneratePublicKeyResult {
+            public_key_text: existing,
+            public_key_path: contract_tilde(&pub_path, &paths.home_dir),
+            already_existed: true,
+            keys,
+        });
+    }
+
+    atomic_write(&pub_path, &format!("{public_key_text}\n"), false)?;
+    let keys = scan_ssh_keys(paths, config, tool_paths)?;
+    Ok(RegeneratePublicKeyResult {
+        public_key_text,
+        public_key_path: contract_tilde(&pub_path, &paths.home_dir),
+        already_existed: false,
+        keys,
+    })
 }
 
 /// Interpret `ssh -T` output across GitHub / GitLab / Gitee / Bitbucket / Gitea / custom servers.
@@ -2458,5 +2734,135 @@ mod tests {
             std::os::unix::fs::symlink(&target, ctx.ssh_dir.join("id_ed25519_link")).unwrap();
             assert!(rename_ssh_key_files(&ctx, "id_ed25519_link", "id_ed25519_new").is_err());
         }
+    }
+
+    #[test]
+    fn regenerates_missing_pub_key_without_overwriting_existing_and_handles_passphrase() {
+        // Skip only if ssh-keygen binary is absent in the test environment
+        if std_cmd("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        let cfg = ManagedConfig::default();
+        let tools = ToolPaths::default();
+
+        // 1. Unencrypted key: delete .pub, verify read returns None, then regenerate and verify comment + key match
+        let plain_path = ctx.ssh_dir.join("id_ed25519_plain");
+        let status = std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "alice@example.com", "-f"])
+            .arg(&plain_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let orig_plain_pub = fs::read_to_string(ctx.ssh_dir.join("id_ed25519_plain.pub"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        fs::remove_file(ctx.ssh_dir.join("id_ed25519_plain.pub")).unwrap();
+        assert_eq!(read_ssh_public_key(&ctx, "id_ed25519_plain").unwrap(), None);
+
+        let restored = regenerate_ssh_public_key(&ctx, &cfg, &tools, "id_ed25519_plain", None, None)
+            .unwrap();
+        assert!(!restored.already_existed);
+        assert_eq!(restored.public_key_text, orig_plain_pub);
+        assert_eq!(
+            read_ssh_public_key(&ctx, "id_ed25519_plain").unwrap().as_deref(),
+            Some(orig_plain_pub.as_str())
+        );
+
+        // 2. Existing .pub must NOT be overwritten even if custom comment was manually edited
+        let custom_existing = format!(
+            "{} custom-manual-note",
+            orig_plain_pub.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+        );
+        fs::write(
+            ctx.ssh_dir.join("id_ed25519_plain.pub"),
+            format!("{custom_existing}\n"),
+        )
+        .unwrap();
+        let skipped = regenerate_ssh_public_key(
+            &ctx,
+            &cfg,
+            &tools,
+            "id_ed25519_plain",
+            None,
+            Some("should-not-overwrite"),
+        )
+        .unwrap();
+        assert!(skipped.already_existed);
+        assert_eq!(skipped.public_key_text, custom_existing);
+
+        // 3. Encrypted key with passphrase: empty pass -> PassphraseRequired, wrong pass -> Err, right pass -> exact match
+        let enc_path = ctx.ssh_dir.join("id_ed25519_enc");
+        let enc_pass = "t3st-p@ss!#'\"$word";
+        let status_enc = std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", enc_pass, "-C", "vault@example.com", "-f"])
+            .arg(&enc_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status_enc.success());
+        let orig_enc_pub = fs::read_to_string(ctx.ssh_dir.join("id_ed25519_enc.pub"))
+            .unwrap()
+            .trim()
+            .to_string();
+        fs::remove_file(ctx.ssh_dir.join("id_ed25519_enc.pub")).unwrap();
+
+        let err_missing = regenerate_ssh_public_key(&ctx, &cfg, &tools, "id_ed25519_enc", None, None)
+            .unwrap_err();
+        assert_eq!(err_missing.code(), "PASSPHRASE_REQUIRED");
+
+        let err_wrong = regenerate_ssh_public_key(
+            &ctx,
+            &cfg,
+            &tools,
+            "id_ed25519_enc",
+            Some("wrong-passphrase"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_wrong.code(), "VALIDATION_ERROR");
+
+        let restored_enc = regenerate_ssh_public_key(
+            &ctx,
+            &cfg,
+            &tools,
+            "id_ed25519_enc",
+            Some(enc_pass),
+            None,
+        )
+        .unwrap();
+        assert!(!restored_enc.already_existed);
+        let orig_enc_key_only = orig_enc_pub
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            restored_enc.public_key_text == orig_enc_pub
+                || restored_enc.public_key_text == orig_enc_key_only
+        );
+
+        // Passing an explicit comment appends it to the restored .pub cleanly
+        fs::remove_file(ctx.ssh_dir.join("id_ed25519_enc.pub")).unwrap();
+        let restored_enc_comment = regenerate_ssh_public_key(
+            &ctx,
+            &cfg,
+            &tools,
+            "id_ed25519_enc",
+            Some(enc_pass),
+            Some("vault@example.com"),
+        )
+        .unwrap();
+        assert!(!restored_enc_comment.already_existed);
+        assert_eq!(restored_enc_comment.public_key_text, orig_enc_pub);
     }
 }

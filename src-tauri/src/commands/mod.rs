@@ -31,8 +31,8 @@ use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
     delete_ssh_key_to_trash, detect_installed_terminals, generate_ssh_key,
     open_ssh_host_in_terminal, probe_environment, probe_git_health, probe_ssh_identity,
-    rename_ssh_key_files, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
-    test_ssh_host_connectivity, validate_safe_key_filename,
+    read_ssh_public_key, regenerate_ssh_public_key, rename_ssh_key_files, resolve_ssh_host,
+    scan_ssh_keys, test_ssh_connection, test_ssh_host_connectivity, validate_safe_key_filename,
 };
 use crate::infra::perm_fixer::{fix_key_permission, fix_ssh_dir_permission};
 use crate::infra::snapshot::{
@@ -47,7 +47,8 @@ use crate::models::{
     CloseBehavior, DiffPreview, DiscoveredSshHost, FileChangeKind, FileDiff, FileHashes,
     GenerateKeyRequest, GitIncludeRule, InstalledEditor, InstalledTerminal, IssueSeverity,
     KeyPurpose, LocalDirStatus, ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode,
-    Protocol, PublishRepoRequest, PublishRepoResult, RawConfigFileView, RenameKeyResult,
+    Protocol, PublishRepoRequest, PublishRepoResult, RawConfigFileView,
+    RegeneratePublicKeyRequest, RegeneratePublicKeyResult, RenameKeyResult,
     RepoSwitchMode, RewriteUrlPreview, RouteStrategy,
     RouteTestResult, RuleKind, RulePackImportMode, RulePackImportPlan, ScanReposResult,
     SmartCloneRequest, SmartCloneResult, SnapshotMeta, SnapshotStorageInfo, SshKeyMeta,
@@ -1074,6 +1075,49 @@ pub async fn rename_key(
     }
     update_tray_menu(&app, &state);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn read_public_key(
+    state: State<'_, AppState>,
+    key_id: String,
+) -> AppResult<Option<String>> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || read_ssh_public_key(&paths, &key_id))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn regenerate_public_key(
+    state: State<'_, AppState>,
+    request: RegeneratePublicKeyRequest,
+) -> AppResult<RegeneratePublicKeyResult> {
+    let _write_guard = state.write_lock.lock().await;
+    let paths = state.paths.clone();
+    let (persisted_cfg, tool_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        (store.config.clone(), store.settings.tool_paths.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let cfg = request.draft_config.as_ref().unwrap_or(&persisted_cfg);
+        regenerate_ssh_public_key(
+            &paths,
+            cfg,
+            &tool_paths,
+            &request.key_id,
+            request.passphrase.as_deref(),
+            request.comment.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]

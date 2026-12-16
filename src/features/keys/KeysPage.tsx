@@ -226,6 +226,17 @@ export function KeysPage({
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fixingId, setFixingId] = useState<string | null>(null);
+  const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [restoreModal, setRestoreModal] = useState<{
+    key: SshKeyMeta;
+    reason: "deleted_on_copy" | "passphrase";
+    needPassphrase: boolean;
+  } | null>(null);
+  const [restorePassphrase, setRestorePassphrase] = useState("");
+  const [restoreComment, setRestoreComment] = useState("");
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoringModalBusy, setRestoringModalBusy] = useState(false);
   const [renameTarget, setRenameTarget] = useState<SshKeyMeta | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [renaming, setRenaming] = useState(false);
@@ -266,20 +277,144 @@ export function KeysPage({
     await handleOpenPlatformUrl(parsed.toString());
   };
 
-  const handleCopyPub = async (k: SshKeyMeta) => {
-    if (!k.publicKeyText) {
-      addToast("warning", t.keys.noPubContent);
+  const openRestoreModal = (
+    k: SshKeyMeta,
+    reason: "deleted_on_copy" | "passphrase",
+    needPassphrase: boolean,
+  ) => {
+    setRestoreModal({ key: k, reason, needPassphrase });
+    setRestorePassphrase("");
+    setRestoreComment(
+      k.comment && k.comment.trim().toLowerCase() !== "no comment" ? k.comment.trim() : "",
+    );
+    setRestoreError(null);
+  };
+
+  const runRestorePublicKey = async (
+    k: SshKeyMeta,
+    opts?: { passphrase?: string; comment?: string; fromModal?: boolean },
+  ) => {
+    const fromModal = Boolean(opts?.fromModal);
+    if (fromModal) {
+      setRestoringModalBusy(true);
+      setRestoreError(null);
+    } else {
+      setRestoringId(k.id);
+    }
+    try {
+      const res = await api.regeneratePublicKey({
+        keyId: k.id,
+        passphrase: opts?.passphrase || null,
+        comment: opts?.comment?.trim() || null,
+        draftConfig: draft,
+      });
+      useAppStore.setState({ keys: res.keys });
+      if (fromModal) {
+        setRestoreModal(null);
+        setRestorePassphrase("");
+        setRestoreComment("");
+        setRestoreError(null);
+      }
+      const copied = await copyToClipboard(res.publicKeyText);
+      addToast(
+        copied ? "success" : "info",
+        res.alreadyExisted
+          ? zh
+            ? `${k.filename}.pub 已存在（未覆盖原文件）${copied ? "，已直接复制公钥" : ""}`
+            : `${k.filename}.pub already exists (kept intact)${copied ? " and copied" : ""}`
+          : zh
+            ? `已重新生成 ~/.ssh/${k.filename}.pub${copied ? " 并复制公钥" : ""}`
+            : `Restored ~/.ssh/${k.filename}.pub${copied ? " and copied public key" : ""}`,
+      );
+    } catch (err) {
+      const parsed = parseBackendError(err);
+      if (parsed.code === "PASSPHRASE_REQUIRED") {
+        if (!fromModal) {
+          openRestoreModal(k, "passphrase", true);
+        } else {
+          setRestoreModal((prev) => (prev ? { ...prev, needPassphrase: true } : prev));
+          setRestoreError(
+            zh
+              ? "该私钥已设置密码短语，请输入密码短语后再恢复公钥"
+              : "This private key is encrypted; enter its passphrase to restore .pub",
+          );
+        }
+      } else if (fromModal) {
+        const low = parsed.message.toLowerCase();
+        setRestoreError(
+          low.includes("incorrect passphrase")
+            ? zh
+              ? "密码短语不正确，请重新输入"
+              : "Incorrect passphrase. Please try again."
+            : parsed.message,
+        );
+      } else {
+        addToast("error", parsed.message);
+      }
+    } finally {
+      if (fromModal) {
+        setRestoringModalBusy(false);
+      } else {
+        setRestoringId(null);
+      }
+    }
+  };
+
+  const handleTriggerRestore = async (k: SshKeyMeta) => {
+    if (isReadOnly) {
+      addToast("warning", readOnlyTip);
       return;
     }
-    const ok = await copyToClipboard(k.publicKeyText);
-    addToast(
-      ok ? "success" : "error",
-      ok
-        ? `${t.common.copied}: ${k.filename}.pub`
-        : zh
-          ? "复制失败，请重试"
-          : "Failed to copy to clipboard",
-    );
+    if (k.hasPassphrase === true) {
+      openRestoreModal(k, "passphrase", true);
+      return;
+    }
+    await runRestorePublicKey(k);
+  };
+
+  const handleCopyPub = async (k: SshKeyMeta) => {
+    if (!k.publicKeyText) {
+      if (k.hasPrivateKey) {
+        await handleTriggerRestore(k);
+      } else {
+        addToast("warning", t.keys.noPubContent);
+      }
+      return;
+    }
+    setCopyingId(k.id);
+    try {
+      const livePub = await api.readPublicKey(k.id);
+      if (!livePub) {
+        await refreshKeys();
+        if (k.hasPrivateKey) {
+          openRestoreModal(k, "deleted_on_copy", k.hasPassphrase === true);
+        } else {
+          addToast(
+            "warning",
+            zh
+              ? `未在磁盘找到 ~/.ssh/${k.filename}.pub，已刷新密钥列表`
+              : `~/.ssh/${k.filename}.pub was not found on disk; key list refreshed`,
+          );
+        }
+        return;
+      }
+      const ok = await copyToClipboard(livePub);
+      if (livePub !== k.publicKeyText) {
+        void refreshKeys();
+      }
+      addToast(
+        ok ? "success" : "error",
+        ok
+          ? `${t.common.copied}: ${k.filename}.pub`
+          : zh
+            ? "复制失败，请重试"
+            : "Failed to copy to clipboard",
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    } finally {
+      setCopyingId(null);
+    }
   };
 
   const handleFixPerm = async (k: SshKeyMeta) => {
@@ -742,6 +877,19 @@ export function KeysPage({
                             </Badge>
                           )}
                           {!k.hasPrivateKey && <Badge variant="info">{t.keys.pubOnly}</Badge>}
+                          {k.hasPrivateKey && !k.publicKeyText && (
+                            <Badge
+                              variant="warning"
+                              title={
+                                zh
+                                  ? "未找到对应的 .pub 公钥文件，但私钥完好，可点击「恢复公钥」无损重新生成（指纹不变）"
+                                  : "Missing .pub file while the private key is intact — click Restore .pub to regenerate without changing the fingerprint"
+                              }
+                            >
+                              <AlertTriangle className="h-3 w-3" />
+                              {zh ? "缺少 .pub" : "Missing .pub"}
+                            </Badge>
+                          )}
                           {k.hasPrivateKey && (
                             <Badge
                               variant={k.permissionOk ? "success" : "destructive"}
@@ -813,16 +961,41 @@ export function KeysPage({
                               {fixingId === k.id ? "..." : t.keys.fixPerm}
                             </Button>
                           )}
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={!k.publicKeyText}
-                            title={!k.publicKeyText ? t.keys.noPubContent : undefined}
-                            onClick={() => void handleCopyPub(k)}
-                          >
-                            <Copy className="h-3 w-3" />
-                            {t.keys.copyPub}
-                          </Button>
+                          {!k.publicKeyText && k.hasPrivateKey ? (
+                            <Button
+                              variant="subtle"
+                              size="xs"
+                              disabled={isReadOnly || restoringId === k.id}
+                              title={
+                                isReadOnly
+                                  ? readOnlyTip
+                                  : zh
+                                    ? `从私钥无损重新生成 ~/.ssh/${k.filename}.pub 并复制公钥（指纹不变）`
+                                    : `Restore ~/.ssh/${k.filename}.pub from private key and copy (fingerprint unchanged)`
+                              }
+                              onClick={() => void handleTriggerRestore(k)}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              {restoringId === k.id
+                                ? zh
+                                  ? "恢复中..."
+                                  : "Restoring..."
+                                : zh
+                                  ? "恢复公钥"
+                                  : "Restore .pub"}
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={!k.publicKeyText || copyingId === k.id}
+                              title={!k.publicKeyText ? t.keys.noPubContent : undefined}
+                              onClick={() => void handleCopyPub(k)}
+                            >
+                              <Copy className="h-3 w-3" />
+                              {copyingId === k.id ? "..." : t.keys.copyPub}
+                            </Button>
+                          )}
                           {inManagedUse ? (
                             <Button
                               variant="outline"
@@ -1045,6 +1218,30 @@ export function KeysPage({
                         <pre className="overflow-x-auto rounded-md border border-border bg-card p-2.5 font-mono text-[11px] text-foreground/90 select-all">
                           {k.publicKeyText}
                         </pre>
+                      ) : k.hasPrivateKey ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200">
+                          <span>
+                            {zh
+                              ? `未找到 ~/.ssh/${k.filename}.pub，但私钥完好；可无损重新导出同名 .pub（指纹不变，无需重新上传到平台或服务器）。`
+                              : `~/.ssh/${k.filename}.pub is missing, but the private key is intact. Regenerating restores the exact same public key & fingerprint.`}
+                          </span>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={isReadOnly || restoringId === k.id}
+                            title={isReadOnly ? readOnlyTip : undefined}
+                            onClick={() => void handleTriggerRestore(k)}
+                          >
+                            <KeyRound className="h-3 w-3" />
+                            {restoringId === k.id
+                              ? zh
+                                ? "恢复中..."
+                                : "Restoring..."
+                              : zh
+                                ? "重新生成并复制公钥"
+                                : "Restore & Copy .pub"}
+                          </Button>
+                        </div>
                       ) : (
                         <p className="text-[11.5px] text-muted-foreground">{t.keys.noPubContent}</p>
                       )}
@@ -1253,6 +1450,154 @@ export function KeysPage({
             <p className="text-[11.5px] text-red-600 dark:text-red-400">{customUrlError}</p>
           )}
         </div>
+      </Modal>
+
+      {/* Restore Missing .pub Public Key Modal */}
+      <Modal
+        open={Boolean(restoreModal)}
+        onClose={
+          restoringModalBusy
+            ? undefined
+            : () => {
+                setRestoreModal(null);
+                setRestorePassphrase("");
+                setRestoreError(null);
+              }
+        }
+        title={
+          restoreModal?.reason === "deleted_on_copy"
+            ? zh
+              ? "公钥文件不存在，是否重新生成？"
+              : "Public Key File Missing — Restore?"
+            : zh
+              ? "恢复 SSH 公钥文件（.pub）"
+              : "Restore SSH Public Key (.pub)"
+        }
+        subtitle={restoreModal ? `~/.ssh/${restoreModal.key.filename}.pub` : undefined}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={restoringModalBusy}
+                onClick={() => {
+                  setRestoreModal(null);
+                  setRestorePassphrase("");
+                  setRestoreError(null);
+                }}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                size="sm"
+                disabled={
+                  restoringModalBusy ||
+                  isReadOnly ||
+                  Boolean(restoreModal?.needPassphrase && !restorePassphrase)
+                }
+                title={isReadOnly ? readOnlyTip : undefined}
+                onClick={() => {
+                  if (!restoreModal) return;
+                  void runRestorePublicKey(restoreModal.key, {
+                    passphrase: restoreModal.needPassphrase ? restorePassphrase : undefined,
+                    comment: restoreComment,
+                    fromModal: true,
+                  });
+                }}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {restoringModalBusy
+                  ? t.common.loading
+                  : zh
+                    ? "重新生成并复制"
+                    : "Restore & Copy"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        {restoreModal && (
+          <div className="space-y-3 text-[12.5px]">
+            <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-3 py-2 text-[11.5px] leading-relaxed text-sky-900 dark:text-sky-200">
+              {restoreModal.reason === "deleted_on_copy"
+                ? zh
+                  ? `未在磁盘找到 ~/.ssh/${restoreModal.key.filename}.pub（可能已被外部删除），但私钥文件仍完好。重新生成仅从私钥推导公钥，指纹完全不变，已上传到 GitHub / 服务器的公钥不会失效；若 .pub 已存在也不会覆盖原文件。`
+                  : `~/.ssh/${restoreModal.key.filename}.pub was not found on disk, but the private key is intact. Restoring derives the identical public key & fingerprint without modifying the private key or overwriting any existing .pub.`
+                : zh
+                  ? `该私钥设置了密码短语，需要输入一次密码解锁后由原生 ssh-keygen 导出 ~/.ssh/${restoreModal.key.filename}.pub（密码仅用于本次解锁，不落盘、不记录日志；导出后指纹完全不变）。`
+                  : `This private key is protected by a passphrase. Enter it once so native ssh-keygen can derive ~/.ssh/${restoreModal.key.filename}.pub (never stored or logged; fingerprint stays identical).`}
+            </div>
+
+            {restoreModal.needPassphrase && (
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+                  {zh ? "私钥密码短语（Passphrase）" : "Private key passphrase"}
+                </label>
+                <Input
+                  autoFocus
+                  type="password"
+                  value={restorePassphrase}
+                  disabled={restoringModalBusy}
+                  placeholder={zh ? "输入私钥密码短语" : "Enter passphrase"}
+                  onChange={(e) => {
+                    setRestorePassphrase(e.target.value);
+                    if (restoreError) setRestoreError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      !restoringModalBusy &&
+                      !isReadOnly &&
+                      restorePassphrase
+                    ) {
+                      void runRestorePublicKey(restoreModal.key, {
+                        passphrase: restorePassphrase,
+                        comment: restoreComment,
+                        fromModal: true,
+                      });
+                    }
+                  }}
+                />
+              </div>
+            )}
+
+            {restoreModal.needPassphrase && (
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+                  {zh ? "公钥末尾备注（可选）" : "Public key comment (optional)"}
+                </label>
+                <Input
+                  className="font-mono text-[12px]"
+                  value={restoreComment}
+                  disabled={restoringModalBusy}
+                  placeholder={zh ? "留空则无备注，例如 you@example.com" : "Optional, e.g. you@example.com"}
+                  onChange={(e) => setRestoreComment(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      !restoringModalBusy &&
+                      !isReadOnly &&
+                      restorePassphrase
+                    ) {
+                      void runRestorePublicKey(restoreModal.key, {
+                        passphrase: restorePassphrase,
+                        comment: restoreComment,
+                        fromModal: true,
+                      });
+                    }
+                  }}
+                />
+              </div>
+            )}
+
+            {restoreError && (
+              <p className="text-[11.5px] text-red-600 dark:text-red-400">{restoreError}</p>
+            )}
+          </div>
+        )}
       </Modal>
 
       {/* Rename SSH Key Modal */}

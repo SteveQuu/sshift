@@ -15,6 +15,9 @@ pub enum AppError {
     #[error("Key is still referenced by active profile endpoints: {0}")]
     KeyInUse(String),
 
+    #[error("Passphrase is required to unlock this private key")]
+    PassphraseRequired,
+
     #[error("Resource not found: {0}")]
     NotFound(String),
 
@@ -45,6 +48,7 @@ impl AppError {
             AppError::ExternalModification(_) => "EXTERNAL_MODIFICATION",
             AppError::Validation(_) => "VALIDATION_ERROR",
             AppError::KeyInUse(_) => "KEY_IN_USE",
+            AppError::PassphraseRequired => "PASSPHRASE_REQUIRED",
             AppError::NotFound(_) => "NOT_FOUND",
             AppError::CommandFailed { .. } => "COMMAND_FAILED",
             AppError::Io(_) => "IO_ERROR",

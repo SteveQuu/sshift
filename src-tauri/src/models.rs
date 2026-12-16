@@ -1073,6 +1073,41 @@ pub struct RenameKeyResult {
     pub snapshot_id: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegeneratePublicKeyRequest {
+    pub key_id: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub draft_config: Option<ManagedConfig>,
+}
+
+impl std::fmt::Debug for RegeneratePublicKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegeneratePublicKeyRequest")
+            .field("key_id", &self.key_id)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("comment", &self.comment)
+            .field("draft_config", &self.draft_config.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegeneratePublicKeyResult {
+    pub public_key_text: String,
+    pub public_key_path: String,
+    pub already_existed: bool,
+    pub keys: Vec<SshKeyMeta>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotStorageInfo {

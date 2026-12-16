@@ -654,6 +654,20 @@ export interface RenameKeyResult {
   snapshotId: string | null;
 }
 
+export interface RegeneratePublicKeyRequest {
+  keyId: string;
+  passphrase?: string | null;
+  comment?: string | null;
+  draftConfig?: ManagedConfig | null;
+}
+
+export interface RegeneratePublicKeyResult {
+  publicKeyText: string;
+  publicKeyPath: string;
+  alreadyExisted: boolean;
+  keys: SshKeyMeta[];
+}
+
 export interface SnapshotStorageInfo {
   dirPath: string;
   displayPath: string;
