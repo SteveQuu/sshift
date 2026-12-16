@@ -115,34 +115,33 @@ function buildSshConfigPreview(profile: Profile, ep: SshEndpoint): string {
   return lines.join("\n");
 }
 
-function ParamTile({
+function KeyValueCell({
   label,
   value,
   sub,
   mono = false,
-  action,
+  className,
 }: {
   label: string;
   value: React.ReactNode;
   sub?: string;
   mono?: boolean;
-  action?: React.ReactNode;
+  className?: string;
 }) {
   return (
-    <div className="flex items-start justify-between gap-2 rounded-[9px] border border-border/75 bg-muted/25 px-3.5 py-2.5 min-w-0">
-      <div className="min-w-0 flex-1">
-        <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
-        <div
-          className={cn(
-            "mt-1 text-[12.5px] font-medium text-foreground break-all",
-            mono && "font-mono text-[12px]",
-          )}
-        >
-          {value}
-        </div>
-        {sub && <div className="mt-0.5 text-[11px] text-muted-foreground break-words">{sub}</div>}
+    <div className={cn("min-w-0 px-4 py-3", className)}>
+      <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
+      <div
+        className={cn(
+          "mt-1 text-[12.5px] font-medium text-foreground break-words",
+          mono && "font-mono text-[12px]",
+        )}
+      >
+        {value}
       </div>
-      {action && <div className="shrink-0 self-center">{action}</div>}
+      {sub && (
+        <div className="mt-0.5 text-[11px] text-muted-foreground break-words">{sub}</div>
+      )}
     </div>
   );
 }
@@ -338,7 +337,17 @@ export function ProfileWorkbench({
         ? primaryEp.hostname
         : primaryEp.aliases[0] || primaryEp.hostname
       : "";
-    const primaryTest = primaryEp ? lastTests[primaryEp.id] : undefined;
+    const endpointTests = p.endpoints.map((ep) => ({
+      ep,
+      target: ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname,
+      res: lastTests[ep.id],
+    }));
+    const failedEndpointTest = endpointTests.find((x) => x.res && !x.res.success) ?? null;
+    const passedEndpointCount = endpointTests.filter((x) => x.res?.success).length;
+    const spotlightEndpointTest =
+      failedEndpointTest ?? endpointTests.find((x) => Boolean(x.res)) ?? null;
+    const debugEndpointTarget =
+      failedEndpointTest ?? (primaryEp ? { ep: primaryEp, target: primaryTarget } : null);
     const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
     const allEndpointsCommitted =
       p.endpoints.length > 0 &&
@@ -390,6 +399,7 @@ export function ProfileWorkbench({
           })),
       );
     const remoteRules = pRules.filter((r) => r.kind === "remote_url");
+    const matchingRowCount = gitdirItems.length + remoteRules.length;
 
     // 4 Diagnostic checks for Tab 4
     const keyPermBad = profileKeys.find((item) => item.meta?.hasPrivateKey && !item.meta.permissionOk);
@@ -401,7 +411,7 @@ export function ProfileWorkbench({
     const hasDiagnosticAlert =
       Boolean(keyPermBad) ||
       pIssues.some((i) => i.severity === "error") ||
-      Boolean(primaryTest && !primaryTest.success);
+      Boolean(failedEndpointTest);
 
     const tabs: Array<{
       id: DetailTab;
@@ -425,7 +435,7 @@ export function ProfileWorkbench({
         id: "matching",
         label: zh ? "目录自动匹配" : "Auto-Matching",
         icon: FolderGit2,
-        badge: activeRules.length > 0 ? String(activeRules.length) : undefined,
+        badge: matchingRowCount > 0 ? String(matchingRowCount) : undefined,
       },
       {
         id: "diagnostics",
@@ -456,28 +466,36 @@ export function ProfileWorkbench({
                     <Badge variant="outline">{zh ? "已停用" : "Disabled"}</Badge>
                   ) : !allEndpointsCommitted && p.endpoints.length > 0 ? (
                     <Badge variant="warning">{zh ? "待应用" : "Pending"}</Badge>
-                  ) : primaryTest ? (
+                  ) : spotlightEndpointTest?.res ? (
                     <button
                       type="button"
                       onClick={() =>
-                        primaryEp && inspectEndpointTest(p.id, primaryEp.id, primaryTarget)
+                        inspectEndpointTest(
+                          p.id,
+                          spotlightEndpointTest.ep.id,
+                          spotlightEndpointTest.target,
+                        )
                       }
                       title={
                         zh ? "点击在实时测试终端查看输出" : "Click to inspect test terminal output"
                       }
                       className="cursor-pointer"
                     >
-                      <Badge variant={primaryTest.success ? "success" : "destructive"}>
-                        {primaryTest.success ? (
-                          <CheckCircle2 className="h-3 w-3" />
-                        ) : (
+                      <Badge variant={failedEndpointTest ? "destructive" : "success"}>
+                        {failedEndpointTest ? (
                           <AlertTriangle className="h-3 w-3" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3" />
                         )}
-                        {primaryTest.success
-                          ? `${zh ? "已连接" : "Connected"} · ${primaryTest.latencyMs}ms`
-                          : zh
-                            ? "连接失败"
-                            : "Failed"}
+                        {failedEndpointTest
+                          ? p.endpoints.length > 1
+                            ? `${zh ? "部分失败" : "Failed"} · ${failedEndpointTest.target}`
+                            : zh
+                              ? "连接失败"
+                              : "Failed"
+                          : p.endpoints.length > 1
+                            ? `${zh ? "已连接" : "Connected"} ${passedEndpointCount}/${p.endpoints.length}`
+                            : `${zh ? "已连接" : "Connected"} · ${spotlightEndpointTest.res.latencyMs}ms`}
                       </Badge>
                     </button>
                   ) : null}
@@ -492,24 +510,15 @@ export function ProfileWorkbench({
                     </Badge>
                   )}
                 </div>
-                <p className="mt-1 text-[12.5px] text-muted-foreground break-all">
-                  <span>{p.gitUserName}</span>
-                  <span className="mx-1 opacity-60">&lt;{p.gitUserEmail}&gt;</span>
-                  {primaryTarget && (
-                    <>
-                      <span className="mx-1.5 opacity-45">·</span>
-                      <span>
-                        {zh ? "绑定主机 " : "Host "}
-                        <span className="font-mono text-foreground/85">{primaryTarget}</span>
-                        {p.endpoints.length > 1
-                          ? zh
-                            ? ` 等 ${p.endpoints.length} 个端点`
-                            : ` (+${p.endpoints.length - 1} more)`
-                          : ""}
-                      </span>
-                    </>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-muted-foreground">
+                  <span className="font-medium text-foreground/85">{p.gitUserName}</span>
+                  <span className="font-mono text-[12px] break-words">{p.gitUserEmail}</span>
+                  {p.endpoints.length > 1 && (
+                    <span className="text-[11.5px] text-muted-foreground/80">
+                      · {zh ? `${p.endpoints.length} 个连接端点` : `${p.endpoints.length} endpoints`}
+                    </span>
                   )}
-                </p>
+                </div>
               </div>
             </div>
 
@@ -709,19 +718,12 @@ export function ProfileWorkbench({
         {/* Tab Panel Content */}
         {detailTab === "identity" && (
           <div className="space-y-4">
-            {/* Git Identity Parameters */}
-            <Card className="p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-[13px] font-semibold text-foreground">
-                    {zh ? "Git 提交身份与路由策略" : "Git Identity & Routing Strategy"}
-                  </h3>
-                  <p className="text-[11.5px] text-muted-foreground">
-                    {zh
-                      ? "由 SSHift 托管写入独立身份文件，通过 ~/.gitconfig 条件引入生效"
-                      : "Written to an isolated identity file and included conditionally by ~/.gitconfig"}
-                  </p>
-                </div>
+            {/* Git Identity Parameters — clean single-surface hairline grid (no box-in-box) */}
+            <Card className="overflow-hidden">
+              <div className="flex items-center justify-between gap-2 border-b border-border/75 bg-muted/25 px-4 py-2.5">
+                <h3 className="text-[12.5px] font-semibold text-foreground">
+                  {zh ? "Git 提交身份与策略" : "Git Identity & Routing"}
+                </h3>
                 <Button
                   variant="ghost"
                   size="xs"
@@ -734,85 +736,111 @@ export function ProfileWorkbench({
                 </Button>
               </div>
 
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                <ParamTile label="Git user.name" value={p.gitUserName || "—"} />
-                <ParamTile label="Git user.email" value={p.gitUserEmail || "—"} mono />
-                <ParamTile
-                  label={zh ? "托管身份文件" : "Managed Identity File"}
-                  value={`~/.gitconfig.d/${p.id}`}
-                  mono
-                />
-                <ParamTile
-                  label={zh ? "SSH 路由策略" : "SSH Route Strategy"}
-                  value={
-                    p.routeStrategy === "ssh_command"
-                      ? t.profiles.strategyCommand
-                      : t.profiles.strategyAlias
-                  }
-                  sub={
-                    p.routeStrategy === "ssh_command"
-                      ? zh
-                        ? "通过 core.sshCommand 指定私钥直连，无需改远程别名"
-                        : "Specifies key via core.sshCommand without changing remote hostnames"
-                      : zh
-                        ? "通过 ~/.ssh/config 的 Host 别名自动隔离私钥"
-                        : "Isolates keys via Host aliases in ~/.ssh/config"
-                  }
-                />
-                <ParamTile
-                  label={zh ? "SSH 提交签名 (gpg.format = ssh)" : "SSH Commit Signing"}
-                  value={
-                    p.signCommits ? (
-                      <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {zh ? "已启用" : "Enabled"}
-                      </span>
-                    ) : (
-                      <span className="text-muted-foreground">{zh ? "未启用" : "Disabled"}</span>
-                    )
-                  }
-                  sub={p.signCommits && p.signingKeyPath ? p.signingKeyPath : undefined}
-                />
-                {p.notes && (
-                  <ParamTile label={zh ? "备注" : "Notes"} value={p.notes} />
-                )}
+              <div className="divide-y divide-border/65">
+                <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                  <KeyValueCell label="Git user.name" value={p.gitUserName || "—"} />
+                  <KeyValueCell
+                    label="Git user.email"
+                    value={p.gitUserEmail || "—"}
+                    mono
+                    className="border-t sm:border-t-0 border-border/65"
+                  />
+                </div>
+                <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                  <KeyValueCell
+                    label={zh ? "托管身份文件" : "Managed Identity File"}
+                    value={`~/.gitconfig.d/${p.id}`}
+                    mono
+                  />
+                  <KeyValueCell
+                    label={zh ? "SSH 路由策略" : "SSH Route Strategy"}
+                    value={
+                      p.routeStrategy === "ssh_command"
+                        ? t.profiles.strategyCommand
+                        : t.profiles.strategyAlias
+                    }
+                    className="border-t sm:border-t-0 border-border/65"
+                  />
+                </div>
+                <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                  <KeyValueCell
+                    label={zh ? "SSH 提交签名" : "SSH Commit Signing"}
+                    value={
+                      p.signCommits ? (
+                        <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {zh ? "已启用" : "Enabled"}
+                        </span>
+                      ) : (
+                        <span className="font-normal text-muted-foreground">
+                          {zh ? "未启用" : "Disabled"}
+                        </span>
+                      )
+                    }
+                    sub={p.signCommits && p.signingKeyPath ? p.signingKeyPath : undefined}
+                  />
+                  <KeyValueCell
+                    label={p.notes ? (zh ? "备注" : "Notes") : zh ? "匹配规则" : "Active Rules"}
+                    value={
+                      p.notes ? (
+                        p.notes
+                      ) : activeRules.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => setDetailTab("matching")}
+                          className="inline-flex items-center gap-1 text-foreground hover:underline underline-offset-2 cursor-pointer"
+                        >
+                          <span>
+                            {zh ? `${activeRules.length} 条规则已生效` : `${activeRules.length} active`}
+                          </span>
+                          <ArrowRight className="h-3 w-3 text-muted-foreground" />
+                        </button>
+                      ) : (
+                        <span className="font-normal text-muted-foreground">
+                          {zh ? "未配置" : "None"}
+                        </span>
+                      )
+                    }
+                    className="border-t sm:border-t-0 border-border/65"
+                  />
+                </div>
               </div>
             </Card>
 
-            {/* Associated SSH Keys */}
-            <Card className="p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-[13px] font-semibold text-foreground">
-                    {zh ? "关联 SSH 密钥" : "Linked SSH Keys"}
-                  </h3>
-                  <p className="text-[11.5px] text-muted-foreground">
-                    {zh
-                      ? "仅展示密钥元数据与 .pub 公钥，私钥永远保留在本机"
-                      : "Only key metadata and .pub text are shown; private keys stay local"}
-                  </p>
-                </div>
+            {/* Associated SSH Keys — clean flat list inside single card */}
+            <Card className="overflow-hidden">
+              <div className="flex items-center justify-between gap-2 border-b border-border/75 bg-muted/25 px-4 py-2.5">
+                <h3 className="text-[12.5px] font-semibold text-foreground">
+                  {zh ? "关联 SSH 密钥" : "Linked SSH Keys"}
+                </h3>
+                {primaryKeyMeta && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => navigateToKey(primaryKeyMeta.id)}
+                  >
+                    {zh ? "在密钥页管理" : "Manage in Keys"}
+                    <ArrowRight className="h-3 w-3" />
+                  </Button>
+                )}
               </div>
 
               {profileKeys.length === 0 ? (
-                <div className="rounded-[8px] border border-dashed border-border px-4 py-5 text-center text-[12px] text-muted-foreground">
+                <div className="px-4 py-6 text-center text-[12px] text-muted-foreground">
                   {zh
                     ? "该账号尚未绑定 SSH 密钥，点击「编辑」即可选择或新建密钥"
                     : "No SSH key bound yet. Click Edit to select or generate one."}
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="divide-y divide-border/65">
                   {profileKeys.map((item) => {
                     const km = item.meta;
                     return (
-                      <div
-                        key={item.id}
-                        className="rounded-[9px] border border-border/80 bg-muted/20 p-3.5 space-y-2.5"
-                      >
+                      <div key={item.id} className="px-4 py-3.5 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                            <span className="font-mono text-[13px] font-semibold text-foreground break-all">
+                            <span className="font-mono text-[13px] font-semibold text-foreground break-words">
                               {km?.filename || item.keyPath}
                             </span>
                             {km && (
@@ -850,32 +878,37 @@ export function ProfileWorkbench({
                                 {fixingKeyId === km.id ? "..." : t.keys.fixPerm}
                               </Button>
                             )}
-                            {km && (
+                            {km && profileKeys.length > 1 && (
                               <Button
                                 variant="ghost"
                                 size="xs"
                                 onClick={() => navigateToKey(km.id)}
                               >
-                                {zh ? "在密钥页管理" : "Manage Key"}
+                                {zh ? "查看" : "Open"}
                                 <ArrowRight className="h-3 w-3" />
                               </Button>
                             )}
                           </div>
                         </div>
 
-                        <div className="grid gap-2 sm:grid-cols-2 text-[11.5px]">
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground">{zh ? "路径：" : "Path: "}</span>
-                            <span className="font-mono text-foreground/90 break-all">
+                        <div className="space-y-1 text-[11.5px] pl-[22px]">
+                          <div className="flex items-baseline gap-2 min-w-0">
+                            <span className="w-10 shrink-0 text-muted-foreground">
+                              {zh ? "路径" : "Path"}
+                            </span>
+                            <span className="font-mono text-foreground/90 break-words">
                               {item.keyPath || "—"}
                             </span>
                           </div>
                           {km?.fingerprintSha256 && (
-                            <div className="min-w-0 truncate" title={km.fingerprintSha256}>
-                              <span className="text-muted-foreground">
-                                {zh ? "指纹：" : "Fingerprint: "}
+                            <div className="flex items-baseline gap-2 min-w-0">
+                              <span className="w-10 shrink-0 text-muted-foreground">
+                                {zh ? "指纹" : "SHA"}
                               </span>
-                              <span className="font-mono text-foreground/85">
+                              <span
+                                className="font-mono text-[11px] text-muted-foreground break-all select-all"
+                                title={km.fingerprintSha256}
+                              >
                                 {km.fingerprintSha256}
                               </span>
                             </div>
@@ -918,11 +951,11 @@ export function ProfileWorkbench({
                   .filter((a) => a && a.toLowerCase() !== ep.hostname.trim().toLowerCase());
 
                 return (
-                  <Card key={ep.id} className="p-4 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Card key={ep.id} className="overflow-hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 bg-muted/25 px-4 py-2.5">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <PlatformBadge platform={ep.platform} />
-                        <span className="font-mono text-[13.5px] font-semibold text-foreground break-all">
+                        <span className="font-mono text-[13px] font-semibold text-foreground whitespace-nowrap">
                           {ep.hostname}
                           {ep.port !== 22 ? `:${ep.port}` : ""}
                         </span>
@@ -959,69 +992,82 @@ export function ProfileWorkbench({
                       </Button>
                     </div>
 
-                    <div className="grid gap-2.5 sm:grid-cols-2">
-                      <ParamTile
-                        label={zh ? "Host 别名 (Alias)" : "Host Aliases"}
-                        value={
-                          cleanAliases.length > 0 ? (
-                            <AliasChipList
-                              aliases={cleanAliases}
-                              maxVisible={4}
-                              mode="inline"
-                              chipClassName="rounded-[5px] bg-card py-[1px] text-[11px] text-foreground"
-                            />
-                          ) : (
-                            <span className="text-muted-foreground font-normal">
-                              {ep.isDefaultHost
-                                ? zh
-                                  ? "直接使用默认域名"
-                                  : "Uses default hostname"
-                                : "—"}
-                            </span>
-                          )
-                        }
-                      />
-                      <ParamTile
-                        label="HostName / Port"
-                        value={`${ep.hostname || "—"} : ${ep.port || 22}`}
-                        mono
-                      />
-                      <ParamTile
-                        label={zh ? "登录用户 (User)" : "SSH User"}
-                        value={ep.user || "git"}
-                        mono
-                      />
-                      <ParamTile
-                        label={zh ? "私钥路径 (IdentityFile)" : "IdentityFile"}
-                        value={ep.keyPath || ep.keyId || "—"}
-                        mono
-                      />
-                      <ParamTile
-                        label={zh ? "防串号与代理选项" : "Isolation & Agent Options"}
-                        value={`IdentitiesOnly: ${ep.identitiesOnly ? "yes" : "no"}`}
-                        sub={[
-                          ep.useKeychain ? "UseKeychain: yes" : null,
-                          ep.addKeysToAgent ? "AddKeysToAgent: yes" : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ") || undefined}
-                        mono
-                      />
-                      {(ep.proxyJump || ep.proxyCommand) && (
-                        <ParamTile
-                          label={zh ? "代理 / 跳板机" : "Proxy"}
-                          value={ep.proxyJump || ep.proxyCommand || "—"}
+                    <div className="divide-y divide-border/65">
+                      <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                        <KeyValueCell
+                          label={zh ? "Host 别名 (Alias)" : "Host Aliases"}
+                          value={
+                            cleanAliases.length > 0 ? (
+                              <AliasChipList
+                                aliases={cleanAliases}
+                                maxVisible={4}
+                                mode="inline"
+                                chipClassName="rounded-[5px] bg-muted/75 py-[1px] text-[11px] text-foreground"
+                              />
+                            ) : (
+                              <span className="font-normal text-muted-foreground">
+                                {ep.isDefaultHost
+                                  ? zh
+                                    ? "直接使用默认主机"
+                                    : "Default hostname"
+                                  : "—"}
+                              </span>
+                            )
+                          }
+                        />
+                        <KeyValueCell
+                          label="HostName / Port"
+                          value={`${ep.hostname || "—"} : ${ep.port || 22}`}
+                          mono
+                          className="border-t sm:border-t-0 border-border/65"
+                        />
+                      </div>
+                      <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                        <KeyValueCell
+                          label={zh ? "登录用户 (User)" : "SSH User"}
+                          value={ep.user || "git"}
                           mono
                         />
-                      )}
+                        <KeyValueCell
+                          label={zh ? "私钥路径 (IdentityFile)" : "IdentityFile"}
+                          value={ep.keyPath || ep.keyId || "—"}
+                          mono
+                          className="border-t sm:border-t-0 border-border/65"
+                        />
+                      </div>
+                      <div className="grid sm:grid-cols-2 sm:divide-x divide-border/65">
+                        <KeyValueCell
+                          label={zh ? "防串号与 Agent 选项" : "Isolation & Agent"}
+                          value={`IdentitiesOnly: ${ep.identitiesOnly ? "yes" : "no"}`}
+                          sub={[
+                            ep.useKeychain ? "UseKeychain: yes" : null,
+                            ep.addKeysToAgent ? "AddKeysToAgent: yes" : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || undefined}
+                          mono
+                        />
+                        <KeyValueCell
+                          label={zh ? "代理 / 跳板机" : "Proxy / Jump"}
+                          value={
+                            ep.proxyJump || ep.proxyCommand || (
+                              <span className="font-normal text-muted-foreground">
+                                {zh ? "直连（无代理）" : "Direct"}
+                              </span>
+                            )
+                          }
+                          mono={Boolean(ep.proxyJump || ep.proxyCommand)}
+                          className="border-t sm:border-t-0 border-border/65"
+                        />
+                      </div>
                     </div>
 
-                    <div className="space-y-1">
+                    <div className="border-t border-border/75 bg-muted/20 px-4 py-3 space-y-1.5">
                       <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
                         <FileCode2 className="h-3 w-3" />
-                        <span>{zh ? "~/.ssh/config 生成片段预览" : "~/.ssh/config Preview"}</span>
+                        <span>{zh ? "~/.ssh/config 生成片段" : "~/.ssh/config Snippet"}</span>
                       </div>
-                      <pre className="overflow-x-auto rounded-[8px] border border-border/80 bg-muted/40 px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90 select-all">
+                      <pre className="overflow-x-auto rounded-[7px] border border-border/70 bg-card px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90 select-all">
                         {buildSshConfigPreview(p, ep)}
                       </pre>
                     </div>
@@ -1059,13 +1105,13 @@ export function ProfileWorkbench({
               </Button>
             </div>
 
-            {gitdirItems.length === 0 ? (
+            {gitdirItems.length === 0 && remoteRules.length === 0 ? (
               <div className="rounded-[9px] border border-dashed border-border px-4 py-6 text-center text-[12px] text-muted-foreground">
                 {zh
-                  ? "暂未绑定本地工作目录；点击右上角「添加本地目录」，即可让该文件夹下的所有仓库自动使用此账号。"
-                  : "No local directories bound yet. Click Add Directory to auto-apply this profile to a folder."}
+                  ? "暂未配置目录或远程仓库匹配规则；点击右上角「添加本地目录」，即可让该文件夹下的所有仓库自动使用此账号。"
+                  : "No directory or remote URL rules configured yet. Click Add Directory to bind a local workspace folder."}
               </div>
-            ) : (
+            ) : gitdirItems.length > 0 ? (
               <div className="space-y-2">
                 {gitdirItems.map((item) => (
                   <div
@@ -1075,7 +1121,7 @@ export function ProfileWorkbench({
                     <div className="flex items-start gap-2.5 min-w-0 flex-1">
                       <FolderGit2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                       <div className="min-w-0 flex-1">
-                        <div className="font-mono text-[12.5px] font-medium text-foreground break-all">
+                        <div className="font-mono text-[12.5px] font-medium text-foreground break-words">
                           {item.value}
                         </div>
                         <div className="mt-0.5 text-[11px] text-muted-foreground truncate">
@@ -1111,10 +1157,15 @@ export function ProfileWorkbench({
                   </div>
                 ))}
               </div>
-            )}
+            ) : null}
 
             {remoteRules.length > 0 && (
-              <div className="space-y-2 pt-2 border-t border-border/70">
+              <div
+                className={cn(
+                  "space-y-2",
+                  gitdirItems.length > 0 && "pt-2 border-t border-border/70",
+                )}
+              >
                 <div className="text-[11.5px] font-medium text-muted-foreground">
                   {zh
                     ? `远程仓库 URL 自动匹配规则（${remoteRules.length} 条 · Git ≥ 2.36）`
@@ -1186,14 +1237,19 @@ export function ProfileWorkbench({
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                {primaryEp && primaryTarget && (
+                {debugEndpointTarget && debugEndpointTarget.target && (
                   <Button
                     variant="outline"
                     size="xs"
                     disabled={anyTesting || !p.enabled || !allEndpointsCommitted}
                     title={!allEndpointsCommitted ? uncommittedTestTip : undefined}
                     onClick={() =>
-                      void testEndpoint(p.id, primaryEp.id, primaryTarget, { verbose: true })
+                      void testEndpoint(
+                        p.id,
+                        debugEndpointTarget.ep.id,
+                        debugEndpointTarget.target,
+                        { verbose: true },
+                      )
                     }
                   >
                     <Wrench className="h-3 w-3" />
@@ -1368,16 +1424,20 @@ export function ProfileWorkbench({
               {/* 4. Remote Git SSH Public Key Auth */}
               <div
                 onClick={() => {
-                  if (primaryEp && primaryTest) {
-                    inspectEndpointTest(p.id, primaryEp.id, primaryTarget);
+                  if (spotlightEndpointTest?.res) {
+                    inspectEndpointTest(
+                      p.id,
+                      spotlightEndpointTest.ep.id,
+                      spotlightEndpointTest.target,
+                    );
                   }
                 }}
                 className={cn(
                   "flex items-start justify-between gap-3 rounded-[10px] border border-border/85 bg-muted/20 p-3.5 transition-colors",
-                  primaryTest && "hover:border-foreground/30 cursor-pointer",
+                  spotlightEndpointTest?.res && "hover:border-foreground/30 cursor-pointer",
                 )}
                 title={
-                  primaryTest
+                  spotlightEndpointTest?.res
                     ? zh
                       ? "点击在底部实时测试终端查看完整回显"
                       : "Click to view full output in test terminal"
@@ -1385,10 +1445,10 @@ export function ProfileWorkbench({
                 }
               >
                 <div className="flex items-start gap-2.5 min-w-0">
-                  {primaryTest?.success ? (
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  ) : primaryTest ? (
+                  {failedEndpointTest ? (
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-500" />
+                  ) : spotlightEndpointTest?.res?.success ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <Activity className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                   )}
@@ -1397,11 +1457,17 @@ export function ProfileWorkbench({
                       {zh ? "远程 Git 公钥认证" : "Remote SSH Key Auth"}
                     </div>
                     <div className="mt-0.5 text-[11.5px] text-muted-foreground break-words">
-                      {primaryTest ? (
+                      {spotlightEndpointTest?.res ? (
                         <>
-                          <span>{primaryTest.summary}</span>
+                          {p.endpoints.length > 1 && (
+                            <span className="mr-1 font-mono text-foreground/85">
+                              [{spotlightEndpointTest.target}]
+                            </span>
+                          )}
+                          <span>{spotlightEndpointTest.res.summary}</span>
                           <span className="ml-1.5 font-mono text-[10.5px] opacity-80">
-                            · {primaryTest.latencyMs}ms · {formatRelativeTime(primaryTest.testedAt, zh)}
+                            · {spotlightEndpointTest.res.latencyMs}ms ·{" "}
+                            {formatRelativeTime(spotlightEndpointTest.res.testedAt, zh)}
                           </span>
                         </>
                       ) : zh ? (
@@ -1414,22 +1480,24 @@ export function ProfileWorkbench({
                 </div>
                 <Badge
                   variant={
-                    primaryTest?.success
-                      ? "success"
-                      : primaryTest
-                        ? "destructive"
+                    failedEndpointTest
+                      ? "destructive"
+                      : spotlightEndpointTest?.res?.success
+                        ? "success"
                         : "outline"
                   }
                   className="shrink-0"
                 >
-                  {primaryTest?.success
+                  {failedEndpointTest
                     ? zh
-                      ? "通过"
-                      : "Pass"
-                    : primaryTest
-                      ? zh
-                        ? "失败"
-                        : "Failed"
+                      ? "失败"
+                      : "Failed"
+                    : spotlightEndpointTest?.res?.success
+                      ? p.endpoints.length > 1
+                        ? `${passedEndpointCount}/${p.endpoints.length}`
+                        : zh
+                          ? "通过"
+                          : "Pass"
                       : zh
                         ? "未测试"
                         : "Untested"}
@@ -1550,7 +1618,11 @@ export function ProfileWorkbench({
                   ? primaryEp.hostname
                   : primaryEp.aliases[0] || primaryEp.hostname
                 : "";
-              const primaryTest = primaryEp ? lastTests[primaryEp.id] : undefined;
+              const epTestResults = p.endpoints
+                .map((ep) => lastTests[ep.id])
+                .filter((r): r is NonNullable<typeof r> => Boolean(r));
+              const anyFailedTest = epTestResults.find((r) => !r.success);
+              const primaryTest = anyFailedTest ?? epTestResults[0];
               const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
 
               return (

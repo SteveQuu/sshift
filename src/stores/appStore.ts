@@ -171,7 +171,7 @@ interface AppStoreState {
     profileId: string,
     endpointId: string,
     targetHost: string,
-    opts?: { verbose?: boolean; openTerminal?: boolean; focusTab?: boolean },
+    opts?: { verbose?: boolean; openTerminal?: boolean; focusTab?: boolean; replaceLogs?: boolean },
   ) => Promise<SshTestResult | null>;
   testAllEndpoints: () => Promise<void>;
   inspectEndpointTest: (profileId: string, endpointId: string, targetHost: string) => void;
@@ -827,6 +827,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const verbose = Boolean(opts?.verbose);
     const openTerminal = opts?.openTerminal ?? true;
     const focusTab = opts?.focusTab ?? true;
+    const replaceLogs = opts?.replaceLogs ?? true;
 
     const st = get();
     const profile =
@@ -868,8 +869,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     set((s) => {
       const idx = s.testLogs.findIndex((e) => e.key === endpointId);
-      const nextLogs =
-        idx >= 0
+      const nextLogs = replaceLogs
+        ? [runningEntry]
+        : idx >= 0
           ? s.testLogs.map((e, i) => (i === idx ? runningEntry : e))
           : [...s.testLogs.slice(-24), runningEntry];
       return {
@@ -1042,7 +1044,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   inspectEndpointTest: (profileId, endpointId, targetHost) => {
     const st = get();
     const existing = st.testLogs.find((e) => e.key === endpointId);
-    if (existing) {
+    if (existing && st.terminalOpen && st.testLogs.length >= 2) {
       set({
         terminalOpen: true,
         terminalCollapsed: false,
@@ -1078,19 +1080,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       result: last,
       startedAt: last.testedAt,
     };
-    set((s) => ({
-      testLogs: [...s.testLogs.slice(-24), entry],
+    set({
+      testLogs: [entry],
       terminalOpen: true,
       terminalCollapsed: false,
       activeTerminalTab: endpointId,
-    }));
+    });
   },
 
   setActiveTerminalTab: (tab) => set({ activeTerminalTab: tab, terminalCollapsed: false }),
   setTerminalCollapsed: (collapsed) => set({ terminalCollapsed: collapsed }),
   toggleTerminalExpandedHeight: () =>
     set((s) => ({ terminalExpandedHeight: !s.terminalExpandedHeight, terminalCollapsed: false })),
-  closeTestTerminal: () => set({ terminalOpen: false }),
+  closeTestTerminal: () =>
+    set({
+      terminalOpen: false,
+      terminalCollapsed: false,
+      testLogs: [],
+      activeTerminalTab: "all",
+    }),
   clearTestLogs: () =>
     set({ testLogs: [], terminalOpen: false, terminalCollapsed: false, activeTerminalTab: "all" }),
 }));

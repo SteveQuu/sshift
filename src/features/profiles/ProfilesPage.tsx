@@ -19,6 +19,7 @@ import { AliasChipList } from "@/components/OverflowList";
 import { PlatformBadge } from "@/components/PlatformIcon";
 import { Badge, Button, Card, Input, SegmentedControl, Select, Switch } from "@/components/ui";
 import { ProfileWorkbench } from "@/features/profiles/ProfileWorkbench";
+import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
   cn,
@@ -27,6 +28,7 @@ import {
   countMergeableScopes,
   mergeCompatibleScopes,
   mergeDuplicateEndpoints,
+  parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { PlatformKind, Profile, SshEndpoint } from "@/types/models";
@@ -85,6 +87,7 @@ export function ProfilesPage({
   const scanResult = useAppStore((s) => s.scanResult);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
   const navigateToKey = useAppStore((s) => s.navigateToKey);
+  const refreshKeys = useAppStore((s) => s.refreshKeys);
   const pendingFocusProfileId = useAppStore((s) => s.pendingFocusProfileId);
   const consumePendingFocusProfile = useAppStore((s) => s.consumePendingFocusProfile);
 
@@ -260,15 +263,34 @@ export function ProfilesPage({
       addToast("warning", t.profiles.noPubKey);
       return;
     }
-    const ok = await copyToClipboard(keyMeta.publicKeyText);
-    addToast(
-      ok ? "success" : "error",
-      ok
-        ? `${t.common.copied}: ${keyMeta.filename}.pub`
-        : zh
-          ? "复制失败，请重试"
-          : "Failed to copy to clipboard",
-    );
+    try {
+      const livePub = await api.readPublicKey(keyMeta.id);
+      if (!livePub) {
+        await refreshKeys();
+        addToast(
+          "warning",
+          zh
+            ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
+            : `~/.ssh/${keyMeta.filename}.pub was not found on disk — jumped to SSH Keys to restore`,
+        );
+        navigateToKey(keyMeta.id);
+        return;
+      }
+      const ok = await copyToClipboard(livePub);
+      if (livePub !== keyMeta.publicKeyText) {
+        void refreshKeys();
+      }
+      addToast(
+        ok ? "success" : "error",
+        ok
+          ? `${t.common.copied}: ${keyMeta.filename}.pub`
+          : zh
+            ? "复制失败，请重试"
+            : "Failed to copy to clipboard",
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    }
   };
 
   const toggleEnabled = async (profile: Profile, enabled: boolean) => {
@@ -316,6 +338,7 @@ export function ProfilesPage({
       void testEndpoint(profile.id, ep.id, target, {
         openTerminal: true,
         focusTab: targets.length === 1 || idx === 0,
+        replaceLogs: idx === 0,
       });
     });
     if (targets.length > 1) {

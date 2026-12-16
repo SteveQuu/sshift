@@ -100,6 +100,7 @@ export function DashboardPage({
   const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
   const navigateToKey = useAppStore((s) => s.navigateToKey);
+  const refreshKeys = useAppStore((s) => s.refreshKeys);
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
@@ -900,20 +901,39 @@ export function DashboardPage({
                             : t.profiles.noPubKey
                         }
                         onClick={async () => {
-                          if (!pubKeyText) return;
-                          const ok = await copyToClipboard(pubKeyText);
-                          if (!ok) {
-                            addToast("error", zh ? "复制失败，请重试" : "Failed to copy");
-                            return;
+                          if (!pubKeyText || !keyMeta) return;
+                          try {
+                            const livePub = await api.readPublicKey(keyMeta.id);
+                            if (!livePub) {
+                              await refreshKeys();
+                              addToast(
+                                "warning",
+                                zh
+                                  ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
+                                  : `~/.ssh/${keyMeta.filename}.pub not found on disk — jumped to SSH Keys to restore`,
+                              );
+                              navigateToKey(keyMeta.id);
+                              return;
+                            }
+                            const ok = await copyToClipboard(livePub);
+                            if (livePub !== pubKeyText) {
+                              void refreshKeys();
+                            }
+                            if (!ok) {
+                              addToast("error", zh ? "复制失败，请重试" : "Failed to copy");
+                              return;
+                            }
+                            setCopiedPubRow(rowKey);
+                            addToast(
+                              "success",
+                              zh ? "已复制公钥 (.pub)" : "Copied public key (.pub)",
+                            );
+                            window.setTimeout(() => {
+                              setCopiedPubRow((curr) => (curr === rowKey ? null : curr));
+                            }, 1600);
+                          } catch (err) {
+                            addToast("error", parseBackendError(err).message);
                           }
-                          setCopiedPubRow(rowKey);
-                          addToast(
-                            "success",
-                            zh ? "已复制公钥 (.pub)" : "Copied public key (.pub)",
-                          );
-                          window.setTimeout(() => {
-                            setCopiedPubRow((curr) => (curr === rowKey ? null : curr));
-                          }, 1600);
                         }}
                       >
                         {isCopiedPub ? (

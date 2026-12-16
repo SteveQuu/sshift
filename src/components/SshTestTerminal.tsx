@@ -276,7 +276,7 @@ export function SshTestTerminal() {
                     activeEntry.profileId,
                     activeEntry.endpointId,
                     activeEntry.targetHost,
-                    { verbose: false },
+                    { verbose: false, replaceLogs: false },
                   )
                 }
                 title={zh ? "重新执行 ssh -T 测试" : "Re-run ssh -T"}
@@ -295,7 +295,7 @@ export function SshTestTerminal() {
                     activeEntry.profileId,
                     activeEntry.endpointId,
                     activeEntry.targetHost,
-                    { verbose: true },
+                    { verbose: true, replaceLogs: false },
                   )
                 }
                 title={
@@ -362,8 +362,8 @@ export function SshTestTerminal() {
             variant="ghost"
             size="icon-sm"
             onClick={closeTestTerminal}
-            title={zh ? "关闭测试终端" : "Close test terminal"}
-            aria-label={zh ? "关闭测试终端" : "Close test terminal"}
+            title={zh ? "关闭并清空本次测试记录" : "Close and clear session logs"}
+            aria-label={zh ? "关闭并清空本次测试记录" : "Close and clear session logs"}
           >
             <X className="h-3.5 w-3.5" />
           </Button>
@@ -517,7 +517,7 @@ export function SshTestTerminal() {
                                 entry.profileId,
                                 entry.endpointId,
                                 entry.targetHost,
-                                { verbose: true },
+                                { verbose: true, replaceLogs: false },
                               );
                             }}
                             className="rounded border border-red-400/35 bg-red-500/15 px-1.5 py-[1px] text-[10px] text-red-200 hover:bg-red-500/25 cursor-pointer"
