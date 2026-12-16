@@ -10,6 +10,7 @@ import type {
   EnvironmentHealth,
   FileHashes,
   GitIncludeRule,
+  InstalledTerminal,
   KeyPurpose,
   ManagedConfig,
   NavPage,
@@ -57,6 +58,8 @@ interface AppStoreState {
   issues: ValidationIssue[];
   baseHashes: FileHashes;
   lastTests: Record<string, SshTestResult>;
+  installedTerminals: InstalledTerminal[];
+  terminalsLoaded: boolean;
   systemLocale: string;
 
   testingEndpoints: Record<string, boolean>;
@@ -108,6 +111,7 @@ interface AppStoreState {
   removeToast: (id: string) => void;
 
   loadBootstrap: (opts?: { preserveDraft?: boolean }) => Promise<void>;
+  loadInstalledTerminals: (force?: boolean) => Promise<void>;
   refreshKeys: () => Promise<void>;
 
   /** Mutate draft config directly (used in full draft mode or previewing) */
@@ -176,6 +180,7 @@ const defaultSettings: AppSettings = {
   scanRoots: [],
   scanMaxDepth: 4,
   autoCheckUpdates: true,
+  preferredTerminal: null,
 };
 
 const defaultRepoFilter: RepoFilterState = {
@@ -245,6 +250,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   issues: [],
   baseHashes: { files: {} },
   lastTests: {},
+  installedTerminals: [],
+  terminalsLoaded: false,
   systemLocale: typeof navigator !== "undefined" ? navigator.language : "zh-CN",
 
   testingEndpoints: {},
@@ -479,6 +486,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const e = parseBackendError(err);
       set({ loading: false, bootstrapError: e.message });
       get().addToast("error", e.message);
+    }
+  },
+
+  loadInstalledTerminals: async (force = false) => {
+    if (get().terminalsLoaded && !force) return;
+    try {
+      const list = await api.listInstalledTerminals();
+      set({ installedTerminals: list, terminalsLoaded: true });
+    } catch {
+      set({ terminalsLoaded: true });
     }
   },
 

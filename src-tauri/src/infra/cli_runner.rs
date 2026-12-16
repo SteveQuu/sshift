@@ -18,9 +18,9 @@ use crate::infra::perm_fixer::{
     check_key_permission, check_ssh_dir_permission, fix_key_permission, fix_ssh_dir_permission,
 };
 use crate::models::{
-    EnvironmentHealth, GenerateKeyRequest, KeyAlgorithm, KeyHostReference, KeyPurpose,
-    KeyReference, ManagedConfig, PlatformKind, SshKeyMeta, SshResolvedConfig, SshTestResult,
-    ToolPaths,
+    EnvironmentHealth, GenerateKeyRequest, InstalledTerminal, KeyAlgorithm, KeyHostReference,
+    KeyPurpose, KeyReference, ManagedConfig, PlatformKind, SshKeyMeta, SshResolvedConfig,
+    SshTestResult, ToolPaths,
 };
 
 #[cfg(target_os = "windows")]
@@ -1370,54 +1370,494 @@ pub fn validate_safe_ssh_alias(alias: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Open the user's native OS terminal and run `ssh -- <alias>` interactively.
-pub fn open_ssh_host_in_terminal(alias: &str, tool_paths: &ToolPaths) -> AppResult<()> {
-    let safe_alias = validate_safe_ssh_alias(alias)?;
-    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+#[cfg(target_os = "macos")]
+fn find_macos_app(home_dir: &Path, bundle_names: &[&str]) -> Option<PathBuf> {
+    let roots = [
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+        home_dir.join("Applications"),
+    ];
+    for root in &roots {
+        for name in bundle_names {
+            let p = root.join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path_any(names: &[&str]) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let path_os = augmented_macos_path();
+    #[cfg(not(target_os = "macos"))]
+    let path_os = std::env::var_os("PATH").unwrap_or_default();
+
+    for dir in std::env::split_paths(&path_os) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_terminal_exe(
+    names: &[&str],
+    rel_fallbacks: &[(&str, &str)],
+) -> Option<PathBuf> {
+    if let Some(p) = find_in_path_any(names) {
+        return Some(p);
+    }
+    for (env_key, rel) in rel_fallbacks {
+        if let Some(base) = std::env::var_os(env_key).map(PathBuf::from) {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Detect common terminal emulators actually installed on this machine.
+pub fn detect_installed_terminals(home_dir: &Path) -> Vec<InstalledTerminal> {
+    let mut out = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let script_path = std::env::temp_dir()
-            .join(format!("sshift-connect-{}.command", uuid::Uuid::new_v4()));
-        let ssh_token = quote_posix_shell_arg(&ssh_bin);
-        let script = format!(
-            "#!/bin/sh\nrm -f \"$0\"\nexec {ssh_token} -- '{safe_alias}'\n"
-        );
-        {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o700)
-                .open(&script_path)?;
-            file.write_all(script.as_bytes())?;
-        }
-        let status = Command::new("open")
-            .args(["-a", "Terminal"])
-            .arg(&script_path)
-            .status();
-        match status {
-            Ok(st) if st.success() => Ok(()),
-            Ok(_) => {
-                let _ = fs::remove_file(&script_path);
-                Err(AppError::CommandFailed {
-                    cmd: "open -a Terminal".to_string(),
-                    detail: "Failed to launch Terminal.app".to_string(),
-                })
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&script_path);
-                Err(e.into())
+        let candidates: &[(&str, &str, &[&str], &[&str])] = &[
+            ("terminal", "Terminal", &["Terminal.app"], &[]),
+            ("iterm2", "iTerm2", &["iTerm.app", "iTerm2.app"], &[]),
+            ("warp", "Warp", &["Warp.app"], &[]),
+            ("ghostty", "Ghostty", &["Ghostty.app"], &["ghostty"]),
+            ("wezterm", "WezTerm", &["WezTerm.app"], &["wezterm"]),
+            ("kitty", "Kitty", &["kitty.app", "Kitty.app"], &["kitty"]),
+            ("alacritty", "Alacritty", &["Alacritty.app"], &["alacritty"]),
+            ("tabby", "Tabby", &["Tabby.app"], &["tabby"]),
+            ("hyper", "Hyper", &["Hyper.app"], &[]),
+            ("rio", "Rio", &["Rio.app"], &["rio"]),
+        ];
+        for (id, name, bundles, bins) in candidates {
+            let found = find_macos_app(home_dir, bundles).is_some()
+                || (!bins.is_empty() && find_in_path_any(bins).is_some());
+            if found {
+                out.push(InstalledTerminal {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                });
             }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = home_dir;
+        if find_windows_terminal_exe(
+            &["wt.exe"],
+            &[("LOCALAPPDATA", "Microsoft/WindowsApps/wt.exe")],
+        )
+        .is_some()
+        {
+            out.push(InstalledTerminal {
+                id: "wt".to_string(),
+                name: "Windows Terminal".to_string(),
+            });
+        }
+        if find_windows_terminal_exe(
+            &["pwsh.exe"],
+            &[("ProgramFiles", "PowerShell/7/pwsh.exe")],
+        )
+        .is_some()
+        {
+            out.push(InstalledTerminal {
+                id: "pwsh".to_string(),
+                name: "PowerShell 7".to_string(),
+            });
+        }
+        if find_windows_terminal_exe(&["powershell.exe"], &[]).is_some() {
+            out.push(InstalledTerminal {
+                id: "powershell".to_string(),
+                name: "Windows PowerShell".to_string(),
+            });
+        }
+        out.push(InstalledTerminal {
+            id: "cmd".to_string(),
+            name: "Command Prompt (cmd)".to_string(),
+        });
+        if find_windows_terminal_exe(
+            &["git-bash.exe"],
+            &[
+                ("ProgramFiles", "Git/git-bash.exe"),
+                ("ProgramFiles(x86)", "Git/git-bash.exe"),
+                ("LOCALAPPDATA", "Programs/Git/git-bash.exe"),
+            ],
+        )
+        .is_some()
+        {
+            out.push(InstalledTerminal {
+                id: "git_bash".to_string(),
+                name: "Git Bash".to_string(),
+            });
+        }
+        if find_windows_terminal_exe(
+            &["wezterm-gui.exe", "wezterm.exe"],
+            &[("ProgramFiles", "WezTerm/wezterm-gui.exe")],
+        )
+        .is_some()
+        {
+            out.push(InstalledTerminal {
+                id: "wezterm".to_string(),
+                name: "WezTerm".to_string(),
+            });
+        }
+        if find_windows_terminal_exe(
+            &["alacritty.exe"],
+            &[("ProgramFiles", "Alacritty/alacritty.exe")],
+        )
+        .is_some()
+        {
+            out.push(InstalledTerminal {
+                id: "alacritty".to_string(),
+                name: "Alacritty".to_string(),
+            });
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = home_dir;
+        let candidates: &[(&str, &str, &str)] = &[
+            ("x_terminal", "System Terminal", "x-terminal-emulator"),
+            ("gnome_terminal", "GNOME Terminal", "gnome-terminal"),
+            ("konsole", "Konsole", "konsole"),
+            ("ghostty", "Ghostty", "ghostty"),
+            ("wezterm", "WezTerm", "wezterm"),
+            ("kitty", "Kitty", "kitty"),
+            ("alacritty", "Alacritty", "alacritty"),
+            ("xfce4_terminal", "XFCE Terminal", "xfce4-terminal"),
+        ];
+        for (id, name, bin) in candidates {
+            if find_in_path_any(&[*bin]).is_some() {
+                out.push(InstalledTerminal {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_ssh_command_script(ssh_bin: &str, safe_alias: &str) -> AppResult<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let script_path =
+        std::env::temp_dir().join(format!("sshift-connect-{}.command", uuid::Uuid::new_v4()));
+    let ssh_token = quote_posix_shell_arg(ssh_bin);
+    let script = format!("#!/bin/sh\nrm -f \"$0\"\nexec {ssh_token} -- '{safe_alias}'\n");
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&script_path)?;
+    file.write_all(script.as_bytes())?;
+    Ok(script_path)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_macos_command_script(app_target: &Path, ssh_bin: &str, safe_alias: &str) -> AppResult<()> {
+    let script_path = write_macos_ssh_command_script(ssh_bin, safe_alias)?;
+    let status = Command::new("open")
+        .arg("-a")
+        .arg(app_target)
+        .arg(&script_path)
+        .status();
+    match status {
+        Ok(st) if st.success() => Ok(()),
+        Ok(_) => {
+            let _ = fs::remove_file(&script_path);
+            Err(AppError::CommandFailed {
+                cmd: format!("open -a {}", app_target.display()),
+                detail: "Failed to launch terminal application".to_string(),
+            })
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&script_path);
+            Err(e.into())
+        }
+    }
+}
+
+/// Open the user's preferred (or native default) OS terminal and run `ssh -- <alias>` interactively.
+pub fn open_ssh_host_in_terminal(
+    alias: &str,
+    tool_paths: &ToolPaths,
+    home_dir: &Path,
+    preferred_terminal: Option<&str>,
+) -> AppResult<()> {
+    let safe_alias = validate_safe_ssh_alias(alias)?;
+    let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+    let chosen = preferred_terminal
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "system");
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(term_id) = chosen {
+            let direct_res: Option<AppResult<()>> = match term_id {
+                "terminal" => find_macos_app(home_dir, &["Terminal.app"])
+                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
+                "iterm2" => find_macos_app(home_dir, &["iTerm.app", "iTerm2.app"])
+                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
+                "warp" => find_macos_app(home_dir, &["Warp.app"])
+                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
+                "hyper" => find_macos_app(home_dir, &["Hyper.app"])
+                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
+                "tabby" => {
+                    if let Some(bin) = find_in_path_any(&["tabby"]) {
+                        Some(
+                            Command::new(bin)
+                                .args(["run", &ssh_bin, "--", &safe_alias])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from),
+                        )
+                    } else {
+                        find_macos_app(home_dir, &["Tabby.app"])
+                            .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias))
+                    }
+                }
+                "ghostty" => find_macos_app(home_dir, &["Ghostty.app"])
+                    .map(|app_path| {
+                        Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", "-e", &ssh_bin, "--", &safe_alias])
+                            .status()
+                            .map_err(AppError::from)
+                            .and_then(|s| {
+                                if s.success() {
+                                    Ok(())
+                                } else {
+                                    Err(AppError::CommandFailed {
+                                        cmd: "Ghostty".to_string(),
+                                        detail: "Failed to launch Ghostty".to_string(),
+                                    })
+                                }
+                            })
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["ghostty"]).map(|bin| {
+                            Command::new(bin)
+                                .args(["-e", &ssh_bin, "--", &safe_alias])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
+                        })
+                    }),
+                "wezterm" => {
+                    let cli_bin = find_macos_app(home_dir, &["WezTerm.app"])
+                        .map(|p| p.join("Contents/MacOS/wezterm"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_in_path_any(&["wezterm"]));
+                    cli_bin.map(|bin| {
+                        Command::new(bin)
+                            .args(["start", "--", &ssh_bin, "--", &safe_alias])
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(AppError::from)
+                    })
+                }
+                "kitty" => find_macos_app(home_dir, &["kitty.app", "Kitty.app"])
+                    .map(|app_path| {
+                        Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", &ssh_bin, "--", &safe_alias])
+                            .status()
+                            .map_err(AppError::from)
+                            .and_then(|s| {
+                                if s.success() {
+                                    Ok(())
+                                } else {
+                                    Err(AppError::CommandFailed {
+                                        cmd: "Kitty".to_string(),
+                                        detail: "Failed to launch Kitty".to_string(),
+                                    })
+                                }
+                            })
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["kitty"]).map(|bin| {
+                            Command::new(bin)
+                                .args([&ssh_bin, "--", &safe_alias])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
+                        })
+                    }),
+                "alacritty" => find_macos_app(home_dir, &["Alacritty.app"])
+                    .map(|app_path| {
+                        Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", "-e", &ssh_bin, "--", &safe_alias])
+                            .status()
+                            .map_err(AppError::from)
+                            .and_then(|s| {
+                                if s.success() {
+                                    Ok(())
+                                } else {
+                                    Err(AppError::CommandFailed {
+                                        cmd: "Alacritty".to_string(),
+                                        detail: "Failed to launch Alacritty".to_string(),
+                                    })
+                                }
+                            })
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["alacritty"]).map(|bin| {
+                            Command::new(bin)
+                                .args(["-e", &ssh_bin, "--", &safe_alias])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
+                        })
+                    }),
+                "rio" => find_macos_app(home_dir, &["Rio.app"])
+                    .map(|app_path| {
+                        Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", "-e", &ssh_bin, "--", &safe_alias])
+                            .status()
+                            .map_err(AppError::from)
+                            .and_then(|s| {
+                                if s.success() {
+                                    Ok(())
+                                } else {
+                                    Err(AppError::CommandFailed {
+                                        cmd: "Rio".to_string(),
+                                        detail: "Failed to launch Rio".to_string(),
+                                    })
+                                }
+                            })
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["rio"]).map(|bin| {
+                            Command::new(bin)
+                                .args(["-e", &ssh_bin, "--", &safe_alias])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
+                        })
+                    }),
+                _ => None,
+            };
+            if let Some(res) = direct_res {
+                return res;
+            }
+        }
+
+        // Default fallback: macOS Terminal.app
+        let fallback_app = find_macos_app(home_dir, &["Terminal.app"])
+            .unwrap_or_else(|| PathBuf::from("Terminal"));
+        launch_macos_command_script(&fallback_app, &ssh_bin, &safe_alias)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+        let _ = home_dir;
+
+        let ps_cmd = format!(
+            "& '{}' -- '{}'",
+            ssh_bin.replace('\'', "''"),
+            safe_alias
+        );
+
+        let spawned = match chosen {
+            Some("wt") => find_windows_terminal_exe(
+                &["wt.exe"],
+                &[("LOCALAPPDATA", "Microsoft/WindowsApps/wt.exe")],
+            )
+            .map(|exe| Command::new(exe).args(["new-tab", &ssh_bin, "--", &safe_alias]).spawn()),
+            Some("pwsh") => find_windows_terminal_exe(
+                &["pwsh.exe"],
+                &[("ProgramFiles", "PowerShell/7/pwsh.exe")],
+            )
+            .map(|exe| {
+                Command::new(exe)
+                    .args(["-NoExit", "-Command", &ps_cmd])
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            }),
+            Some("powershell") => find_windows_terminal_exe(&["powershell.exe"], &[]).map(|exe| {
+                Command::new(exe)
+                    .args(["-NoExit", "-Command", &ps_cmd])
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            }),
+            Some("cmd") => Some(
+                Command::new("cmd.exe")
+                    .args(["/K", &ssh_bin, "--", &safe_alias])
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn(),
+            ),
+            Some("git_bash") => find_windows_terminal_exe(
+                &["git-bash.exe"],
+                &[
+                    ("ProgramFiles", "Git/git-bash.exe"),
+                    ("ProgramFiles(x86)", "Git/git-bash.exe"),
+                    ("LOCALAPPDATA", "Programs/Git/git-bash.exe"),
+                ],
+            )
+            .map(|exe| {
+                let sh_cmd = format!(
+                    "{} -- '{}'; exec bash",
+                    quote_posix_shell_arg(&ssh_bin.replace('\\', "/")),
+                    safe_alias
+                );
+                Command::new(exe).args(["-c", &sh_cmd]).spawn()
+            }),
+            Some("wezterm") => find_windows_terminal_exe(
+                &["wezterm-gui.exe", "wezterm.exe"],
+                &[("ProgramFiles", "WezTerm/wezterm-gui.exe")],
+            )
+            .map(|exe| {
+                Command::new(exe)
+                    .args(["start", "--", &ssh_bin, "--", &safe_alias])
+                    .spawn()
+            }),
+            Some("alacritty") => find_windows_terminal_exe(
+                &["alacritty.exe"],
+                &[("ProgramFiles", "Alacritty/alacritty.exe")],
+            )
+            .map(|exe| {
+                Command::new(exe)
+                    .args(["-e", &ssh_bin, "--", &safe_alias])
+                    .spawn()
+            }),
+            _ => None,
+        };
+
+        if let Some(res) = spawned {
+            res.map_err(|e| AppError::CommandFailed {
+                cmd: "ssh".to_string(),
+                detail: e.to_string(),
+            })?;
+            return Ok(());
+        }
 
         Command::new("wt")
             .args(["new-tab", &ssh_bin, "--", &safe_alias])
@@ -1437,14 +1877,25 @@ pub fn open_ssh_host_in_terminal(alias: &str, tool_paths: &ToolPaths) -> AppResu
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let candidates: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e", &ssh_bin, "--", &safe_alias]),
-            ("gnome-terminal", &["--", &ssh_bin, "--", &safe_alias]),
-            ("konsole", &["-e", &ssh_bin, "--", &safe_alias]),
-            ("alacritty", &["-e", &ssh_bin, "--", &safe_alias]),
-            ("kitty", &[&ssh_bin, "--", &safe_alias]),
+        let _ = home_dir;
+        let all_candidates: &[(&str, &str, &[&str])] = &[
+            ("x_terminal", "x-terminal-emulator", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("gnome_terminal", "gnome-terminal", &["--", &ssh_bin, "--", &safe_alias]),
+            ("konsole", "konsole", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("ghostty", "ghostty", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("wezterm", "wezterm", &["start", "--", &ssh_bin, "--", &safe_alias]),
+            ("alacritty", "alacritty", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("kitty", "kitty", &[&ssh_bin, "--", &safe_alias]),
+            ("xfce4_terminal", "xfce4-terminal", &["-e", &ssh_bin, "--", &safe_alias]),
         ];
-        for (prog, args) in candidates {
+        if let Some(term_id) = chosen {
+            if let Some((_, prog, args)) = all_candidates.iter().find(|(id, _, _)| *id == term_id) {
+                if Command::new(prog).args(*args).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        for (_, prog, args) in all_candidates {
             if Command::new(prog).args(*args).spawn().is_ok() {
                 return Ok(());
             }
@@ -1454,6 +1905,333 @@ pub fn open_ssh_host_in_terminal(alias: &str, tool_paths: &ToolPaths) -> AppResu
             detail: "No supported terminal emulator found".to_string(),
         })
     }
+}
+
+/// Open a local directory in the user's preferred (or native default) terminal emulator.
+pub fn open_directory_in_terminal(
+    dir: &Path,
+    home_dir: &Path,
+    preferred_terminal: Option<&str>,
+) -> AppResult<()> {
+    let chosen = preferred_terminal
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "system");
+
+    #[cfg(target_os = "macos")]
+    {
+        let open_with_bundle = |bundle: &Path| -> AppResult<()> {
+            let st = Command::new("open").arg("-a").arg(bundle).arg(dir).status()?;
+            if st.success() {
+                Ok(())
+            } else {
+                Err(AppError::CommandFailed {
+                    cmd: format!("open -a {}", bundle.display()),
+                    detail: "Terminal exited with non-zero status".to_string(),
+                })
+            }
+        };
+
+        if let Some(term_id) = chosen {
+            let res: Option<AppResult<()>> = match term_id {
+                "terminal" => find_macos_app(home_dir, &["Terminal.app"]).map(|p| open_with_bundle(&p)),
+                "iterm2" => find_macos_app(home_dir, &["iTerm.app", "iTerm2.app"]).map(|p| open_with_bundle(&p)),
+                "warp" => find_macos_app(home_dir, &["Warp.app"]).map(|p| open_with_bundle(&p)),
+                "tabby" => find_macos_app(home_dir, &["Tabby.app"]).map(|p| open_with_bundle(&p)),
+                "hyper" => find_macos_app(home_dir, &["Hyper.app"]).map(|p| open_with_bundle(&p)),
+                "ghostty" => find_macos_app(home_dir, &["Ghostty.app"]).map(|app_path| {
+                    let arg = format!("--working-directory={}", dir.to_string_lossy());
+                    let st = Command::new("open")
+                        .arg("-na")
+                        .arg(app_path)
+                        .args(["--args", &arg])
+                        .status()?;
+                    if st.success() {
+                        Ok(())
+                    } else {
+                        Err(AppError::CommandFailed {
+                            cmd: "Ghostty".to_string(),
+                            detail: "Failed to launch Ghostty".to_string(),
+                        })
+                    }
+                }),
+                "wezterm" => {
+                    let cli = find_macos_app(home_dir, &["WezTerm.app"])
+                        .map(|p| p.join("Contents/MacOS/wezterm"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_in_path_any(&["wezterm"]));
+                    cli.map(|bin| {
+                        Command::new(bin)
+                            .args(["start", "--cwd"])
+                            .arg(dir)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(AppError::from)
+                    })
+                }
+                "kitty" => find_macos_app(home_dir, &["kitty.app", "Kitty.app"]).map(|app_path| {
+                    let st = Command::new("open")
+                        .arg("-na")
+                        .arg(app_path)
+                        .args(["--args", "--directory"])
+                        .arg(dir)
+                        .status()?;
+                    if st.success() {
+                        Ok(())
+                    } else {
+                        Err(AppError::CommandFailed {
+                            cmd: "Kitty".to_string(),
+                            detail: "Failed to launch Kitty".to_string(),
+                        })
+                    }
+                }),
+                "alacritty" => find_macos_app(home_dir, &["Alacritty.app"]).map(|app_path| {
+                    let st = Command::new("open")
+                        .arg("-na")
+                        .arg(app_path)
+                        .args(["--args", "--working-directory"])
+                        .arg(dir)
+                        .status()?;
+                    if st.success() {
+                        Ok(())
+                    } else {
+                        Err(AppError::CommandFailed {
+                            cmd: "Alacritty".to_string(),
+                            detail: "Failed to launch Alacritty".to_string(),
+                        })
+                    }
+                }),
+                "rio" => find_macos_app(home_dir, &["Rio.app"]).map(|app_path| {
+                    let st = Command::new("open")
+                        .arg("-na")
+                        .arg(app_path)
+                        .args(["--args", "--working-directory"])
+                        .arg(dir)
+                        .status()?;
+                    if st.success() {
+                        Ok(())
+                    } else {
+                        Err(AppError::CommandFailed {
+                            cmd: "Rio".to_string(),
+                            detail: "Failed to launch Rio".to_string(),
+                        })
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(r) = res {
+                return r;
+            }
+        }
+
+        let st = Command::new("open").args(["-a", "Terminal"]).arg(dir).status()?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(AppError::CommandFailed {
+                cmd: "open -a Terminal".to_string(),
+                detail: "Failed to open Terminal.app".to_string(),
+            })
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+        let _ = home_dir;
+
+        let spawned = match chosen {
+            Some("wt") => find_windows_terminal_exe(
+                &["wt.exe"],
+                &[("LOCALAPPDATA", "Microsoft/WindowsApps/wt.exe")],
+            )
+            .map(|exe| Command::new(exe).args(["-d"]).arg(dir).spawn()),
+            Some("pwsh") => find_windows_terminal_exe(
+                &["pwsh.exe"],
+                &[("ProgramFiles", "PowerShell/7/pwsh.exe")],
+            )
+            .map(|exe| {
+                Command::new(exe)
+                    .arg("-NoExit")
+                    .current_dir(dir)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            }),
+            Some("powershell") => find_windows_terminal_exe(&["powershell.exe"], &[]).map(|exe| {
+                Command::new(exe)
+                    .arg("-NoExit")
+                    .current_dir(dir)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            }),
+            Some("cmd") => Some(
+                Command::new("cmd.exe")
+                    .current_dir(dir)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn(),
+            ),
+            Some("git_bash") => find_windows_terminal_exe(
+                &["git-bash.exe"],
+                &[
+                    ("ProgramFiles", "Git/git-bash.exe"),
+                    ("ProgramFiles(x86)", "Git/git-bash.exe"),
+                    ("LOCALAPPDATA", "Programs/Git/git-bash.exe"),
+                ],
+            )
+            .map(|exe| {
+                let cd_arg = format!("--cd={}", dir.to_string_lossy());
+                Command::new(exe).arg(cd_arg).spawn()
+            }),
+            Some("wezterm") => find_windows_terminal_exe(
+                &["wezterm-gui.exe", "wezterm.exe"],
+                &[("ProgramFiles", "WezTerm/wezterm-gui.exe")],
+            )
+            .map(|exe| Command::new(exe).args(["start", "--cwd"]).arg(dir).spawn()),
+            Some("alacritty") => find_windows_terminal_exe(
+                &["alacritty.exe"],
+                &[("ProgramFiles", "Alacritty/alacritty.exe")],
+            )
+            .map(|exe| Command::new(exe).arg("--working-directory").arg(dir).spawn()),
+            _ => None,
+        };
+
+        if let Some(res) = spawned {
+            res.map_err(|e| AppError::CommandFailed {
+                cmd: "terminal".to_string(),
+                detail: e.to_string(),
+            })?;
+            return Ok(());
+        }
+
+        Command::new("wt")
+            .args(["-d"])
+            .arg(dir)
+            .spawn()
+            .or_else(|_| {
+                Command::new("cmd.exe")
+                    .current_dir(dir)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+            })
+            .map_err(|e| AppError::CommandFailed {
+                cmd: "terminal".to_string(),
+                detail: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = home_dir;
+        let candidates: &[(&str, &str)] = &[
+            ("x_terminal", "x-terminal-emulator"),
+            ("gnome_terminal", "gnome-terminal"),
+            ("konsole", "konsole"),
+            ("ghostty", "ghostty"),
+            ("wezterm", "wezterm"),
+            ("kitty", "kitty"),
+            ("alacritty", "alacritty"),
+            ("xfce4_terminal", "xfce4-terminal"),
+        ];
+        if let Some(term_id) = chosen {
+            if let Some((_, prog)) = candidates.iter().find(|(id, _)| *id == term_id) {
+                if Command::new(prog).current_dir(dir).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        for (_, prog) in candidates {
+            if Command::new(prog).current_dir(dir).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(AppError::CommandFailed {
+            cmd: "terminal".to_string(),
+            detail: "No supported terminal emulator found".to_string(),
+        })
+    }
+}
+
+/// Safely rename an SSH key pair (`<old>` and `<old>.pub`) in `~/.ssh/` without reading private key contents.
+/// Rejects symlinks, existing collisions, and handles case-only renames on case-insensitive filesystems.
+pub fn rename_ssh_key_files(
+    paths: &PathContext,
+    old_filename: &str,
+    new_filename: &str,
+) -> AppResult<()> {
+    let old_name = validate_safe_key_filename(old_filename)?;
+    let new_name = validate_safe_key_filename(new_filename)?;
+    if old_name == new_name {
+        return Err(AppError::Validation(
+            "New key filename must be different from the current filename".to_string(),
+        ));
+    }
+
+    let old_priv = paths.ssh_dir.join(&old_name);
+    let old_pub = paths.ssh_dir.join(format!("{old_name}.pub"));
+    let new_priv = paths.ssh_dir.join(&new_name);
+    let new_pub = paths.ssh_dir.join(format!("{new_name}.pub"));
+
+    let check_regular_if_exists = |p: &Path, label: &str| -> AppResult<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(AppError::Validation(format!(
+                        "Refusing to rename non-regular file or symlink: ~/.ssh/{label}"
+                    )));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+
+    let has_old_priv = check_regular_if_exists(&old_priv, &old_name)?;
+    let has_old_pub = check_regular_if_exists(&old_pub, &format!("{old_name}.pub"))?;
+    if !has_old_priv && !has_old_pub {
+        return Err(AppError::NotFound(format!("~/.ssh/{old_name}")));
+    }
+
+    let case_only = old_name.eq_ignore_ascii_case(&new_name);
+    if !case_only {
+        if fs::symlink_metadata(&new_priv).is_ok() || fs::symlink_metadata(&new_pub).is_ok() {
+            return Err(AppError::Validation(format!(
+                "A key named '{new_name}' already exists in ~/.ssh/"
+            )));
+        }
+    }
+
+    let rename_one = |src: &Path, dst: &Path| -> AppResult<()> {
+        if case_only {
+            let tmp = paths.ssh_dir.join(format!(
+                ".sshift-rename-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::rename(src, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, dst) {
+                let _ = fs::rename(&tmp, src);
+                return Err(e.into());
+            }
+        } else {
+            fs::rename(src, dst)?;
+        }
+        Ok(())
+    };
+
+    if has_old_priv {
+        rename_one(&old_priv, &new_priv)?;
+    }
+    if has_old_pub {
+        if let Err(e) = rename_one(&old_pub, &new_pub) {
+            if has_old_priv {
+                let _ = rename_one(&new_priv, &old_priv);
+            }
+            return Err(e);
+        }
+    }
+
+    Ok(())
 }
 
 /// Non-interactive connectivity & key authentication check for a standalone SSH host.
@@ -1646,5 +2424,39 @@ mod tests {
         assert!(validate_safe_ssh_alias("-oProxyCommand=id").is_err());
         assert!(validate_safe_ssh_alias("host;id").is_err());
         assert!(validate_safe_ssh_alias("host name").is_err());
+    }
+
+    #[test]
+    fn renames_ssh_key_pair_safely_and_rejects_collisions_and_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        fs::write(ctx.ssh_dir.join("id_ed25519_amit"), "fake-priv").unwrap();
+        fs::write(ctx.ssh_dir.join("id_ed25519_amit.pub"), "ssh-ed25519 AAAA").unwrap();
+
+        // Standard rename moves both private and .pub
+        rename_ssh_key_files(&ctx, "id_ed25519_amit", "id_ed25519_dmit").unwrap();
+        assert!(!ctx.ssh_dir.join("id_ed25519_amit").exists());
+        assert!(!ctx.ssh_dir.join("id_ed25519_amit.pub").exists());
+        assert!(ctx.ssh_dir.join("id_ed25519_dmit").is_file());
+        assert!(ctx.ssh_dir.join("id_ed25519_dmit.pub").is_file());
+
+        // Case-only rename works on case-insensitive macOS/Windows too
+        rename_ssh_key_files(&ctx, "id_ed25519_dmit", "id_ed25519_DMIT").unwrap();
+        assert!(ctx.ssh_dir.join("id_ed25519_DMIT").is_file());
+        assert!(ctx.ssh_dir.join("id_ed25519_DMIT.pub").is_file());
+
+        // Collision rejected
+        fs::write(ctx.ssh_dir.join("id_ed25519_other"), "other").unwrap();
+        assert!(rename_ssh_key_files(&ctx, "id_ed25519_DMIT", "id_ed25519_other").is_err());
+
+        // Symlink rejected
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside");
+            fs::write(&target, "outside").unwrap();
+            std::os::unix::fs::symlink(&target, ctx.ssh_dir.join("id_ed25519_link")).unwrap();
+            assert!(rename_ssh_key_files(&ctx, "id_ed25519_link", "id_ed25519_new").is_err());
+        }
     }
 }

@@ -13,6 +13,7 @@ import type {
   FileHashes,
   GenerateKeyRequest,
   InstalledEditor,
+  InstalledTerminal,
   KeyPurpose,
   LocalDirStatus,
   ManagedConfig,
@@ -20,6 +21,7 @@ import type {
   PublishRepoRequest,
   PublishRepoResult,
   RawConfigFileView,
+  RenameKeyResult,
   RepoSwitchMode,
   RewriteUrlPreview,
   RouteTestResult,
@@ -92,6 +94,11 @@ export const api = {
   async generateKey(request: GenerateKeyRequest): Promise<SshKeyMeta> {
     if (!isTauriRuntime()) return (await getMockApi()).generateKey(request);
     return invoke<SshKeyMeta>("generate_key", { request });
+  },
+
+  async renameKey(keyId: string, newFilename: string): Promise<RenameKeyResult> {
+    if (!isTauriRuntime()) return (await getMockApi()).renameKey(keyId, newFilename);
+    return invoke<RenameKeyResult>("rename_key", { keyId, newFilename });
   },
 
   async setKeyPurpose(keyId: string, purpose: KeyPurpose | null): Promise<ManagedConfig> {
@@ -177,6 +184,11 @@ export const api = {
   async listInstalledEditors(): Promise<InstalledEditor[]> {
     if (!isTauriRuntime()) return (await getMockApi()).listInstalledEditors();
     return invoke<InstalledEditor[]>("list_installed_editors");
+  },
+
+  async listInstalledTerminals(): Promise<InstalledTerminal[]> {
+    if (!isTauriRuntime()) return (await getMockApi()).listInstalledTerminals();
+    return invoke<InstalledTerminal[]>("list_installed_terminals");
   },
 
   async openConfigFileExternal(

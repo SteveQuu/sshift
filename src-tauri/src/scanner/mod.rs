@@ -1591,7 +1591,12 @@ pub fn clear_local_override_batch(
     }
 }
 
-pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()> {
+pub fn open_repo_in_app(
+    repo_path: &str,
+    target: OpenTargetApp,
+    home_dir: &Path,
+    preferred_terminal: Option<&str>,
+) -> AppResult<()> {
     let p = Path::new(repo_path);
     if !p.exists() {
         return Err(AppError::NotFound(repo_path.to_string()));
@@ -1600,6 +1605,13 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
         return Err(AppError::Validation(format!(
             "Repository path is not a directory: {repo_path}"
         )));
+    }
+    if matches!(target, OpenTargetApp::Terminal) {
+        return crate::infra::cli_runner::open_directory_in_terminal(
+            p,
+            home_dir,
+            preferred_terminal,
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1656,9 +1668,6 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
-
         let find_exe = |names: &[&str], rel_fallbacks: &[(&str, &str)]| -> Option<PathBuf> {
             if let Some(path_var) = std::env::var_os("PATH") {
                 for dir in std::env::split_paths(&path_var) {
@@ -1683,16 +1692,7 @@ pub fn open_repo_in_app(repo_path: &str, target: OpenTargetApp) -> AppResult<()>
 
         let res = match target {
             OpenTargetApp::FileManager => std_cmd("explorer").arg(p).spawn(),
-            OpenTargetApp::Terminal => Command::new("wt")
-                .args(["-d"])
-                .arg(p)
-                .spawn()
-                .or_else(|_| {
-                    Command::new("cmd.exe")
-                        .current_dir(p)
-                        .creation_flags(CREATE_NEW_CONSOLE)
-                        .spawn()
-                }),
+            OpenTargetApp::Terminal => unreachable!("handled above"),
             OpenTargetApp::VsCode => {
                 let exe = find_exe(
                     &["Code.exe", "code.exe"],

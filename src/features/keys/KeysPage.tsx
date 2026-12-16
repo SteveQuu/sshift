@@ -8,6 +8,7 @@ import {
   ExternalLink,
   KeyRound,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -31,8 +32,9 @@ import {
   isSshHostPreferredKey,
   openExternalUrl,
   parseBackendError,
+  validateKeyFilename,
 } from "@/lib/utils";
-import { useAppStore, useI18n } from "@/stores/appStore";
+import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import type { KeyPurpose, PlatformKind, SshKeyMeta } from "@/types/models";
 
 const SEARCH_AUTO_THRESHOLD = 5;
@@ -204,14 +206,18 @@ export function KeysPage({
         .querySelector<HTMLElement>(`[data-key-id="${CSS.escape(targetId)}"]`)
         ?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
-    const timer = window.setTimeout(() => {
-      setHighlightKeyId((curr) => (curr === targetId ? null : curr));
-    }, 2400);
     return () => {
       window.cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
     };
   }, [pendingFocusKeyId, consumePendingFocusKey]);
+
+  useEffect(() => {
+    if (!highlightKeyId) return;
+    const timer = window.setTimeout(() => {
+      setHighlightKeyId((curr) => (curr === highlightKeyId ? null : curr));
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [highlightKeyId]);
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
@@ -220,6 +226,9 @@ export function KeysPage({
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fixingId, setFixingId] = useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = useState<SshKeyMeta | null>(null);
+  const [renameInput, setRenameInput] = useState("");
+  const [renaming, setRenaming] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SshKeyMeta | null>(null);
   const [confirmName, setConfirmName] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -286,6 +295,155 @@ export function KeysPage({
       addToast("error", parseBackendError(err).message);
     } finally {
       setFixingId(null);
+    }
+  };
+
+  const renameTrimmed = renameInput.trim();
+  const renameValidation = useMemo((): {
+    valid: boolean;
+    error: string | null;
+    isUnchanged: boolean;
+  } => {
+    if (!renameTarget) return { valid: false, error: null, isUnchanged: false };
+    if (!renameTrimmed) {
+      return { valid: false, error: null, isUnchanged: false };
+    }
+    if (renameTrimmed === renameTarget.filename) {
+      return { valid: false, error: null, isUnchanged: true };
+    }
+    const fnErr = validateKeyFilename(renameTrimmed);
+    if (fnErr === "invalid") {
+      return {
+        valid: false,
+        error: zh
+          ? "文件名不能包含路径分隔符、空格、..、以 . 开头或以 .pub 结尾"
+          : "Cannot contain slashes, spaces, '..', start with '.', or end with '.pub'",
+        isUnchanged: false,
+      };
+    }
+    if (fnErr === "reserved") {
+      return {
+        valid: false,
+        error: zh
+          ? "该名称为 OpenSSH 保留文件名，不能用作密钥名"
+          : "Reserved OpenSSH filename cannot be used as a key name",
+        isUnchanged: false,
+      };
+    }
+    const isCaseOnly = renameTrimmed.toLowerCase() === renameTarget.filename.toLowerCase();
+    if (!isCaseOnly) {
+      const conflict = keys.some(
+        (k) => k.id !== renameTarget.id && k.filename.toLowerCase() === renameTrimmed.toLowerCase(),
+      );
+      if (conflict) {
+        return {
+          valid: false,
+          error: zh
+            ? `已存在同名密钥 ~/.ssh/${renameTrimmed}，请换一个名字`
+            : `Key ~/.ssh/${renameTrimmed} already exists`,
+          isUnchanged: false,
+        };
+      }
+    }
+    return { valid: true, error: null, isUnchanged: false };
+  }, [renameTarget, renameTrimmed, keys, zh]);
+
+  const handleRename = async () => {
+    if (!renameTarget || !renameValidation.valid) return;
+    const oldTarget = renameTarget;
+    const oldName = oldTarget.filename;
+    const newName = renameTrimmed;
+    setRenaming(true);
+    try {
+      const res = await api.renameKey(oldTarget.id, newName);
+      const renamedMeta = res.keys.find((k) => k.filename === newName);
+      const newDisplayPath = renamedMeta?.displayPath ?? `~/.ssh/${newName}`;
+      const newPubDisplay = `${newDisplayPath}.pub`;
+
+      setExpanded((prev) => {
+        if (!(oldTarget.id in prev)) return prev;
+        const next = { ...prev };
+        next[newName] = prev[oldTarget.id];
+        if (newName !== oldTarget.id) {
+          delete next[oldTarget.id];
+        }
+        return next;
+      });
+
+      const storeState = useAppStore.getState();
+      const hasDraft = countDraftChanges(storeState.committedConfig, storeState.draftConfig) > 0;
+      if (hasDraft) {
+        const nextDraft = structuredClone(storeState.draftConfig);
+        const oldLower = oldName.toLowerCase();
+        const oldPubLower = `${oldLower}.pub`;
+        const matchesPath = (raw: string | null | undefined, includePub: boolean) => {
+          const trimmed = (raw ?? "").trim();
+          if (!trimmed) return false;
+          if (trimmed === oldTarget.displayPath || trimmed === oldTarget.path) return true;
+          if (includePub && (trimmed === `${oldTarget.displayPath}.pub` || trimmed === `${oldTarget.path}.pub`)) {
+            return true;
+          }
+          const normalized = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/");
+          const parts = normalized.split("/");
+          const fname = (parts[parts.length - 1] ?? "").toLowerCase();
+          const parent = (parts[parts.length - 2] ?? "").toLowerCase();
+          if (parent !== ".ssh") return false;
+          return fname === oldLower || (includePub && fname === oldPubLower);
+        };
+
+        for (const profile of nextDraft.profiles) {
+          for (const ep of profile.endpoints) {
+            if (ep.keyId.trim().toLowerCase() === oldLower || matchesPath(ep.keyPath, false)) {
+              ep.keyId = newName;
+              ep.keyPath = newDisplayPath;
+            }
+          }
+          if (matchesPath(profile.signingKeyPath, true)) {
+            profile.signingKeyPath = newPubDisplay;
+          }
+        }
+        for (const host of nextDraft.sshHosts ?? []) {
+          if (host.keyId.trim().toLowerCase() === oldLower || matchesPath(host.keyPath, false)) {
+            host.keyId = newName;
+            host.keyPath = newDisplayPath;
+          }
+        }
+        nextDraft.keyPurposes = { ...(res.config.keyPurposes ?? {}) };
+        useAppStore.setState({ draftConfig: nextDraft });
+        await loadBootstrap({ preserveDraft: true });
+        await refreshKeys();
+      } else {
+        await loadBootstrap();
+      }
+
+      setRenameTarget(null);
+      setRenameInput("");
+      setHighlightKeyId(newName);
+
+      const syncParts: string[] = [];
+      if (res.updatedEndpoints > 0) {
+        syncParts.push(zh ? `${res.updatedEndpoints} 个 Git 账号端点` : `${res.updatedEndpoints} Git endpoint(s)`);
+      }
+      if (res.updatedHosts > 0) {
+        syncParts.push(zh ? `${res.updatedHosts} 台 SSH 主机` : `${res.updatedHosts} SSH host(s)`);
+      }
+      if (res.updatedSigning > 0) {
+        syncParts.push(zh ? `${res.updatedSigning} 项提交签名` : `${res.updatedSigning} signing key(s)`);
+      }
+      addToast(
+        "success",
+        syncParts.length > 0
+          ? zh
+            ? `已重命名为 ${newName}，并同步更新 ${syncParts.join("、")}${res.snapshotId ? "（已创建快照）" : ""}`
+            : `Renamed to ${newName} and updated ${syncParts.join(", ")}${res.snapshotId ? " (snapshot saved)" : ""}`
+          : zh
+            ? `已将密钥重命名为 ${newName}`
+            : `Renamed key to ${newName}`,
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    } finally {
+      setRenaming(false);
     }
   };
 
@@ -711,6 +869,26 @@ export function KeysPage({
                             variant="ghost"
                             size="icon-sm"
                             disabled={isReadOnly}
+                            className="text-muted-foreground enabled:hover:text-foreground"
+                            onClick={() => {
+                              setRenameTarget(k);
+                              setRenameInput(k.filename);
+                            }}
+                            aria-label={zh ? "重命名密钥" : "Rename key"}
+                            title={
+                              isReadOnly
+                                ? readOnlyTip
+                                : zh
+                                  ? "重命名密钥文件（同步更新已关联的账号与 SSH 主机）"
+                                  : "Rename key file (syncs linked profiles and SSH hosts)"
+                            }
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={isReadOnly}
                             className={cn(
                               inManagedUse
                                 ? "text-muted-foreground/55 enabled:hover:text-amber-600"
@@ -1075,6 +1253,122 @@ export function KeysPage({
             <p className="text-[11.5px] text-red-600 dark:text-red-400">{customUrlError}</p>
           )}
         </div>
+      </Modal>
+
+      {/* Rename SSH Key Modal */}
+      <Modal
+        open={Boolean(renameTarget)}
+        onClose={renaming ? undefined : () => setRenameTarget(null)}
+        title={zh ? "重命名 SSH 密钥" : "Rename SSH Key"}
+        subtitle={renameTarget?.displayPath}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={renaming}
+                onClick={() => setRenameTarget(null)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                size="sm"
+                disabled={renaming || !renameValidation.valid}
+                onClick={() => void handleRename()}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                {renaming ? t.common.loading : zh ? "确认重命名" : "Rename"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        {renameTarget && (
+          <div className="space-y-3 text-[12.5px]">
+            <div>
+              <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
+                {zh ? "新文件名" : "New filename"}
+              </label>
+              <div className="flex items-center">
+                <span className="inline-flex h-8 shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
+                  ~/.ssh/
+                </span>
+                <Input
+                  autoFocus
+                  className="rounded-l-none font-mono text-[12px]"
+                  value={renameInput}
+                  disabled={renaming}
+                  placeholder={renameTarget.filename}
+                  onChange={(e) => setRenameInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !renaming && renameValidation.valid) {
+                      void handleRename();
+                    }
+                  }}
+                />
+              </div>
+              {renameValidation.error ? (
+                <p className="mt-1.5 text-[11.5px] text-red-600 dark:text-red-400">
+                  {renameValidation.error}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-muted-foreground">
+                  {renameTarget.hasPrivateKey && renameTarget.publicKeyText
+                    ? zh
+                      ? `将同时重命名私钥与公钥（${renameTarget.filename} 与 ${renameTarget.filename}.pub），私钥权限保持不变。`
+                      : `Renames both private and public key files (${renameTarget.filename} & .pub) while preserving permissions.`
+                    : renameTarget.hasPrivateKey
+                      ? zh
+                        ? `将重命名私钥文件 ~/.ssh/${renameTarget.filename}，权限保持不变。`
+                        : `Renames private key ~/.ssh/${renameTarget.filename} while preserving permissions.`
+                      : zh
+                        ? `将重命名公钥文件 ~/.ssh/${renameTarget.filename}.pub。`
+                        : `Renames public key ~/.ssh/${renameTarget.filename}.pub.`}
+                </p>
+              )}
+            </div>
+
+            {(renameTarget.referencedBy.length > 0 || renameTarget.hostReferences.length > 0) && (
+              <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-3 py-2 text-[11.5px] text-sky-900 dark:text-sky-200">
+                {zh
+                  ? `检测到已关联 ${[
+                      renameTarget.referencedBy.length > 0
+                        ? `${renameTarget.referencedBy.length} 个 Git 账号端点`
+                        : "",
+                      renameTarget.hostReferences.length > 0
+                        ? `${renameTarget.hostReferences.length} 台 SSH 主机`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("、")}：重命名后会自动同步更新 ~/.ssh/config 与绑定引用，并提前创建配置快照。`
+                  : `Linked to ${[
+                      renameTarget.referencedBy.length > 0
+                        ? `${renameTarget.referencedBy.length} Git endpoint(s)`
+                        : "",
+                      renameTarget.hostReferences.length > 0
+                        ? `${renameTarget.hostReferences.length} SSH host(s)`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" & ")}: SSHift will automatically update ~/.ssh/config and create a snapshot first.`}
+              </div>
+            )}
+
+            {renameTarget.externalHostReferences.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {zh
+                    ? `注意：此密钥还在 ~/.ssh/config 托管块外的手工 Host（${renameTarget.externalHostReferences.join(", ")}）中被引用，托管块外配置需你手动修改路径。`
+                    : `Note: referenced by unmanaged ~/.ssh/config Host(s): ${renameTarget.externalHostReferences.join(", ")}. Update those manually.`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
 
       {/* Protected Delete Modal */}

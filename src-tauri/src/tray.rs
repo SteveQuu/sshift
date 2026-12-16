@@ -215,17 +215,29 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> tauri::Re
             id if id.starts_with(MENU_SSH_HOST_PREFIX) => {
                 let host_id = &id[MENU_SSH_HOST_PREFIX.len()..];
                 if let Some(st) = app.try_state::<AppState>() {
+                    let home_dir = st.paths.home_dir.clone();
                     let target = st.store.lock().ok().and_then(|guard| {
                         guard
                             .config
                             .ssh_hosts
                             .iter()
                             .find(|h| h.id == host_id && h.enabled)
-                            .map(|h| (h.alias.clone(), guard.settings.tool_paths.clone()))
+                            .map(|h| {
+                                (
+                                    h.alias.clone(),
+                                    guard.settings.tool_paths.clone(),
+                                    guard.settings.preferred_terminal.clone(),
+                                )
+                            })
                     });
-                    if let Some((alias, tool_paths)) = target {
+                    if let Some((alias, tool_paths, preferred_terminal)) = target {
                         std::thread::spawn(move || {
-                            let _ = open_ssh_host_in_terminal(&alias, &tool_paths);
+                            let _ = open_ssh_host_in_terminal(
+                                &alias,
+                                &tool_paths,
+                                &home_dir,
+                                preferred_terminal.as_deref(),
+                            );
                         });
                     }
                 }

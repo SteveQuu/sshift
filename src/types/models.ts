@@ -43,6 +43,7 @@ export interface AppSettings {
   scanRoots: string[];
   scanMaxDepth: number;
   autoCheckUpdates: boolean;
+  preferredTerminal?: string | null;
 }
 
 export interface KeyReference {
@@ -637,6 +638,20 @@ export interface RulePackImportPlan {
 export interface InstalledEditor {
   id: string;
   name: string;
+}
+
+export interface InstalledTerminal {
+  id: string;
+  name: string;
+}
+
+export interface RenameKeyResult {
+  config: ManagedConfig;
+  keys: SshKeyMeta[];
+  updatedEndpoints: number;
+  updatedHosts: number;
+  updatedSigning: number;
+  snapshotId: string | null;
 }
 
 export interface SnapshotStorageInfo {

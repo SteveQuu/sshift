@@ -11,6 +11,7 @@ import type {
   FileHashes,
   GenerateKeyRequest,
   InstalledEditor,
+  InstalledTerminal,
   KeyPurpose,
   LocalDirStatus,
   ManagedConfig,
@@ -18,6 +19,7 @@ import type {
   PublishRepoRequest,
   PublishRepoResult,
   RawConfigFileView,
+  RenameKeyResult,
   RepoSwitchMode,
   RewriteUrlPreview,
   RouteTestResult,
@@ -587,6 +589,33 @@ export const mockApi = {
     return created;
   },
 
+  async renameKey(keyId: string, newFilename: string): Promise<RenameKeyResult> {
+    mockState.keys = mockState.keys.map((k) =>
+      k.id === keyId
+        ? {
+            ...k,
+            id: newFilename,
+            filename: newFilename,
+            path: `/Users/demo/.ssh/${newFilename}`,
+            displayPath: `~/.ssh/${newFilename}`,
+            publicKeyPath: k.publicKeyPath ? `/Users/demo/.ssh/${newFilename}.pub` : null,
+          }
+        : k,
+    );
+    if (mockState.config.keyPurposes[keyId]) {
+      mockState.config.keyPurposes[newFilename] = mockState.config.keyPurposes[keyId];
+      delete mockState.config.keyPurposes[keyId];
+    }
+    return {
+      config: structuredClone(mockState.config),
+      keys: structuredClone(mockState.keys),
+      updatedEndpoints: 0,
+      updatedHosts: 0,
+      updatedSigning: 0,
+      snapshotId: null,
+    };
+  },
+
   async setKeyPurpose(keyId: string, purpose: KeyPurpose | null): Promise<ManagedConfig> {
     if (purpose) {
       mockState.config.keyPurposes[keyId] = purpose;
@@ -773,6 +802,14 @@ export const mockApi = {
       { id: "default", name: "Default" },
       { id: "vscode", name: "VS Code" },
       { id: "cursor", name: "Cursor" },
+    ];
+  },
+
+  async listInstalledTerminals(): Promise<InstalledTerminal[]> {
+    return [
+      { id: "terminal", name: "Terminal" },
+      { id: "iterm2", name: "iTerm2" },
+      { id: "warp", name: "Warp" },
     ];
   },
 

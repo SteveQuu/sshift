@@ -22,15 +22,16 @@ use crate::core::matcher::{
     attach_ssh_resolved, is_url_input, match_route_with_remotes, read_repo_remote_urls,
 };
 use crate::core::parser::{
-    discover_environment, expand_tilde, extract_host_from_remote_pattern, parse_gitconfig,
-    parse_ssh_config, sanitize_profile_id,
+    contract_tilde, discover_environment, expand_tilde, extract_host_from_remote_pattern,
+    parse_gitconfig, parse_ssh_config, sanitize_profile_id,
 };
 use crate::core::validator::validate_config;
 use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
-    delete_ssh_key_to_trash, generate_ssh_key, open_ssh_host_in_terminal, probe_environment,
-    probe_git_health, probe_ssh_identity, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
+    delete_ssh_key_to_trash, detect_installed_terminals, generate_ssh_key,
+    open_ssh_host_in_terminal, probe_environment, probe_git_health, probe_ssh_identity,
+    rename_ssh_key_files, resolve_ssh_host, scan_ssh_keys, test_ssh_connection,
     test_ssh_host_connectivity, validate_safe_key_filename,
 };
 use crate::infra::perm_fixer::{fix_key_permission, fix_ssh_dir_permission};
@@ -44,9 +45,10 @@ use crate::infra::snapshot::{
 use crate::models::{
     AppSettings, ApplyResult, BatchRepoActionResult, BootstrapPayload, CloneUrlPreview,
     CloseBehavior, DiffPreview, DiscoveredSshHost, FileChangeKind, FileDiff, FileHashes,
-    GenerateKeyRequest, GitIncludeRule, InstalledEditor, IssueSeverity, KeyPurpose, LocalDirStatus,
-    ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode, Protocol, PublishRepoRequest,
-    PublishRepoResult, RawConfigFileView, RepoSwitchMode, RewriteUrlPreview, RouteStrategy,
+    GenerateKeyRequest, GitIncludeRule, InstalledEditor, InstalledTerminal, IssueSeverity,
+    KeyPurpose, LocalDirStatus, ManagedConfig, OpenTargetApp, PersistedStore, ProtectionMode,
+    Protocol, PublishRepoRequest, PublishRepoResult, RawConfigFileView, RenameKeyResult,
+    RepoSwitchMode, RewriteUrlPreview, RouteStrategy,
     RouteTestResult, RuleKind, RulePackImportMode, RulePackImportPlan, ScanReposResult,
     SmartCloneRequest, SmartCloneResult, SnapshotMeta, SnapshotStorageInfo, SshKeyMeta,
     SshTestResult, StripInstructions,
@@ -876,11 +878,211 @@ pub async fn delete_key(
 }
 
 #[tauri::command]
+pub async fn rename_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key_id: String,
+    new_filename: String,
+) -> AppResult<RenameKeyResult> {
+    let _write_guard = state.write_lock.lock().await;
+    let old_name = validate_safe_key_filename(&key_id)?;
+    let new_name = validate_safe_key_filename(&new_filename)?;
+    if old_name == new_name {
+        return Err(AppError::Validation(
+            "New key filename must be different from the current filename".to_string(),
+        ));
+    }
+
+    let paths = state.paths.clone();
+    let current_store = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
+        store.clone()
+    };
+
+    let (next_store, result) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let mut next_config = current_store.config.clone();
+        let new_priv_path = paths.ssh_dir.join(&new_name);
+        let new_display_path = contract_tilde(&new_priv_path, &paths.home_dir);
+        let new_pub_display = format!("{new_display_path}.pub");
+        let old_priv_path = paths.ssh_dir.join(&old_name);
+        let old_pub_path = paths.ssh_dir.join(format!("{old_name}.pub"));
+
+        let same_name = |a: &str, b: &str| -> bool {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                a.eq_ignore_ascii_case(b)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                a == b
+            }
+        };
+
+        let path_matches = |raw: &str, target: &Path, expected_fname: &str| -> bool {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let expanded = expand_tilde(trimmed, &paths.home_dir);
+            if expanded == target {
+                return true;
+            }
+            expanded
+                .parent()
+                .zip(expanded.file_name())
+                .map(|(par, fname)| {
+                    par == paths.ssh_dir && same_name(&fname.to_string_lossy(), expected_fname)
+                })
+                .unwrap_or(false)
+        };
+
+        let mut updated_endpoints = 0usize;
+        let mut updated_signing = 0usize;
+        let mut updated_hosts = 0usize;
+        let old_pub_fname = format!("{old_name}.pub");
+
+        for profile in &mut next_config.profiles {
+            for ep in &mut profile.endpoints {
+                let id_match = !ep.key_id.trim().is_empty() && same_name(ep.key_id.trim(), &old_name);
+                let path_match = path_matches(&ep.key_path, &old_priv_path, &old_name);
+                if id_match || path_match {
+                    ep.key_id = new_name.clone();
+                    ep.key_path = new_display_path.clone();
+                    updated_endpoints += 1;
+                }
+            }
+            if let Some(ref raw_signing) = profile.signing_key_path {
+                if path_matches(raw_signing, &old_pub_path, &old_pub_fname)
+                    || path_matches(raw_signing, &old_priv_path, &old_name)
+                {
+                    profile.signing_key_path = Some(new_pub_display.clone());
+                    updated_signing += 1;
+                }
+            }
+        }
+
+        for host in &mut next_config.ssh_hosts {
+            let id_match =
+                !host.key_id.trim().is_empty() && same_name(host.key_id.trim(), &old_name);
+            let path_match = path_matches(&host.key_path, &old_priv_path, &old_name);
+            if id_match || path_match {
+                host.key_id = new_name.clone();
+                host.key_path = new_display_path.clone();
+                updated_hosts += 1;
+            }
+        }
+
+        // Migrate declared purpose tag if present
+        let old_purpose_keys: Vec<String> = next_config
+            .key_purposes
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&old_name))
+            .cloned()
+            .collect();
+        let mut migrated_purpose = None;
+        for k in old_purpose_keys {
+            if let Some(p) = next_config.key_purposes.remove(&k) {
+                migrated_purpose = Some(p);
+            }
+        }
+        if let Some(p) = migrated_purpose {
+            next_config.key_purposes.insert(new_name.clone(), p);
+        }
+
+        let has_managed_refs = updated_endpoints > 0 || updated_hosts > 0 || updated_signing > 0;
+        let mut snapshot_id: Option<String> = None;
+
+        let planned_changes = if has_managed_refs {
+            let prev_managed = current_store.config.managed_profile_ids.clone();
+            let (planned, _rules) = build_apply_plan(&paths, &next_config, &prev_managed, None)?;
+            let changed: Vec<_> = planned
+                .into_iter()
+                .filter(|pf| pf.original != pf.proposed)
+                .collect();
+            if !changed.is_empty() {
+                let targets: Vec<PathBuf> = changed.iter().map(|pf| pf.path.clone()).collect();
+                let reason = format!("Rename SSH key {old_name} -> {new_name}");
+                let snap = create_snapshot(&paths, &targets, &reason)?;
+                let _ = save_snapshot_config(&paths, &snap.id, &current_store.config);
+                snapshot_id = Some(snap.id);
+            }
+            changed
+        } else {
+            Vec::new()
+        };
+
+        // Rename key files on disk first (strictly non-destructive, symlink-safe, rollback-safe)
+        rename_ssh_key_files(&paths, &old_name, &new_name)?;
+
+        // Write updated native config files & persisted store; roll back both on any failure
+        let write_outcome = (|| -> AppResult<PersistedStore> {
+            for pf in &planned_changes {
+                match &pf.proposed {
+                    Some(content) => atomic_write(&pf.path, content, pf.strict_perm)?,
+                    None => {
+                        if fs::symlink_metadata(&pf.path).is_ok() {
+                            fs::remove_file(&pf.path)?;
+                        }
+                    }
+                }
+            }
+            let mut next = current_store.clone();
+            next.config = next_config.clone();
+            save_store(&paths, &next)?;
+            Ok(next)
+        })();
+
+        let next = match write_outcome {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = rename_ssh_key_files(&paths, &new_name, &old_name);
+                if let Some(ref sid) = snapshot_id {
+                    let _ = restore_snapshot_without_backup(&paths, sid);
+                }
+                return Err(err);
+            }
+        };
+
+        let keys = scan_ssh_keys(&paths, &next.config, &next.settings.tool_paths)?;
+        Ok((
+            next.clone(),
+            RenameKeyResult {
+                config: next.config,
+                keys,
+                updated_endpoints,
+                updated_hosts,
+                updated_signing,
+                snapshot_id,
+            },
+        ))
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))??;
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        *store = next_store;
+    }
+    update_tray_menu(&app, &state);
+    Ok(result)
+}
+
+#[tauri::command]
 pub async fn open_ssh_host_terminal(
     state: State<'_, AppState>,
     host_id: String,
 ) -> AppResult<()> {
-    let (alias, tool_paths) = {
+    let home_dir = state.paths.home_dir.clone();
+    let (alias, tool_paths, preferred_terminal) = {
         let store = state
             .store
             .lock()
@@ -902,11 +1104,22 @@ pub async fn open_ssh_host_terminal(
                     .to_string(),
             ));
         }
-        (host.alias.clone(), store.settings.tool_paths.clone())
+        (
+            host.alias.clone(),
+            store.settings.tool_paths.clone(),
+            store.settings.preferred_terminal.clone(),
+        )
     };
-    tokio::task::spawn_blocking(move || open_ssh_host_in_terminal(&alias, &tool_paths))
-        .await
-        .map_err(|e| AppError::Other(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        open_ssh_host_in_terminal(
+            &alias,
+            &tool_paths,
+            &home_dir,
+            preferred_terminal.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
@@ -1481,6 +1694,16 @@ pub async fn list_installed_editors(state: State<'_, AppState>) -> AppResult<Vec
     })
     .await
     .map_err(|e| AppError::Other(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn list_installed_terminals(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<InstalledTerminal>> {
+    let home = state.paths.home_dir.clone();
+    tokio::task::spawn_blocking(move || detect_installed_terminals(&home))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))
 }
 
 #[tauri::command]
@@ -2059,10 +2282,29 @@ pub async fn clear_repos_local_override(
 }
 
 #[tauri::command]
-pub async fn open_repo_external(repo_path: String, target: OpenTargetApp) -> AppResult<()> {
-    tokio::task::spawn_blocking(move || scanner::open_repo_in_app(&repo_path, target))
-        .await
-        .map_err(|e| AppError::Other(e.to_string()))?
+pub async fn open_repo_external(
+    state: State<'_, AppState>,
+    repo_path: String,
+    target: OpenTargetApp,
+) -> AppResult<()> {
+    let home_dir = state.paths.home_dir.clone();
+    let preferred_terminal = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        store.settings.preferred_terminal.clone()
+    };
+    tokio::task::spawn_blocking(move || {
+        scanner::open_repo_in_app(
+            &repo_path,
+            target,
+            &home_dir,
+            preferred_terminal.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]

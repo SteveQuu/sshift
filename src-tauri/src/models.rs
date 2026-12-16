@@ -123,6 +123,8 @@ pub struct AppSettings {
     pub scan_max_depth: u32,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub preferred_terminal: Option<String>,
 }
 
 fn default_scan_depth() -> u32 {
@@ -141,6 +143,7 @@ impl Default for AppSettings {
             scan_roots: Vec::new(),
             scan_max_depth: default_scan_depth(),
             auto_check_updates: true,
+            preferred_terminal: None,
         }
     }
 }
@@ -1050,6 +1053,24 @@ pub struct RulePackImportPlan {
 pub struct InstalledEditor {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledTerminal {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameKeyResult {
+    pub config: ManagedConfig,
+    pub keys: Vec<SshKeyMeta>,
+    pub updated_endpoints: usize,
+    pub updated_hosts: usize,
+    pub updated_signing: usize,
+    pub snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

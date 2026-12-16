@@ -150,6 +150,9 @@ export function SshHostsDrawer({
   const testingHosts = useAppStore((s) => s.testingHosts);
   const applying = useAppStore((s) => s.applying);
   const settings = useAppStore((s) => s.settings);
+  const installedTerminals = useAppStore((s) => s.installedTerminals);
+  const loadInstalledTerminals = useAppStore((s) => s.loadInstalledTerminals);
+  const saveSettings = useAppStore((s) => s.saveSettings);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const testSshHost = useAppStore((s) => s.testSshHost);
   const navigateToKey = useAppStore((s) => s.navigateToKey);
@@ -191,6 +194,7 @@ export function SshHostsDrawer({
       setShowAdvanced(false);
       return;
     }
+    void loadInstalledTerminals();
     const pending = consumePendingAction();
     if (pending.createWithKey) {
       setEditingHostId(null);
@@ -607,11 +611,36 @@ export function SshHostsDrawer({
             </>
           ) : (
             <>
-              <span className="text-[11px] text-muted-foreground">
-                {zh
-                  ? `共 ${hosts.length} 台主机 · 仅写入 ~/.ssh/config，绝不干扰 Git 账号`
-                  : `${hosts.length} host(s) · ~/.ssh/config only, isolated from Git profiles`}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Terminal className="h-3.5 w-3.5 shrink-0" />
+                  <span className="shrink-0">{zh ? "终端" : "Terminal"}</span>
+                  <Select
+                    className="h-[26px] w-[156px] text-[11.5px] py-0"
+                    value={settings.preferredTerminal ?? ""}
+                    onChange={(e) => {
+                      const nextTerm = e.target.value || null;
+                      void saveSettings({ preferredTerminal: nextTerm }, { silentToast: true });
+                    }}
+                  >
+                    <option value="">{zh ? "系统默认" : "System Default"}</option>
+                    {installedTerminals.map((term) => (
+                      <option key={term.id} value={term.id}>
+                        {term.name}
+                      </option>
+                    ))}
+                    {settings.preferredTerminal &&
+                      !installedTerminals.some((t) => t.id === settings.preferredTerminal) && (
+                        <option value={settings.preferredTerminal}>
+                          {settings.preferredTerminal}
+                        </option>
+                      )}
+                  </Select>
+                </label>
+                <span className="text-[11px] text-muted-foreground/80">
+                  {zh ? `共 ${hosts.length} 台` : `${hosts.length} host(s)`}
+                </span>
+              </div>
               <Button
                 size="sm"
                 disabled={actionBlocked}

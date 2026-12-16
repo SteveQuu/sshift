@@ -14,6 +14,7 @@ import {
   Save,
   ShieldCheck,
   Sun,
+  Terminal,
   Upload,
 } from "lucide-react";
 import { SshiftLogo } from "@/components/PlatformIcon";
@@ -64,6 +65,8 @@ function formatDownloadBytes(bytes: number): string {
 export function SettingsPage() {
   const { zh, t } = useI18n();
   const settings = useAppStore((s) => s.settings);
+  const installedTerminals = useAppStore((s) => s.installedTerminals);
+  const loadInstalledTerminals = useAppStore((s) => s.loadInstalledTerminals);
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const saveSettings = useAppStore((s) => s.saveSettings);
@@ -125,6 +128,10 @@ export function SettingsPage() {
   useEffect(() => {
     void initUpdaterMeta();
   }, [initUpdaterMeta]);
+
+  useEffect(() => {
+    void loadInstalledTerminals();
+  }, [loadInstalledTerminals]);
 
   const downloadPct =
     totalBytes && totalBytes > 0
@@ -501,6 +508,48 @@ export function SettingsPage() {
               { value: "draft", label: t.settings.writeDraftTitle },
             ]}
           />
+        </InsetRow>
+
+        <InsetRow
+          icon={<Terminal className="h-4 w-4" />}
+          title={zh ? "默认终端应用" : "Preferred Terminal"}
+          description={
+            zh
+              ? "用于 SSH 主机一键连接、系统托盘快捷连接、本地仓库与智能 Clone 打开终端（仅显示本机已检测到的终端）"
+              : "Used by SSH Host connect, tray quick-connect, Local Repos, and Smart Clone (auto-detected on this machine)"
+          }
+        >
+          <div className="flex items-center gap-2">
+            <Select
+              className="w-[210px] text-[12px]"
+              value={settings.preferredTerminal ?? ""}
+              onChange={(e) =>
+                applyImmediate({ preferredTerminal: e.target.value || null })
+              }
+            >
+              <option value="">{zh ? "自动（系统默认终端）" : "Auto (System Default)"}</option>
+              {installedTerminals.map((term) => (
+                <option key={term.id} value={term.id}>
+                  {term.name}
+                </option>
+              ))}
+              {settings.preferredTerminal &&
+                !installedTerminals.some((t) => t.id === settings.preferredTerminal) && (
+                  <option value={settings.preferredTerminal}>
+                    {settings.preferredTerminal} ({zh ? "未检测到" : "not detected"})
+                  </option>
+                )}
+            </Select>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title={zh ? "重新检测本机终端" : "Re-detect installed terminals"}
+              aria-label={zh ? "重新检测本机终端" : "Re-detect installed terminals"}
+              onClick={() => void loadInstalledTerminals(true)}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         </InsetRow>
       </InsetGroup>
 
