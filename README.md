@@ -89,8 +89,7 @@
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
 | **macOS** | Apple Silicon（M1–M4） | `*_aarch64.dmg` |
-| **macOS** | Intel（x64） | `*_x64.dmg` |
-| **Windows** | 64-bit（x64） | `*_x64-setup.exe`（推荐）或 `*_x64_en-US.msi` |
+| **Windows** | 64-bit（x64） | `*_x64-setup.exe` |
 
 > Windows 版本已通过 GitHub Actions 编译与单元测试；目前主要在 macOS 上完成了实机回归测试，欢迎在 Windows 上使用并反馈问题。
 
@@ -238,7 +237,7 @@ sshift/
    git tag v0.1.2
    git push origin v0.1.2
    ```
-4. 等待 CI 构建 macOS（Apple Silicon / Intel）与 Windows（x64）安装包，并按顺序上传更新产物（`.app.tar.gz`、`.sig` 与 `latest.json`）至 Draft Release。
+4. 等待 CI 构建 macOS（Apple Silicon）与 Windows（x64）安装包，并上传精简更新产物（`.dmg`、`.app.tar.gz`、`-setup.exe` 与含内嵌签名的 `latest.json`）至 Draft Release。
 5. 核对产物无误后务必点击 **Publish release** 正式发布，确保 `releases/latest/download/latest.json` 可正常向客户端提供更新。
 
 ## 许可证

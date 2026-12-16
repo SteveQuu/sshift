@@ -93,8 +93,7 @@ jobs:
 
           ### 下载说明 / Downloads
           - **macOS (Apple Silicon · M1–M4)**: \`*_aarch64.dmg\`
-          - **macOS (Intel)**: \`*_x64.dmg\`
-          - **Windows (64-bit x64)**: \`*_x64-setup.exe\`（推荐 / Recommended）或 \`*_x64_en-US.msi\`
+          - **Windows (64-bit x64)**: \`*_x64-setup.exe\`
 
           ### 首次打开提示（未签名构建） / First-Launch Note (Unsigned)
           - **macOS**：安装到「应用程序」后如提示“已损坏”或“无法验证开发者”，在终端执行：
@@ -131,16 +130,11 @@ jobs:
             rust_target: aarch64-apple-darwin
             arch_label: aarch64
             args: --target aarch64-apple-darwin --bundles app,dmg
-          - name: macOS (Intel)
-            platform: macos-latest
-            rust_target: x86_64-apple-darwin
-            arch_label: x64
-            args: --target x86_64-apple-darwin --bundles app,dmg
           - name: Windows (x64)
             platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
             arch_label: x64
-            args: --target x86_64-pc-windows-msvc --bundles msi,nsis
+            args: --target x86_64-pc-windows-msvc --bundles nsis
 
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.platform }}
@@ -210,12 +204,6 @@ jobs:
               exit 1
             fi
             cp "${exes[0]}" "${exes[0]}.sig" "$STAGE_DIR/"
-            for msi in "$BUNDLE_DIR"/msi/*.msi; do
-              cp "$msi" "$STAGE_DIR/"
-              if [ -f "${msi}.sig" ]; then
-                cp "${msi}.sig" "$STAGE_DIR/"
-              fi
-            done
           fi
           ls -lh "$STAGE_DIR"
 
@@ -331,20 +319,18 @@ jobs:
               .filter((name) => fs.statSync(path.join(ARTIFACTS_DIR, name)).isFile() && name !== "latest.json")
               .sort();
 
+            const uploadFiles = files.filter((name) => !name.endsWith(".sig"));
             const uploadedByName = new Map();
-            for (const fileName of files) {
+            for (const fileName of uploadFiles) {
               const body = fs.readFileSync(path.join(ARTIFACTS_DIR, fileName));
-              const contentType = fileName.endsWith(".sig") ? "text/plain; charset=utf-8" : "application/octet-stream";
-              const uploaded = await replaceAsset(existingByName, fileName, body, contentType);
+              const uploaded = await replaceAsset(existingByName, fileName, body, "application/octet-stream");
               uploadedByName.set(fileName, uploaded);
             }
 
             const targets = [
               { key: "darwin-aarch64", re: /aarch64\.app\.tar\.gz$/i, required: true },
-              { key: "darwin-x86_64", re: /(x64|x86_64)\.app\.tar\.gz$/i, required: true },
               { key: "windows-x86_64", re: /(x64|x86_64)-setup\.exe$/i, required: true },
               { key: "windows-x86_64-nsis", re: /(x64|x86_64)-setup\.exe$/i, required: true },
-              { key: "windows-x86_64-msi", re: /(x64|x86_64).*\.msi$/i, required: false },
             ];
 
             const platforms = {};

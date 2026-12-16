@@ -89,8 +89,7 @@ Grab the installer for your platform from GitHub [Releases](https://github.com/S
 | OS | Architecture | Package |
 | --- | --- | --- |
 | **macOS** | Apple Silicon (M1–M4) | `*_aarch64.dmg` |
-| **macOS** | Intel (x64) | `*_x64.dmg` |
-| **Windows** | 64-bit (x64) | `*_x64-setup.exe` (recommended) or `*_x64_en-US.msi` |
+| **Windows** | 64-bit (x64) | `*_x64-setup.exe` |
 
 > Windows builds and unit tests are verified on GitHub Actions; interactive manual testing so far has focused on macOS. Bug reports from Windows users are very welcome.
 
@@ -238,7 +237,7 @@ sshift/
    git tag v0.1.2
    git push origin v0.1.2
    ```
-4. Wait for CI to build the macOS (Apple Silicon / Intel) and Windows (x64) installers and sequentially upload the updater artifacts (`.app.tar.gz`, `.sig`, and `latest.json`) to the draft release.
+4. Wait for CI to build the macOS (Apple Silicon) and Windows (x64) installers and upload the release assets (`.dmg`, `.app.tar.gz`, `-setup.exe`, and `latest.json` with embedded signatures) to the draft release.
 5. Review the assets and click **Publish release** so `releases/latest/download/latest.json` serves updates to clients.
 
 ## License
