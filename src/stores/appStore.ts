@@ -134,6 +134,7 @@ interface AppStoreState {
   loadBootstrap: (opts?: { preserveDraft?: boolean }) => Promise<void>;
   loadInstalledTerminals: (force?: boolean) => Promise<void>;
   refreshKeys: () => Promise<void>;
+  setKeysFromCommand: (keys: SshKeyMeta[]) => void;
 
   /** Mutate draft config directly (used in full draft mode or previewing) */
   setDraftConfig: (next: ManagedConfig) => Promise<void>;
@@ -229,6 +230,34 @@ let draftPreviewSeq = 0;
 let refreshKeysSeq = 0;
 let diffPreviewSeq = 0;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
+const endpointTestSeq = new Map<string, number>();
+const hostTestSeq = new Map<string, number>();
+
+function nextEndpointTestSeq(endpointId: string): number {
+  const next = (endpointTestSeq.get(endpointId) ?? 0) + 1;
+  endpointTestSeq.set(endpointId, next);
+  return next;
+}
+
+function mergeLastTests(
+  incoming: Record<string, SshTestResult>,
+  existing: Record<string, SshTestResult>,
+): Record<string, SshTestResult> {
+  const merged: Record<string, SshTestResult> = { ...incoming };
+  for (const [key, prevItem] of Object.entries(existing)) {
+    const incItem = merged[key];
+    if (!incItem) {
+      merged[key] = prevItem;
+      continue;
+    }
+    const prevTime = Date.parse(prevItem.testedAt);
+    const incTime = Date.parse(incItem.testedAt);
+    if (Number.isFinite(prevTime) && (!Number.isFinite(incTime) || prevTime > incTime)) {
+      merged[key] = prevItem;
+    }
+  }
+  return merged;
+}
 
 export function countDraftChanges(committed: ManagedConfig, draft: ManagedConfig): number {
   let count = 0;
@@ -351,11 +380,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   testSshHost: async (hostId, opts) => {
     const verbose = Boolean(opts?.verbose);
+    const seq = (hostTestSeq.get(hostId) ?? 0) + 1;
+    hostTestSeq.set(hostId, seq);
     set((s) => ({
       testingHosts: { ...s.testingHosts, [hostId]: true },
     }));
     try {
       const res = await api.testSshHost(hostId, verbose);
+      if (hostTestSeq.get(hostId) !== seq) return null;
       set((s) => ({
         testingHosts: { ...s.testingHosts, [hostId]: false },
         lastTests: { ...s.lastTests, [`ssh_host:${hostId}`]: res },
@@ -368,10 +400,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
       return res;
     } catch (err) {
+      if (hostTestSeq.get(hostId) !== seq) return null;
+      const msg = parseBackendError(err).message;
+      const st = get();
+      const host =
+        st.committedConfig.sshHosts?.find((h) => h.id === hostId) ??
+        st.draftConfig.sshHosts?.find((h) => h.id === hostId);
+      const alias = host?.alias || hostId;
+      const errResult: SshTestResult = {
+        endpointId: hostId,
+        profileId: "ssh_host",
+        targetHost: alias,
+        success: false,
+        authenticatedUser: null,
+        exitCode: null,
+        latencyMs: 0,
+        summary: msg,
+        rawOutput: msg,
+        testedAt: new Date().toISOString(),
+        command: `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`,
+        verbose,
+      };
       set((s) => ({
         testingHosts: { ...s.testingHosts, [hostId]: false },
+        lastTests: { ...s.lastTests, [`ssh_host:${hostId}`]: errResult },
       }));
-      get().addToast("error", parseBackendError(err).message);
+      get().addToast("error", msg);
       return null;
     }
   },
@@ -483,7 +537,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         externalHosts: data.externalHosts,
         issues: keepDraft ? prev.issues : data.issues,
         baseHashes: data.baseHashes,
-        lastTests: data.lastTests,
+        lastTests: mergeLastTests(data.lastTests, prev.lastTests),
         systemLocale: data.systemLocale,
         showWizard: prev.showWizard || shouldShowWizard,
       });
@@ -551,6 +605,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  setKeysFromCommand: (keys) => {
+    refreshKeysSeq++;
+    set({ keys });
+  },
+
   setDraftConfig: async (next) => {
     const seq = ++draftPreviewSeq;
     set({ draftConfig: structuredClone(next) });
@@ -563,6 +622,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
     } catch {
       // ignore transient preview failures
+    } finally {
+      if (seq === draftPreviewSeq) {
+        void get().refreshKeys();
+      }
     }
   },
 
@@ -580,6 +643,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
     } catch {
       // ignore
+    } finally {
+      if (seq === draftPreviewSeq) {
+        void get().refreshKeys();
+      }
     }
   },
 
@@ -828,6 +895,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const openTerminal = opts?.openTerminal ?? true;
     const focusTab = opts?.focusTab ?? true;
     const replaceLogs = opts?.replaceLogs ?? true;
+    const seq = nextEndpointTestSeq(endpointId);
 
     const st = get();
     const profile =
@@ -889,6 +957,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     try {
       const res = await api.testEndpointSsh(profileId, endpointId, targetHost, verbose);
+      if (endpointTestSeq.get(endpointId) !== seq) return null;
       set((s) => ({
         testingEndpoints: { ...s.testingEndpoints, [endpointId]: false },
         lastTests: { ...s.lastTests, [endpointId]: res },
@@ -907,6 +976,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }));
       return res;
     } catch (err) {
+      if (endpointTestSeq.get(endpointId) !== seq) return null;
       const msg = parseBackendError(err).message;
       const errResult: SshTestResult = {
         endpointId,
@@ -933,6 +1003,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   testAllEndpoints: async () => {
+    if (get().testingAll) return;
     const st = get();
     const zh = resolveLocale(st.settings.language, st.systemLocale) === "zh";
     const batchEntries: TestTerminalEntry[] = [];
@@ -982,15 +1053,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
-    set({
-      testingAll: true,
-      testLogs: batchEntries,
-      terminalOpen: true,
-      terminalCollapsed: false,
-      activeTerminalTab: batchEntries.length > 1 ? "all" : batchEntries[0].key,
+    const batchSeq = new Map<string, number>();
+    for (const entry of batchEntries) {
+      batchSeq.set(entry.endpointId, nextEndpointTestSeq(entry.endpointId));
+    }
+    const isStaleForBatch = (endpointId: string) => {
+      const expected = batchSeq.get(endpointId);
+      const current = endpointTestSeq.get(endpointId) ?? 0;
+      return expected !== undefined ? current !== expected : current > 0;
+    };
+
+    set((s) => {
+      const nextTestingEndpoints = { ...s.testingEndpoints };
+      for (const entry of batchEntries) {
+        nextTestingEndpoints[entry.endpointId] = false;
+      }
+      return {
+        testingAll: true,
+        testingEndpoints: nextTestingEndpoints,
+        testLogs: batchEntries,
+        terminalOpen: true,
+        terminalCollapsed: false,
+        activeTerminalTab: batchEntries.length > 1 ? "all" : batchEntries[0].key,
+      };
     });
 
     const applyResult = (r: SshTestResult) => {
+      if (isStaleForBatch(r.endpointId)) return;
       set((s) => ({
         lastTests: { ...s.lastTests, [r.endpointId]: r },
         testLogs: s.testLogs.map((e) =>
@@ -1008,43 +1097,110 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }));
     };
 
-    const unlisten = await api.onSshTestProgress(applyResult);
+    let unlisten: (() => void) | null = null;
     try {
+      unlisten = await api.onSshTestProgress(applyResult);
       const results = await api.testAllEndpointsSsh();
-      const map = { ...get().lastTests };
       const byId = new Map<string, SshTestResult>();
       for (const r of results) {
-        map[r.endpointId] = r;
+        if (isStaleForBatch(r.endpointId)) continue;
         byId.set(r.endpointId, r);
       }
+      const noResultMsg = zh ? "未返回测试结果" : "No test result returned";
+      const nowDoneIso = new Date().toISOString();
+      set((s) => {
+        const nextLastTests = { ...s.lastTests };
+        for (const [id, r] of byId) {
+          nextLastTests[id] = r;
+        }
+        return {
+          testingAll: false,
+          lastTests: nextLastTests,
+          testLogs: s.testLogs.map((e) => {
+            if (isStaleForBatch(e.endpointId)) return e;
+            const r = byId.get(e.key);
+            if (r) {
+              return {
+                ...e,
+                targetHost: r.targetHost || e.targetHost,
+                command: r.command || e.command,
+                verbose: r.verbose ?? false,
+                status: r.success ? "success" : "error",
+                result: r,
+              };
+            }
+            if (e.status === "running" && batchSeq.has(e.endpointId)) {
+              return {
+                ...e,
+                status: "error",
+                result: {
+                  endpointId: e.endpointId,
+                  profileId: e.profileId,
+                  targetHost: e.targetHost,
+                  success: false,
+                  authenticatedUser: null,
+                  exitCode: null,
+                  latencyMs: 0,
+                  summary: noResultMsg,
+                  rawOutput: noResultMsg,
+                  testedAt: nowDoneIso,
+                  command: e.command,
+                  verbose: e.verbose,
+                },
+              };
+            }
+            return e;
+          }),
+        };
+      });
+    } catch (err) {
+      const msg = parseBackendError(err).message;
+      const nowErrIso = new Date().toISOString();
       set((s) => ({
         testingAll: false,
-        lastTests: map,
         testLogs: s.testLogs.map((e) => {
-          const r = byId.get(e.key);
-          if (!r) return e;
+          if (
+            e.status !== "running" ||
+            !batchSeq.has(e.endpointId) ||
+            isStaleForBatch(e.endpointId)
+          ) {
+            return e;
+          }
           return {
             ...e,
-            targetHost: r.targetHost || e.targetHost,
-            command: r.command || e.command,
-            verbose: r.verbose ?? false,
-            status: r.success ? "success" : "error",
-            result: r,
+            status: "error",
+            result: {
+              endpointId: e.endpointId,
+              profileId: e.profileId,
+              targetHost: e.targetHost,
+              success: false,
+              authenticatedUser: null,
+              exitCode: null,
+              latencyMs: 0,
+              summary: msg,
+              rawOutput: msg,
+              testedAt: nowErrIso,
+              command: e.command,
+              verbose: e.verbose,
+            },
           };
         }),
       }));
-    } catch (err) {
-      set({ testingAll: false });
-      get().addToast("error", parseBackendError(err).message);
+      get().addToast("error", msg);
     } finally {
-      unlisten();
+      unlisten?.();
     }
   },
 
   inspectEndpointTest: (profileId, endpointId, targetHost) => {
     const st = get();
     const existing = st.testLogs.find((e) => e.key === endpointId);
-    if (existing && st.terminalOpen && st.testLogs.length >= 2) {
+    if (
+      existing &&
+      (existing.status === "running" ||
+        (st.terminalOpen && st.testLogs.length >= 2) ||
+        existing.verbose)
+    ) {
       set({
         terminalOpen: true,
         terminalCollapsed: false,

@@ -919,7 +919,11 @@ pub fn recover_managed_config(
                 .map(|rest| {
                     let trimmed = rest.trim();
                     if let Some((id_part, name_part)) = trimmed.split_once(" (") {
-                        let clean_name = name_part.trim_end_matches(')').trim();
+                        let trimmed_name = name_part.trim();
+                        let clean_name = trimmed_name
+                            .strip_suffix(')')
+                            .unwrap_or(trimmed_name)
+                            .trim();
                         (
                             if id_part.trim().is_empty() {
                                 format!("host-rec-{}", idx + 1)
@@ -1215,5 +1219,16 @@ Host gitlab-corp
             1,
         );
         assert_eq!(r_d.scenario, OnboardingScenario::AlreadyManaged);
+    }
+
+    #[test]
+    fn preserves_parentheses_in_recovered_ssh_host_names() {
+        let ssh = "# >>> SSHift managed start (do not edit manually) >>>\n# SSHift host: host-db-1 (Prod DB (Tokyo))\nHost prod-db\n    HostName 10.0.0.5\n    User ubuntu\n# <<< SSHift managed end <<<\n";
+        let report = discover_environment(Some(ssh), None, Path::new("/tmp/fake-home"), 0);
+        let recovered = report.recovered_config.expect("expected recovered config");
+        assert_eq!(recovered.ssh_hosts.len(), 1);
+        assert_eq!(recovered.ssh_hosts[0].id, "host-db-1");
+        assert_eq!(recovered.ssh_hosts[0].name, "Prod DB (Tokyo)");
+        assert_eq!(recovered.ssh_hosts[0].alias, "prod-db");
     }
 }

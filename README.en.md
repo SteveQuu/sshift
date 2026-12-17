@@ -37,8 +37,13 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - Per-account SSH connectivity rows with one-click `.pub` copy, single-account connection checks, and jump links to referenced keys.
 - Environment diagnostics showing Git version, OpenSSH version, `~/.ssh` directory permissions, and skipped non-Git host count.
 
-### Profiles
-- Supports **GitHub, GitLab, Gitee, Bitbucket**, and self-hosted Git servers, with enable/disable toggles, card and table views, and progressive filtering once lists grow.
+### Profiles & Master-Detail Workbench
+- Supports **GitHub, GitLab, Gitee, Bitbucket**, and self-hosted Git servers, with enable/disable toggles and **Split (Workbench) / Cards / Table** views (defaulting to the Master-Detail Workbench on wide screens, with search & filters).
+- **Master-Detail Profile Workbench**: Sticky profile rail on the left and a rich detail workspace on the right featuring a visual `Identity → Key → Host` chain and 4 focused tabs:
+  - **Identity & Keys**: Git author name/email, routing strategy, SSH commit signing, and linked SSH key metadata;
+  - **SSH Host Config**: All endpoint parameters paired with live `~/.ssh/config` (or `core.sshCommand`) snippet previews;
+  - **Auto-Matching**: Unified view of local directory rules (with quick **Add Directory** & one-click removal) and remote URL rules;
+  - **Diagnostics**: 2×2 checklist verifying private key permissions, `ssh-agent` cache status, local config sync & conflicts, and remote SSH key auth, with one-click **`-v Debug`**.
 - Supports multiple SSH endpoints and aliases per profile, with a **Default for host** toggle marking which key handles raw connections to a domain when no alias is specified.
 - Flexible repository matching scopes:
   - Local folder (applies to every repository inside a directory)
@@ -47,10 +52,23 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - Optional **automatic alias URL rewrite** (native Git `url.<alias>.insteadOf`), so secondary accounts can still use raw `git@github.com:...` URLs directly.
 - Supports SSH alias routing or `core.sshCommand` key pinning, plus optional SSH commit signing.
 
+### Live SSH Test Terminal
+- Global Flex bottom-docked **Live SSH Test Terminal** (0px when closed, never overlaps page content) with collapse/expand height controls and output copying.
+- Streams real-time results during batch **Test All** runs with a summary view and per-endpoint tabs, plus one-click **`-v Debug`** (`ssh -Tv`) to inspect the full handshake and offered keys.
+- Compact **inline SSH Host terminal** built into the SSH Hosts drawer for `ssh -T` / `ssh -Tv` handshake debugging.
+
+### Standalone SSH Hosts
+- Dedicated **SSH Hosts** drawer for VPS, Linux servers, and bastion hosts — **strictly isolated to `~/.ssh/config`** without touching `~/.gitconfig` or Git routing rules.
+- Full host CRUD, enable/disable toggles, purpose-isolated key binding, `ServerAliveInterval`, `ProxyJump` / `ProxyCommand`, and one-click adoption of unmanaged non-Git hosts outside the managed block.
+- **1-click Terminal connect**, copy `ssh <alias>`, live handshake test, and a **system tray Quick-Connect submenu** to launch SSH sessions straight from the menu bar / tray.
+
 ### SSH Keys
-- Scans `~/.ssh` and displays algorithm, key bits, SHA-256 fingerprint, permission status, and clickable references to linked profiles.
+- Scans `~/.ssh` and categorizes keys with **All / Git / SSH Host / Unassigned / Unsafe** purpose tabs, showing algorithm, key bits, SHA-256 fingerprint, permission status, and clickable references to linked profiles or SSH hosts, with default purpose isolation in Git vs. SSH Host key pickers.
 - Generates **ED25519 / RSA / ECDSA** key pairs with collision-safe naming built from usage context, platform, and qualifier (auto-add to `ssh-agent` and macOS Keychain are off by default).
-- Copy `.pub` keys, open platform SSH key settings (including custom URLs), fix unsafe key permissions, rotate keys, and delete keys safely to the OS trash.
+- **Import Existing Key**: Safely copies existing private keys (extensionless OpenSSH keys, `.pem`, `.key`) into `~/.ssh/` with `0600` permissions without modifying the source file, automatically carrying over sibling `.pub` files or deriving `.pub` losslessly.
+- **Safe Key Rename**: Renames private and `.pub` key files together while automatically updating linked Git profile endpoints, SSH hosts, and signing paths (creating a config snapshot beforehand).
+- **Live `.pub` Verification & Lossless Restoration**: Verifies `.pub` on disk before copying; if `.pub` was deleted while the private key remains intact, restores the exact `.pub` via native `ssh-keygen` without changing the key fingerprint.
+- Open platform SSH key settings (including custom URLs), copy `ssh-copy-id` commands, fix unsafe permissions, rotate keys, and delete unreferenced keys safely to the OS trash.
 
 ### Routing Rules & Interactive Flow Map
 - **List view**: Groups rules by local folder and remote URL with smooth pointer-based drag-and-drop reordering and up/down buttons (Git evaluates rules top-to-bottom; last match wins), plus custom rules and individual toggles.
@@ -78,6 +96,7 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
   - `Read-Only` (locks all config, key, and snapshot mutations)
 - **Write strategy**: Balanced mode (routine saves snapshot and apply immediately; high-risk edits force Diff review) or Full Draft mode (stage edits and apply together).
 - **JSON Rule Pack Import / Export**: Sanitized profile templates and routing rules (no private keys or local paths) supporting merge and replace workflows for new machines or teams.
+- **Preferred Terminal Auto-Detection**: Auto-detects installed terminals across macOS, Windows, and Linux (e.g. Terminal, iTerm2, Ghostty, Warp, Kitty, Alacritty, WezTerm, Windows Terminal), switchable in **Settings** and the **SSH Hosts drawer**, and used consistently for SSH Host connect, tray quick-connect, Local Repos, and Smart Clone.
 - **Appearance & Language**: Light, Dark, and System themes, plus English and Simplified Chinese UI.
 - **Custom executable paths**: Optionally pin `git`, `ssh`, `ssh-keygen`, and `ssh-add` binary paths (useful when multiple OpenSSH binaries exist on Windows).
 - **Signed in-app auto-updater**: Powered by `tauri-plugin-updater` and `tauri-plugin-process` under **Settings → Software Updates**. Checks GitHub Releases' `latest.json` quietly after launch by default (can be toggled off anytime) and verifies signatures before installing and relaunching.
@@ -205,15 +224,16 @@ pnpm tauri build
 ```text
 sshift/
 ├── src/                        # React 19 + TypeScript + Tailwind CSS v4 + Zustand frontend
-│   ├── components/             # Base UI primitives, app shell, DiffViewer, modals & overflow helpers
+│   ├── components/             # Base UI primitives, app shell, SshTestTerminal, DiffViewer & modals
 │   ├── features/
 │   │   ├── dashboard/          # Overview & SSH connectivity checks
-│   │   ├── profiles/           # Account profiles & editor drawer
-│   │   ├── keys/               # SSH key inventory & generator drawer
+│   │   ├── profiles/           # Account profiles, ProfileWorkbench & editor drawer
+│   │   ├── ssh-hosts/          # Standalone SSH Hosts drawer & inline handshake terminal
+│   │   ├── keys/               # SSH key inventory (import, rename, .pub restore) & generator drawer
 │   │   ├── rules/              # Routing rules list, interactive Flow Map & Dual-GitHub demo
 │   │   ├── repos/              # Repo scanner, account switcher, Smart Clone & Publish Local
 │   │   ├── config-diff/        # Config viewer & snapshot rollback center
-│   │   ├── settings/           # Theme, language, lifecycle, guard mode & rule packs
+│   │   ├── settings/           # Theme, language, preferred terminal, lifecycle, guard & rule packs
 │   │   └── onboarding/         # Initial read-only discovery wizard
 │   ├── lib/                    # Tauri IPC wrappers, i18n dictionary & utilities
 │   └── stores/                 # Zustand global state

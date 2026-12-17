@@ -107,6 +107,7 @@ function formatEntryCopyText(entry: TestTerminalEntry, zh: boolean): string {
 export function SshTestTerminal() {
   const { zh } = useI18n();
   const testLogs = useAppStore((s) => s.testLogs);
+  const committedConfig = useAppStore((s) => s.committedConfig);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
   const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
@@ -148,6 +149,43 @@ export function SshTestTerminal() {
       ? null
       : testLogs.find((e) => e.key === activeTerminalTab) ?? testLogs[testLogs.length - 1];
   const isBatchView = activeEntry === null;
+
+  const singleBatchProfileId = profileCounts.size === 1 ? testLogs[0]?.profileId ?? null : null;
+  const enabledCommittedProfiles = committedConfig.profiles.filter((p) => p.enabled);
+  const singleBatchProfile = singleBatchProfileId
+    ? enabledCommittedProfiles.find((p) => p.id === singleBatchProfileId) ?? null
+    : null;
+  const isSingleProfileSubset =
+    Boolean(singleBatchProfileId) && enabledCommittedProfiles.length > 1;
+  const batchBusy = testingAll || stats.running > 0;
+  const batchRetestDisabled = batchBusy || (isSingleProfileSubset && !singleBatchProfile);
+
+  const handleRetestBatch = () => {
+    if (batchRetestDisabled) return;
+    if (isSingleProfileSubset && singleBatchProfile) {
+      const targets = singleBatchProfile.endpoints
+        .map((ep) => ({
+          ep,
+          target: ep.isDefaultHost
+            ? ep.hostname.trim()
+            : ep.aliases.map((a) => a.trim()).find(Boolean) || ep.hostname.trim(),
+        }))
+        .filter((x) => Boolean(x.target));
+      if (targets.length === 0) return;
+      targets.forEach(({ ep, target }, idx) => {
+        void testEndpoint(singleBatchProfile.id, ep.id, target, {
+          openTerminal: true,
+          focusTab: targets.length === 1 || idx === 0,
+          replaceLogs: idx === 0,
+        });
+      });
+      if (targets.length > 1) {
+        setActiveTerminalTab("all");
+      }
+      return;
+    }
+    void testAllEndpoints();
+  };
 
   const handleCopyOutput = async () => {
     const text = isBatchView
@@ -258,12 +296,28 @@ export function SshTestTerminal() {
             <Button
               variant="ghost"
               size="xs"
-              disabled={testingAll}
-              onClick={() => void testAllEndpoints()}
-              title={zh ? "重新测试全部已启用连接" : "Re-test all enabled endpoints"}
+              disabled={batchRetestDisabled}
+              onClick={handleRetestBatch}
+              title={
+                isSingleProfileSubset && singleBatchProfile
+                  ? zh
+                    ? `重新测试「${singleBatchProfile.name}」的全部端点`
+                    : `Re-test all endpoints for ${singleBatchProfile.name}`
+                  : zh
+                    ? "重新测试全部已启用连接"
+                    : "Re-test all enabled endpoints"
+              }
             >
-              <RefreshCw className={cn("h-3 w-3", testingAll && "animate-spin")} />
-              <span className="hidden sm:inline">{zh ? "全部重测" : "Re-test All"}</span>
+              <RefreshCw className={cn("h-3 w-3", batchBusy && "animate-spin")} />
+              <span className="hidden sm:inline">
+                {isSingleProfileSubset
+                  ? zh
+                    ? "重测此账号"
+                    : "Re-test Profile"
+                  : zh
+                    ? "全部重测"
+                    : "Re-test All"}
+              </span>
             </Button>
           ) : (
             <>
@@ -349,7 +403,15 @@ export function SshTestTerminal() {
             size="icon-sm"
             onClick={() => setTerminalCollapsed(!terminalCollapsed)}
             title={terminalCollapsed ? (zh ? "展开" : "Expand") : zh ? "折叠" : "Collapse"}
-            aria-label={terminalCollapsed ? "Expand" : "Collapse"}
+            aria-label={
+              terminalCollapsed
+                ? zh
+                  ? "展开终端"
+                  : "Expand terminal"
+                : zh
+                  ? "折叠终端"
+                  : "Collapse terminal"
+            }
           >
             {terminalCollapsed ? (
               <ChevronUp className="h-3.5 w-3.5" />
@@ -440,7 +502,7 @@ export function SshTestTerminal() {
           <div
             className={cn(
               "rounded-[9px] border border-black/15 dark:border-white/10 bg-[#1f1e1b] dark:bg-[#141311] px-3.5 py-2.5 font-mono text-[11.5px] leading-[1.6] text-[#ebeae6] overflow-y-auto select-text",
-              terminalExpandedHeight ? "max-h-[320px]" : "max-h-[148px]",
+              terminalExpandedHeight ? "max-h-[min(320px,40vh)]" : "max-h-[148px]",
             )}
           >
             {isBatchView ? (
@@ -461,9 +523,18 @@ export function SshTestTerminal() {
                   return (
                     <div
                       key={entry.key}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setActiveTerminalTab(entry.key)}
+                      onKeyDown={(ev) => {
+                        if (ev.target !== ev.currentTarget) return;
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          setActiveTerminalTab(entry.key);
+                        }
+                      }}
                       className={cn(
-                        "group flex items-start justify-between gap-3 rounded-[5px] px-1.5 py-1 transition-colors cursor-pointer hover:bg-white/[0.06]",
+                        "group flex items-start justify-between gap-3 rounded-[5px] px-1.5 py-1 transition-colors cursor-pointer hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40",
                         entry.status === "error" && "bg-red-500/[0.08]",
                       )}
                     >
@@ -611,8 +682,9 @@ export function InlineSshHostTerminal({
 }) {
   const { zh } = useI18n();
   const addToast = useAppStore((s) => s.addToast);
-  const command =
-    result?.command || `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`;
+  const command = running
+    ? `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`
+    : result?.command || `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`;
 
   const handleCopy = async () => {
     const lines = [`$ ${command}`];
@@ -671,10 +743,22 @@ export function InlineSshHostTerminal({
             <Wrench className="h-3 w-3" />
             {zh ? "-v 诊断" : "-v"}
           </Button>
-          <Button variant="ghost" size="icon-sm" onClick={() => void handleCopy()} title={zh ? "复制输出" : "Copy"}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => void handleCopy()}
+            title={zh ? "复制输出" : "Copy"}
+            aria-label={zh ? "复制输出" : "Copy output"}
+          >
             <Copy className="h-3 w-3" />
           </Button>
-          <Button variant="ghost" size="icon-sm" onClick={onClose} title={zh ? "关闭" : "Close"}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={onClose}
+            title={zh ? "关闭" : "Close"}
+            aria-label={zh ? "关闭测试终端" : "Close test terminal"}
+          >
             <X className="h-3 w-3" />
           </Button>
         </div>

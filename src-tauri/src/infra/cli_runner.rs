@@ -9,8 +9,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::core::generator::quote_posix_shell_arg;
 use crate::core::generator::{
-    contains_control_chars, contains_private_key_header, quote_posix_shell_arg, PathContext,
+    contains_control_chars, contains_private_key_header, PathContext,
 };
 use crate::core::parser::{contract_tilde, expand_tilde, parse_ssh_config};
 use crate::error::{AppError, AppResult};
@@ -299,11 +301,34 @@ fn is_non_key_filename(name: &str) -> bool {
         || lower.ends_with("-cert.pub")
 }
 
+#[cfg(unix)]
+type PassphraseCacheKey = (PathBuf, u128, u64, u32);
+#[cfg(not(unix))]
 type PassphraseCacheKey = (PathBuf, u128, u64);
 
 fn passphrase_cache() -> &'static Mutex<HashMap<PassphraseCacheKey, bool>> {
     static CACHE: OnceLock<Mutex<HashMap<PassphraseCacheKey, bool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Evict cached passphrase probe results for a specific key path or directory subtree.
+pub fn invalidate_passphrase_cache(path: &Path) {
+    if let Ok(mut guard) = passphrase_cache().lock() {
+        guard.retain(|key, _| {
+            if key.0 == path || key.0.starts_with(path) {
+                return false;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if key
+                .0
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&path.to_string_lossy())
+            {
+                return false;
+            }
+            true
+        });
+    }
 }
 
 /// Checks if a private key requires a passphrase without ever reading key bytes into Rust.
@@ -315,7 +340,20 @@ fn probe_key_has_passphrase(keygen_bin: &str, key_path: &Path) -> Option<bool> {
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_nanos();
-        Some((key_path.to_path_buf(), mtime_nanos, meta.len()))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some((
+                key_path.to_path_buf(),
+                mtime_nanos,
+                meta.len(),
+                meta.permissions().mode(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((key_path.to_path_buf(), mtime_nanos, meta.len()))
+        }
     });
     if let Some(ref key) = cache_key {
         if let Ok(guard) = passphrase_cache().lock() {
@@ -325,29 +363,48 @@ fn probe_key_has_passphrase(keygen_bin: &str, key_path: &Path) -> Option<bool> {
         }
     }
 
-    let status = std_cmd(keygen_bin)
+    let out = std_cmd(keygen_bin)
         .args(["-y", "-P", "", "-f"])
         .arg(key_path)
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env_remove("DISPLAY")
         .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .ok()?;
     // Exit 0 means unlocked with empty passphrase -> no passphrase.
-    // Non-zero means encrypted with passphrase (or invalid format).
-    let has_pass = !status.success();
-    if let Some(key) = cache_key {
+    // Non-zero means encrypted ONLY when stderr indicates a passphrase/decryption error;
+    // permission or format errors return None and are never cached.
+    let has_pass = if out.status.success() {
+        Some(false)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if looks_like_passphrase_error(&stderr) {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    if let (Some(key), Some(val)) = (cache_key, has_pass) {
         if let Ok(mut guard) = passphrase_cache().lock() {
             if guard.len() >= 512 {
                 guard.clear();
             }
-            guard.insert(key, has_pass);
+            guard.insert(key, val);
         }
     }
-    Some(has_pass)
+    has_pass
+}
+
+pub(crate) fn same_key_name(a: &str, b: &str) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        a == b
+    }
 }
 
 fn key_lookup_name(name: &str) -> String {
@@ -358,15 +415,15 @@ fn key_lookup_name(name: &str) -> String {
     }
 }
 
+fn strip_pub_suffix_opt(name: &str) -> Option<&str> {
+    let split = name.len().checked_sub(4)?;
+    name.get(split..)
+        .filter(|tail| tail.eq_ignore_ascii_case(".pub"))
+        .map(|_| &name[..split])
+}
+
 fn strip_pub_suffix(name: &str) -> &str {
-    name.len()
-        .checked_sub(4)
-        .and_then(|split| {
-            name.get(split..)
-                .filter(|tail| tail.eq_ignore_ascii_case(".pub"))
-                .map(|_| &name[..split])
-        })
-        .unwrap_or(name)
+    strip_pub_suffix_opt(name).unwrap_or(name)
 }
 
 fn build_key_references(config: &ManagedConfig, home_dir: &Path) -> BTreeMap<String, Vec<KeyReference>> {
@@ -559,7 +616,7 @@ pub fn scan_ssh_keys(
     let ext_refs_map = build_external_key_references(&paths.ssh_config_path, &paths.home_dir);
     let purpose_map = build_key_purpose_lookup(config);
 
-    let mut base_names: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+    let mut base_names: BTreeMap<String, (String, Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
 
     for entry in fs::read_dir(&paths.ssh_dir)? {
         let entry = entry?;
@@ -582,39 +639,33 @@ pub fn scan_ssh_keys(
         if is_non_key_filename(&name) {
             continue;
         }
-        if let Some(stem) = name.strip_suffix(".pub") {
-            if is_non_key_filename(stem) {
+        if let Some(stem) = strip_pub_suffix_opt(&name) {
+            if stem.is_empty() || is_non_key_filename(stem) {
                 continue;
             }
-            base_names.entry(stem.to_string()).or_default().1 = Some(path);
+            let bucket = key_lookup_name(stem);
+            let slot = base_names
+                .entry(bucket)
+                .or_insert_with(|| (stem.to_string(), None, None));
+            slot.2 = Some(path);
         } else {
             // Skip suspiciously large files (SSH private keys are tiny, < 64 KB)
             if meta.len() > 65_536 {
                 continue;
             }
-            base_names.entry(name).or_default().0 = Some(path);
+            let bucket = key_lookup_name(&name);
+            let slot = base_names
+                .entry(bucket)
+                .or_insert_with(|| (name.clone(), None, None));
+            // Private key casing takes precedence when coalescing on case-insensitive filesystems
+            slot.0 = name;
+            slot.1 = Some(path);
         }
     }
 
     let mut keys = Vec::new();
-    for (name, (priv_opt, pub_opt)) in base_names {
+    for (lookup, (name, priv_opt, pub_opt)) in base_names {
         let has_private = priv_opt.is_some();
-        let lookup = key_lookup_name(&name);
-        let likely_key_name = name.starts_with("id_")
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || name.contains("ed25519")
-            || name.contains("rsa")
-            || name.contains("ecdsa")
-            || refs_map.contains_key(&lookup)
-            || host_refs_map.contains_key(&lookup)
-            || ext_refs_map.contains_key(&lookup)
-            || purpose_map.contains_key(&lookup);
-
-        // Only inspect .pub-less files if they look like a key or pass `ssh-keygen -lf`
-        if pub_opt.is_none() && !likely_key_name {
-            continue;
-        }
 
         // Read ONLY regular non-symlink `.pub` text, refusing any file with a private key header.
         let public_key_text = pub_opt
@@ -676,9 +727,15 @@ pub fn scan_ssh_keys(
             comment.clear();
         }
 
-        // Skip unrecognized non-key files that have neither a valid `.pub` nor fingerprint
+        let has_passphrase = priv_opt
+            .as_ref()
+            .and_then(|p| probe_key_has_passphrase(&keygen_bin, p));
+
+        // Skip unrecognized non-key files that have neither a valid `.pub`, fingerprint,
+        // verified private-key passphrase probe (e.g. encrypted PEM), nor any config/purpose reference.
         if pub_opt.is_none()
             && fingerprint_sha256.is_none()
+            && has_passphrase.is_none()
             && !refs_map.contains_key(&lookup)
             && !host_refs_map.contains_key(&lookup)
             && !ext_refs_map.contains_key(&lookup)
@@ -697,10 +754,6 @@ pub fn scan_ssh_keys(
         } else {
             (true, "pub-only".to_string(), "Public key only".to_string())
         };
-
-        let has_passphrase = priv_opt
-            .as_ref()
-            .and_then(|p| probe_key_has_passphrase(&keygen_bin, p));
 
         let in_ssh_agent = fingerprint_sha256
             .as_ref()
@@ -760,19 +813,52 @@ pub fn validate_safe_key_filename(name: &str) -> AppResult<String> {
     if trimmed.is_empty() {
         return Err(AppError::Validation("Key filename cannot be empty".to_string()));
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
+    if trimmed.contains("..")
         || trimmed.starts_with('.')
-        || trimmed.ends_with(".pub")
-        || trimmed.contains(char::is_whitespace)
+        || trimmed.ends_with('.')
+        || strip_pub_suffix_opt(trimmed).is_some()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '"' | ':' | '*' | '?' | '<' | '>' | '|')
+        })
     {
         return Err(AppError::Validation(
-            "Invalid key filename: must be a single name without spaces, slashes, '..' or '.pub'"
+            "Invalid key filename: must be a single name without spaces, control or illegal characters, '..', or '.pub'"
                 .to_string(),
         ));
     }
-    if is_non_key_filename(trimmed) {
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved || is_non_key_filename(trimmed) {
         return Err(AppError::Validation(format!(
             "Reserved filename cannot be used for an SSH key: {trimmed}"
         )));
@@ -892,15 +978,33 @@ pub fn delete_ssh_key_to_trash(
     let priv_path = paths.ssh_dir.join(&filename);
     let pub_path = paths.ssh_dir.join(format!("{filename}.pub"));
 
-    if !priv_path.exists() && !pub_path.exists() {
+    let check_deletable = |p: &Path, label: &str| -> AppResult<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(AppError::Validation(format!(
+                        "Refusing to delete non-regular file or symlink: ~/.ssh/{label}"
+                    )));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+
+    let has_priv = check_deletable(&priv_path, &filename)?;
+    let has_pub = check_deletable(&pub_path, &format!("{filename}.pub"))?;
+    if !has_priv && !has_pub {
         return Err(AppError::NotFound(format!("~/.ssh/{filename}")));
     }
 
-    if priv_path.exists() {
+    if has_priv {
         trash::delete(&priv_path)
             .map_err(|e| AppError::Other(format!("Failed to move private key to Trash: {e}")))?;
+        invalidate_passphrase_cache(&priv_path);
     }
-    if pub_path.exists() {
+    if has_pub {
         trash::delete(&pub_path)
             .map_err(|e| AppError::Other(format!("Failed to move public key to Trash: {e}")))?;
     }
@@ -948,16 +1052,47 @@ struct TempAskpassGuard {
 
 #[cfg(unix)]
 impl TempAskpassGuard {
-    fn create() -> AppResult<Self> {
+    fn create(base_dir: &Path) -> AppResult<Self> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let path = std::env::temp_dir().join(format!("sshift-askpass-{}.sh", uuid::Uuid::new_v4()));
-        let mut file = fs::OpenOptions::new()
+        let dir = if !base_dir.as_os_str().is_empty() {
+            let ready = if base_dir.is_dir() {
+                true
+            } else if fs::create_dir_all(base_dir).is_ok() {
+                let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+                true
+            } else {
+                false
+            };
+            if ready {
+                base_dir.to_path_buf()
+            } else {
+                std::env::temp_dir()
+            }
+        } else {
+            std::env::temp_dir()
+        };
+
+        let filename = format!(".sshift-askpass-{}.sh", uuid::Uuid::new_v4());
+        let mut path = dir.join(&filename);
+        let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o700)
-            .open(&path)?;
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(_) if dir != std::env::temp_dir() => {
+                path = std::env::temp_dir().join(&filename);
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
         file.write_all(b"#!/bin/sh\nprintf '%s\\n' \"$SSHIFT_ASKPASS_SECRET\"\n")?;
         file.sync_all()?;
         Ok(Self { path })
@@ -973,6 +1108,12 @@ impl Drop for TempAskpassGuard {
 
 fn looks_like_passphrase_error(stderr: &str) -> bool {
     let low = stderr.to_lowercase();
+    if low.contains("bad permissions")
+        || low.contains("unprotected private key file")
+        || low.contains("invalid format")
+    {
+        return false;
+    }
     low.contains("passphrase")
         || low.contains("incorrect")
         || low.contains("decrypt")
@@ -1050,7 +1191,7 @@ pub fn regenerate_ssh_public_key(
     } else {
         #[cfg(unix)]
         {
-            let askpass = TempAskpassGuard::create()?;
+            let askpass = TempAskpassGuard::create(&paths.app_data_dir)?;
             let mut cmd = std_cmd(&keygen_bin);
             cmd.args(["-y", "-f"])
                 .arg(&priv_path)
@@ -1079,9 +1220,7 @@ pub fn regenerate_ssh_public_key(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if provided_pass.is_empty() {
-            if looks_like_passphrase_error(&stderr)
-                || probe_key_has_passphrase(&keygen_bin, &priv_path) == Some(true)
-            {
+            if looks_like_passphrase_error(&stderr) {
                 return Err(AppError::PassphraseRequired);
             }
         } else if looks_like_passphrase_error(&stderr) {
@@ -1278,25 +1417,6 @@ pub fn import_ssh_key(
         ));
     }
 
-    // Validate genuine SSH private key format via native `ssh-keygen -y` (zero private key bytes read in Rust)
-    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
-    let probe_out = std_cmd(&keygen_bin)
-        .args(["-y", "-P", "", "-f"])
-        .arg(&src_path)
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env_remove("DISPLAY")
-        .env_remove("SSH_ASKPASS")
-        .stdin(Stdio::null())
-        .output()?;
-    if !probe_out.status.success() {
-        let stderr = String::from_utf8_lossy(&probe_out.stderr);
-        if !looks_like_passphrase_error(&stderr) {
-            return Err(AppError::Validation(
-                "Selected file is not a valid OpenSSH or PEM private key".to_string(),
-            ));
-        }
-    }
-
     fix_ssh_dir_permission(&paths.ssh_dir)?;
     let target_priv = paths.ssh_dir.join(&filename);
     let target_pub = paths.ssh_dir.join(format!("{filename}.pub"));
@@ -1320,11 +1440,13 @@ pub fn import_ssh_key(
         }
     }
 
-    // Copy private key atomically into `~/.ssh/` with `0600` permissions from creation
+    // Copy private key into a 0600 temp file inside `~/.ssh/` FIRST so `ssh-keygen -y`
+    // can validate real-world 0644 downloaded `.pem`/`.key` files without `bad permissions`.
     let tmp_priv = paths
         .ssh_dir
         .join(format!(".sshift-import-{}", uuid::Uuid::new_v4()));
-    let copy_res = (|| -> AppResult<()> {
+    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
+    let stage_res = (|| -> AppResult<()> {
         let mut src_file = fs::File::open(&src_path)?;
         let mut dst_opts = fs::OpenOptions::new();
         dst_opts.write(true).create_new(true);
@@ -1337,22 +1459,40 @@ pub fn import_ssh_key(
         std::io::copy(&mut src_file, &mut dst_file)?;
         dst_file.sync_all()?;
         drop(dst_file);
+
+        // Enforce strict owner-only permissions/ACLs before running `ssh-keygen -y`
+        fix_key_permission(&paths.ssh_dir, &tmp_priv)?;
+
+        // Validate genuine SSH private key format via native `ssh-keygen -y` (zero private key bytes read in Rust)
+        let probe_out = std_cmd(&keygen_bin)
+            .args(["-y", "-P", "", "-f"])
+            .arg(&tmp_priv)
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env_remove("DISPLAY")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null())
+            .output()?;
+        if !probe_out.status.success() {
+            let stderr = String::from_utf8_lossy(&probe_out.stderr);
+            if !looks_like_passphrase_error(&stderr) {
+                return Err(AppError::Validation(
+                    "Selected file is not a valid OpenSSH or PEM private key".to_string(),
+                ));
+            }
+        }
+
         fs::rename(&tmp_priv, &target_priv)?;
         Ok(())
     })();
-    if let Err(e) = copy_res {
+    if let Err(e) = stage_res {
         let _ = fs::remove_file(&tmp_priv);
-        return Err(e);
-    }
-
-    if let Err(e) = fix_key_permission(&paths.ssh_dir, &target_priv) {
-        let _ = fs::remove_file(&target_priv);
         return Err(e);
     }
 
     let mut copied_sibling_pub = false;
     let mut generated_pub = false;
     let mut needs_passphrase_for_pub = false;
+    let supplied_passphrase = req.passphrase.as_deref().is_some_and(|p| !p.is_empty());
 
     if let Some(sibling_pub_content) = find_valid_sibling_pub(&src_path) {
         if atomic_write(&target_pub, &sibling_pub_content, false).is_ok() {
@@ -1369,16 +1509,37 @@ pub fn import_ssh_key(
         ) {
             Ok(_) => generated_pub = true,
             Err(AppError::PassphraseRequired) => needs_passphrase_for_pub = true,
+            Err(e @ AppError::Validation(_)) if supplied_passphrase => {
+                let _ = fs::remove_file(&target_priv);
+                let _ = fs::remove_file(&target_pub);
+                invalidate_passphrase_cache(&target_priv);
+                return Err(e);
+            }
             Err(_) => {}
         }
     }
 
-    let keys = scan_ssh_keys(paths, config, tool_paths)?;
-    let key = keys
+    let keys = match scan_ssh_keys(paths, config, tool_paths) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = fs::remove_file(&target_priv);
+            let _ = fs::remove_file(&target_pub);
+            invalidate_passphrase_cache(&target_priv);
+            return Err(e);
+        }
+    };
+    let Some(key) = keys
         .iter()
-        .find(|k| k.filename == filename)
+        .find(|k| same_key_name(&k.filename, &filename))
         .cloned()
-        .ok_or_else(|| AppError::Other("Key imported but failed to re-scan metadata".to_string()))?;
+    else {
+        let _ = fs::remove_file(&target_priv);
+        let _ = fs::remove_file(&target_pub);
+        invalidate_passphrase_cache(&target_priv);
+        return Err(AppError::Other(
+            "Key imported but failed to re-scan metadata".to_string(),
+        ));
+    };
 
     Ok(ImportKeyResult {
         key,
@@ -1417,8 +1578,18 @@ pub fn classify_ssh_test_output(output: &str, exit_code: Option<i32>) -> (bool, 
 
     // GitLab: "Welcome to GitLab, @<user>!"
     if lower.contains("welcome to gitlab") {
-        let user = extract_between(trimmed, "@", "!")
-            .or_else(|| extract_between(trimmed, "GitLab, ", "!"));
+        let gitlab_line = trimmed
+            .lines()
+            .find(|line| line.to_ascii_lowercase().contains("welcome to gitlab"))
+            .unwrap_or(trimmed);
+        let after_welcome = gitlab_line
+            .to_ascii_lowercase()
+            .find("welcome to gitlab")
+            .and_then(|pos| gitlab_line.get(pos..))
+            .unwrap_or(gitlab_line);
+        let user = extract_between(after_welcome, "@", "!")
+            .or_else(|| extract_between(after_welcome, "GitLab, ", "!"))
+            .or_else(|| extract_between(after_welcome, "gitlab, ", "!"));
         let msg = if let Some(ref u) = user {
             format!("Authenticated to GitLab as @{u}")
         } else {
@@ -1444,6 +1615,9 @@ pub fn classify_ssh_test_output(output: &str, exit_code: Option<i32>) -> (bool, 
         return (true, None, first_non_empty_line(trimmed));
     }
 
+    if lower.contains("bad permissions") || lower.contains("unprotected private key file") {
+        return (false, None, "Private key permissions are too open (run permission fix)".to_string());
+    }
     if lower.contains("permission denied (publickey") {
         return (
             false,
@@ -1463,9 +1637,6 @@ pub fn classify_ssh_test_output(output: &str, exit_code: Option<i32>) -> (bool, 
     }
     if lower.contains("operation timed out") || lower.contains("connection timed out") {
         return (false, None, "Connection timed out".to_string());
-    }
-    if lower.contains("bad permissions") || lower.contains("unprotected private key file") {
-        return (false, None, "Private key permissions are too open (run permission fix)".to_string());
     }
 
     if exit_code == Some(0) {
@@ -2127,6 +2298,26 @@ fn launch_macos_command_script(app_target: &Path, ssh_bin: &str, safe_alias: &st
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_cmd_k_raw_arg(ssh_bin: &str, safe_alias: &str) -> String {
+    // Wrap the entire command line in outer quotes so `cmd.exe /K` always strips ONLY
+    // the outer pair and preserves inner quotes around paths like `C:\Program Files (x86)\...`.
+    let clean_ssh = ssh_bin.trim().trim_matches('"');
+    format!("\"\"{clean_ssh}\" -- {safe_alias}\"")
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_cmd_ssh(ssh_bin: &str, safe_alias: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+    let raw = format_windows_cmd_k_raw_arg(ssh_bin, safe_alias);
+    Command::new("cmd.exe")
+        .arg("/K")
+        .raw_arg(raw)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+}
+
 /// Open the user's preferred (or native default) OS terminal and run `ssh -- <alias>` interactively.
 pub fn open_ssh_host_in_terminal(
     alias: &str,
@@ -2136,6 +2327,11 @@ pub fn open_ssh_host_in_terminal(
 ) -> AppResult<()> {
     let safe_alias = validate_safe_ssh_alias(alias)?;
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
+    if contains_control_chars(&ssh_bin) {
+        return Err(AppError::Validation(
+            "Invalid ssh executable path".to_string(),
+        ));
+    }
     let chosen = preferred_terminal
         .map(|s| s.trim())
         .filter(|s| !s.is_empty() && *s != "system");
@@ -2148,23 +2344,22 @@ pub fn open_ssh_host_in_terminal(
                     .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
                 "iterm2" => find_macos_app(home_dir, &["iTerm.app", "iTerm2.app"])
                     .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
-                "warp" => find_macos_app(home_dir, &["Warp.app"])
-                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
-                "hyper" => find_macos_app(home_dir, &["Hyper.app"])
-                    .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias)),
+                // Warp and Hyper do not execute `.command` files via `open -a` (opening them as text
+                // and leaking temp scripts) and expose no non-interactive command execution flag;
+                // fall back cleanly to Terminal.app below.
+                "warp" | "hyper" => None,
                 "tabby" => {
-                    if let Some(bin) = find_in_path_any(&["tabby"]) {
-                        Some(
-                            Command::new(bin)
-                                .args(["run", &ssh_bin, "--", &safe_alias])
-                                .spawn()
-                                .map(|_| ())
-                                .map_err(AppError::from),
-                        )
-                    } else {
-                        find_macos_app(home_dir, &["Tabby.app"])
-                            .map(|p| launch_macos_command_script(&p, &ssh_bin, &safe_alias))
-                    }
+                    let cli_bin = find_macos_app(home_dir, &["Tabby.app"])
+                        .map(|p| p.join("Contents/MacOS/Tabby"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_in_path_any(&["tabby"]));
+                    cli_bin.map(|bin| {
+                        Command::new(bin)
+                            .args(["run", &ssh_bin, "--", &safe_alias])
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(AppError::from)
+                    })
                 }
                 "ghostty" => find_macos_app(home_dir, &["Ghostty.app"])
                     .map(|app_path| {
@@ -2207,34 +2402,42 @@ pub fn open_ssh_host_in_terminal(
                             .map_err(AppError::from)
                     })
                 }
-                "kitty" => find_macos_app(home_dir, &["kitty.app", "Kitty.app"])
-                    .map(|app_path| {
-                        Command::new("open")
-                            .arg("-na")
-                            .arg(app_path)
-                            .args(["--args", &ssh_bin, "--", &safe_alias])
-                            .status()
-                            .map_err(AppError::from)
-                            .and_then(|s| {
-                                if s.success() {
-                                    Ok(())
-                                } else {
-                                    Err(AppError::CommandFailed {
-                                        cmd: "Kitty".to_string(),
-                                        detail: "Failed to launch Kitty".to_string(),
-                                    })
-                                }
-                            })
-                    })
-                    .or_else(|| {
-                        find_in_path_any(&["kitty"]).map(|bin| {
+                "kitty" => {
+                    let app_path = find_macos_app(home_dir, &["kitty.app", "Kitty.app"]);
+                    let direct_bin = app_path
+                        .as_ref()
+                        .map(|p| p.join("Contents/MacOS/kitty"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_in_path_any(&["kitty"]));
+                    if let Some(bin) = direct_bin {
+                        Some(
                             Command::new(bin)
                                 .args([&ssh_bin, "--", &safe_alias])
                                 .spawn()
                                 .map(|_| ())
+                                .map_err(AppError::from),
+                        )
+                    } else {
+                        app_path.map(|p| {
+                            Command::new("open")
+                                .arg("-na")
+                                .arg(p)
+                                .args(["--args", &ssh_bin, "--", &safe_alias])
+                                .status()
                                 .map_err(AppError::from)
+                                .and_then(|s| {
+                                    if s.success() {
+                                        Ok(())
+                                    } else {
+                                        Err(AppError::CommandFailed {
+                                            cmd: "Kitty".to_string(),
+                                            detail: "Failed to launch Kitty".to_string(),
+                                        })
+                                    }
+                                })
                         })
-                    }),
+                    }
+                }
                 "alacritty" => find_macos_app(home_dir, &["Alacritty.app"])
                     .map(|app_path| {
                         Command::new("open")
@@ -2338,12 +2541,7 @@ pub fn open_ssh_host_in_terminal(
                     .creation_flags(CREATE_NEW_CONSOLE)
                     .spawn()
             }),
-            Some("cmd") => Some(
-                Command::new("cmd.exe")
-                    .args(["/K", &ssh_bin, "--", &safe_alias])
-                    .creation_flags(CREATE_NEW_CONSOLE)
-                    .spawn(),
-            ),
+            Some("cmd") => Some(spawn_windows_cmd_ssh(&ssh_bin, &safe_alias)),
             Some("git_bash") => find_windows_terminal_exe(
                 &["git-bash.exe"],
                 &[
@@ -2392,12 +2590,7 @@ pub fn open_ssh_host_in_terminal(
         Command::new("wt")
             .args(["new-tab", &ssh_bin, "--", &safe_alias])
             .spawn()
-            .or_else(|_| {
-                Command::new("cmd.exe")
-                    .args(["/K", &ssh_bin, "--", &safe_alias])
-                    .creation_flags(CREATE_NEW_CONSOLE)
-                    .spawn()
-            })
+            .or_else(|_| spawn_windows_cmd_ssh(&ssh_bin, &safe_alias))
             .map_err(|e| AppError::CommandFailed {
                 cmd: "ssh".to_string(),
                 detail: e.to_string(),
@@ -2416,7 +2609,7 @@ pub fn open_ssh_host_in_terminal(
             ("wezterm", "wezterm", &["start", "--", &ssh_bin, "--", &safe_alias]),
             ("alacritty", "alacritty", &["-e", &ssh_bin, "--", &safe_alias]),
             ("kitty", "kitty", &[&ssh_bin, "--", &safe_alias]),
-            ("xfce4_terminal", "xfce4-terminal", &["-e", &ssh_bin, "--", &safe_alias]),
+            ("xfce4_terminal", "xfce4-terminal", &["-x", &ssh_bin, "--", &safe_alias]),
         ];
         if let Some(term_id) = chosen {
             if let Some((_, prog, args)) = all_candidates.iter().find(|(id, _, _)| *id == term_id) {
@@ -2466,24 +2659,46 @@ pub fn open_directory_in_terminal(
                 "terminal" => find_macos_app(home_dir, &["Terminal.app"]).map(|p| open_with_bundle(&p)),
                 "iterm2" => find_macos_app(home_dir, &["iTerm.app", "iTerm2.app"]).map(|p| open_with_bundle(&p)),
                 "warp" => find_macos_app(home_dir, &["Warp.app"]).map(|p| open_with_bundle(&p)),
-                "tabby" => find_macos_app(home_dir, &["Tabby.app"]).map(|p| open_with_bundle(&p)),
-                "hyper" => find_macos_app(home_dir, &["Hyper.app"]).map(|p| open_with_bundle(&p)),
-                "ghostty" => find_macos_app(home_dir, &["Ghostty.app"]).map(|app_path| {
-                    let arg = format!("--working-directory={}", dir.to_string_lossy());
-                    let st = Command::new("open")
-                        .arg("-na")
-                        .arg(app_path)
-                        .args(["--args", &arg])
-                        .status()?;
-                    if st.success() {
-                        Ok(())
-                    } else {
-                        Err(AppError::CommandFailed {
-                            cmd: "Ghostty".to_string(),
-                            detail: "Failed to launch Ghostty".to_string(),
+                "tabby" => find_macos_app(home_dir, &["Tabby.app"])
+                    .map(|p| open_with_bundle(&p))
+                    .or_else(|| {
+                        find_in_path_any(&["tabby"]).map(|bin| {
+                            Command::new(bin)
+                                .arg("open")
+                                .arg(dir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
                         })
-                    }
-                }),
+                    }),
+                "hyper" => find_macos_app(home_dir, &["Hyper.app"]).map(|p| open_with_bundle(&p)),
+                "ghostty" => find_macos_app(home_dir, &["Ghostty.app"])
+                    .map(|app_path| {
+                        let arg = format!("--working-directory={}", dir.to_string_lossy());
+                        let st = Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", &arg])
+                            .status()?;
+                        if st.success() {
+                            Ok(())
+                        } else {
+                            Err(AppError::CommandFailed {
+                                cmd: "Ghostty".to_string(),
+                                detail: "Failed to launch Ghostty".to_string(),
+                            })
+                        }
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["ghostty"]).map(|bin| {
+                            let arg = format!("--working-directory={}", dir.to_string_lossy());
+                            Command::new(bin)
+                                .arg(arg)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
+                        })
+                    }),
                 "wezterm" => {
                     let cli = find_macos_app(home_dir, &["WezTerm.app"])
                         .map(|p| p.join("Contents/MacOS/wezterm"))
@@ -2498,54 +2713,95 @@ pub fn open_directory_in_terminal(
                             .map_err(AppError::from)
                     })
                 }
-                "kitty" => find_macos_app(home_dir, &["kitty.app", "Kitty.app"]).map(|app_path| {
-                    let st = Command::new("open")
-                        .arg("-na")
-                        .arg(app_path)
-                        .args(["--args", "--directory"])
-                        .arg(dir)
-                        .status()?;
-                    if st.success() {
-                        Ok(())
+                "kitty" => {
+                    let app_path = find_macos_app(home_dir, &["kitty.app", "Kitty.app"]);
+                    let direct_bin = app_path
+                        .as_ref()
+                        .map(|p| p.join("Contents/MacOS/kitty"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_in_path_any(&["kitty"]));
+                    if let Some(bin) = direct_bin {
+                        Some(
+                            Command::new(bin)
+                                .arg("--directory")
+                                .arg(dir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from),
+                        )
                     } else {
-                        Err(AppError::CommandFailed {
-                            cmd: "Kitty".to_string(),
-                            detail: "Failed to launch Kitty".to_string(),
+                        app_path.map(|p| {
+                            let st = Command::new("open")
+                                .arg("-na")
+                                .arg(p)
+                                .args(["--args", "--directory"])
+                                .arg(dir)
+                                .status()?;
+                            if st.success() {
+                                Ok(())
+                            } else {
+                                Err(AppError::CommandFailed {
+                                    cmd: "Kitty".to_string(),
+                                    detail: "Failed to launch Kitty".to_string(),
+                                })
+                            }
                         })
                     }
-                }),
-                "alacritty" => find_macos_app(home_dir, &["Alacritty.app"]).map(|app_path| {
-                    let st = Command::new("open")
-                        .arg("-na")
-                        .arg(app_path)
-                        .args(["--args", "--working-directory"])
-                        .arg(dir)
-                        .status()?;
-                    if st.success() {
-                        Ok(())
-                    } else {
-                        Err(AppError::CommandFailed {
-                            cmd: "Alacritty".to_string(),
-                            detail: "Failed to launch Alacritty".to_string(),
+                }
+                "alacritty" => find_macos_app(home_dir, &["Alacritty.app"])
+                    .map(|app_path| {
+                        let st = Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", "--working-directory"])
+                            .arg(dir)
+                            .status()?;
+                        if st.success() {
+                            Ok(())
+                        } else {
+                            Err(AppError::CommandFailed {
+                                cmd: "Alacritty".to_string(),
+                                detail: "Failed to launch Alacritty".to_string(),
+                            })
+                        }
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["alacritty"]).map(|bin| {
+                            Command::new(bin)
+                                .arg("--working-directory")
+                                .arg(dir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
                         })
-                    }
-                }),
-                "rio" => find_macos_app(home_dir, &["Rio.app"]).map(|app_path| {
-                    let st = Command::new("open")
-                        .arg("-na")
-                        .arg(app_path)
-                        .args(["--args", "--working-directory"])
-                        .arg(dir)
-                        .status()?;
-                    if st.success() {
-                        Ok(())
-                    } else {
-                        Err(AppError::CommandFailed {
-                            cmd: "Rio".to_string(),
-                            detail: "Failed to launch Rio".to_string(),
+                    }),
+                "rio" => find_macos_app(home_dir, &["Rio.app"])
+                    .map(|app_path| {
+                        let st = Command::new("open")
+                            .arg("-na")
+                            .arg(app_path)
+                            .args(["--args", "--working-dir"])
+                            .arg(dir)
+                            .status()?;
+                        if st.success() {
+                            Ok(())
+                        } else {
+                            Err(AppError::CommandFailed {
+                                cmd: "Rio".to_string(),
+                                detail: "Failed to launch Rio".to_string(),
+                            })
+                        }
+                    })
+                    .or_else(|| {
+                        find_in_path_any(&["rio"]).map(|bin| {
+                            Command::new(bin)
+                                .arg("--working-dir")
+                                .arg(dir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(AppError::from)
                         })
-                    }
-                }),
+                    }),
                 _ => None,
             };
             if let Some(r) = res {
@@ -2653,25 +2909,66 @@ pub fn open_directory_in_terminal(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = home_dir;
-        let candidates: &[(&str, &str)] = &[
-            ("x_terminal", "x-terminal-emulator"),
-            ("gnome_terminal", "gnome-terminal"),
-            ("konsole", "konsole"),
-            ("ghostty", "ghostty"),
-            ("wezterm", "wezterm"),
-            ("kitty", "kitty"),
-            ("alacritty", "alacritty"),
-            ("xfce4_terminal", "xfce4-terminal"),
-        ];
-        if let Some(term_id) = chosen {
-            if let Some((_, prog)) = candidates.iter().find(|(id, _)| *id == term_id) {
-                if Command::new(prog).current_dir(dir).spawn().is_ok() {
-                    return Ok(());
+        let dir_str = dir.to_string_lossy().to_string();
+        let spawn_linux_dir = |term_id: &str| -> bool {
+            let mut cmd = match term_id {
+                "x_terminal" => Command::new("x-terminal-emulator"),
+                "gnome_terminal" => {
+                    let mut c = Command::new("gnome-terminal");
+                    c.arg("--working-directory").arg(dir);
+                    c
                 }
+                "konsole" => {
+                    let mut c = Command::new("konsole");
+                    c.arg("--workdir").arg(dir);
+                    c
+                }
+                "ghostty" => {
+                    let mut c = Command::new("ghostty");
+                    c.arg(format!("--working-directory={dir_str}"));
+                    c
+                }
+                "wezterm" => {
+                    let mut c = Command::new("wezterm");
+                    c.args(["start", "--cwd"]).arg(dir);
+                    c
+                }
+                "kitty" => {
+                    let mut c = Command::new("kitty");
+                    c.arg("--directory").arg(dir);
+                    c
+                }
+                "alacritty" => {
+                    let mut c = Command::new("alacritty");
+                    c.arg("--working-directory").arg(dir);
+                    c
+                }
+                "xfce4_terminal" => {
+                    let mut c = Command::new("xfce4-terminal");
+                    c.arg("--working-directory").arg(dir);
+                    c
+                }
+                _ => return false,
+            };
+            cmd.current_dir(dir).spawn().is_ok()
+        };
+
+        if let Some(term_id) = chosen {
+            if spawn_linux_dir(term_id) {
+                return Ok(());
             }
         }
-        for (_, prog) in candidates {
-            if Command::new(prog).current_dir(dir).spawn().is_ok() {
+        for term_id in [
+            "x_terminal",
+            "gnome_terminal",
+            "konsole",
+            "ghostty",
+            "wezterm",
+            "kitty",
+            "alacritty",
+            "xfce4_terminal",
+        ] {
+            if spawn_linux_dir(term_id) {
                 return Ok(());
             }
         }
@@ -2682,8 +2979,19 @@ pub fn open_directory_in_terminal(
     }
 }
 
+#[cfg(unix)]
+fn has_distinct_unix_target(old_meta: Option<&fs::Metadata>, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (old_meta, fs::symlink_metadata(dst)) {
+        (Some(om), Ok(nm)) => (om.dev(), om.ino()) != (nm.dev(), nm.ino()),
+        (None, Ok(_)) => true,
+        (_, Err(_)) => false,
+    }
+}
+
 /// Safely rename an SSH key pair (`<old>` and `<old>.pub`) in `~/.ssh/` without reading private key contents.
-/// Rejects symlinks, existing collisions, and handles case-only renames on case-insensitive filesystems.
+/// Rejects symlinks, existing collisions, and handles case-only renames safely across both
+/// case-insensitive and case-sensitive filesystems.
 pub fn rename_ssh_key_files(
     paths: &PathContext,
     old_filename: &str,
@@ -2702,7 +3010,7 @@ pub fn rename_ssh_key_files(
     let new_priv = paths.ssh_dir.join(&new_name);
     let new_pub = paths.ssh_dir.join(format!("{new_name}.pub"));
 
-    let check_regular_if_exists = |p: &Path, label: &str| -> AppResult<bool> {
+    let check_regular_if_exists = |p: &Path, label: &str| -> AppResult<Option<fs::Metadata>> {
         match fs::symlink_metadata(p) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -2710,15 +3018,17 @@ pub fn rename_ssh_key_files(
                         "Refusing to rename non-regular file or symlink: ~/.ssh/{label}"
                     )));
                 }
-                Ok(true)
+                Ok(Some(meta))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     };
 
-    let has_old_priv = check_regular_if_exists(&old_priv, &old_name)?;
-    let has_old_pub = check_regular_if_exists(&old_pub, &format!("{old_name}.pub"))?;
+    let old_priv_meta = check_regular_if_exists(&old_priv, &old_name)?;
+    let old_pub_meta = check_regular_if_exists(&old_pub, &format!("{old_name}.pub"))?;
+    let has_old_priv = old_priv_meta.is_some();
+    let has_old_pub = old_pub_meta.is_some();
     if !has_old_priv && !has_old_pub {
         return Err(AppError::NotFound(format!("~/.ssh/{old_name}")));
     }
@@ -2729,6 +3039,32 @@ pub fn rename_ssh_key_files(
             return Err(AppError::Validation(format!(
                 "A key named '{new_name}' already exists in ~/.ssh/"
             )));
+        }
+    } else {
+        // On case-sensitive filesystems, a case-only target may be a distinct existing file.
+        #[cfg(unix)]
+        {
+            if has_distinct_unix_target(old_priv_meta.as_ref(), &new_priv)
+                || has_distinct_unix_target(old_pub_meta.as_ref(), &new_pub)
+            {
+                return Err(AppError::Validation(format!(
+                    "A key named '{new_name}' already exists in ~/.ssh/"
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let new_pub_name = format!("{new_name}.pub");
+            if let Ok(entries) = fs::read_dir(&paths.ssh_dir) {
+                for entry in entries.flatten() {
+                    let existing = entry.file_name().to_string_lossy().to_string();
+                    if existing == new_name || existing == new_pub_name {
+                        return Err(AppError::Validation(format!(
+                            "A key named '{new_name}' already exists in ~/.ssh/"
+                        )));
+                    }
+                }
+            }
         }
     }
 
@@ -2761,6 +3097,8 @@ pub fn rename_ssh_key_files(
         }
     }
 
+    invalidate_passphrase_cache(&old_priv);
+    invalidate_passphrase_cache(&new_priv);
     Ok(())
 }
 
@@ -2855,6 +3193,13 @@ pub async fn test_ssh_host_connectivity(
                     false,
                     "Host key not verified yet — connect in Terminal first to trust fingerprint"
                         .to_string(),
+                )
+            } else if lower.contains("bad permissions")
+                || lower.contains("unprotected private key file")
+            {
+                (
+                    false,
+                    "Private key permissions are too open (run permission fix)".to_string(),
                 )
             } else if lower.contains("permission denied") {
                 (
@@ -2958,6 +3303,88 @@ mod tests {
         let (ok3, _, _) =
             classify_ssh_test_output("git@github.com: Permission denied (publickey).", Some(255));
         assert!(!ok3);
+
+        // Verbose -Tv GitLab output with `@openssh.com` cipher lines must still extract `@bob`
+        let verbose_gitlab = "\
+OpenSSH_9.7p1, LibreSSL 3.3.6
+debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com
+debug1: kex: host key algorithm: ssh-ed25519
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit>
+Welcome to GitLab, @bob!
+debug1: Exit status 0";
+        let (ok_gl, user_gl, _) = classify_ssh_test_output(verbose_gitlab, Some(0));
+        assert!(ok_gl);
+        assert_eq!(user_gl.as_deref(), Some("bob"));
+
+        // Bad permissions must take precedence over subsequent Permission denied (publickey)
+        let bad_perm_out = "\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@         WARNING: UNPROTECTED PRIVATE KEY FILE!          @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+Permissions 0644 for '/Users/alice/.ssh/id_ed25519' are too open.
+Load key \"/Users/alice/.ssh/id_ed25519\": bad permissions
+git@github.com: Permission denied (publickey).";
+        let (ok_bp, _, msg_bp) = classify_ssh_test_output(bad_perm_out, Some(255));
+        assert!(!ok_bp);
+        assert!(
+            msg_bp.to_lowercase().contains("permissions"),
+            "expected bad permissions classification, got: {msg_bp}"
+        );
+    }
+
+    #[test]
+    fn validates_safe_key_filenames_across_platforms() {
+        assert_eq!(validate_safe_key_filename("id_ed25519_work").unwrap(), "id_ed25519_work");
+        assert_eq!(validate_safe_key_filename("cloud-vps.pem").unwrap(), "cloud-vps.pem");
+        for bad in [
+            "",
+            "has space",
+            "a/b",
+            "a\\b",
+            "a..b",
+            ".hidden",
+            "trailing.",
+            "key.pub",
+            "key.PUB",
+            "key\nname",
+            "key\x07bell",
+            "bad\"quote",
+            "bad:colon",
+            "bad*star",
+            "bad?mark",
+            "bad<lt",
+            "bad>gt",
+            "bad|pipe",
+            "CON",
+            "con.pem",
+            "PRN",
+            "aux.key",
+            "NUL",
+            "nul.pem",
+            "COM1",
+            "com9.key",
+            "LPT1",
+            "lpt9.pem",
+            "config",
+            "known_hosts",
+        ] {
+            assert!(
+                validate_safe_key_filename(bad).is_err(),
+                "expected filename {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_windows_cmd_k_raw_arg_with_outer_quotes() {
+        let raw = format_windows_cmd_k_raw_arg(
+            r"C:\Program Files (x86)\Git\usr\bin\ssh.exe",
+            "vps-tokyo",
+        );
+        assert_eq!(
+            raw,
+            "\"\"C:\\Program Files (x86)\\Git\\usr\\bin\\ssh.exe\" -- vps-tokyo\""
+        );
     }
 
     #[test]
@@ -3002,6 +3429,139 @@ mod tests {
             std::os::unix::fs::symlink(&target, ctx.ssh_dir.join("id_ed25519_link")).unwrap();
             assert!(rename_ssh_key_files(&ctx, "id_ed25519_link", "id_ed25519_new").is_err());
         }
+
+        // Case-only distinct-file collision guard
+        #[cfg(unix)]
+        {
+            let file_a = ctx.ssh_dir.join("guard_a");
+            let file_b = ctx.ssh_dir.join("guard_b");
+            fs::write(&file_a, "alpha").unwrap();
+            fs::write(&file_b, "beta").unwrap();
+            let meta_a = fs::symlink_metadata(&file_a).unwrap();
+            // Same inode -> not a distinct collision
+            assert!(!has_distinct_unix_target(Some(&meta_a), &file_a));
+            // Distinct inode -> collision!
+            assert!(has_distinct_unix_target(Some(&meta_a), &file_b));
+            // Missing source but existing target -> collision!
+            assert!(has_distinct_unix_target(None, &file_b));
+            // Missing target -> no collision
+            assert!(!has_distinct_unix_target(
+                Some(&meta_a),
+                &ctx.ssh_dir.join("guard_missing")
+            ));
+
+            // On case-sensitive filesystems, also verify end-to-end rename rejects distinct case peer
+            let lower_p = ctx.ssh_dir.join("id_ed25519_cs_test");
+            let upper_p = ctx.ssh_dir.join("id_ed25519_CS_TEST");
+            fs::write(&lower_p, "lower-key").unwrap();
+            if fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&upper_p)
+                .is_ok()
+            {
+                fs::write(&upper_p, "upper-key").unwrap();
+                assert!(
+                    rename_ssh_key_files(&ctx, "id_ed25519_cs_test", "id_ed25519_CS_TEST").is_err()
+                );
+                assert_eq!(fs::read_to_string(&lower_p).unwrap(), "lower-key");
+                assert_eq!(fs::read_to_string(&upper_p).unwrap(), "upper-key");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_644_unencrypted_key_is_not_misclassified_as_passphrase_and_recovers_after_fix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std_cmd("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        let cfg = ManagedConfig::default();
+        let tools = ToolPaths::default();
+
+        let key_path = ctx.ssh_dir.join("id_ed25519_open644");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "perm@example.com", "-f"])
+            .arg(&key_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_file(ctx.ssh_dir.join("id_ed25519_open644.pub")).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        invalidate_passphrase_cache(&key_path);
+
+        // Must NOT misclassify 0644 unencrypted key as passphrase-protected
+        assert_eq!(probe_key_has_passphrase("ssh-keygen", &key_path), None);
+        let scanned_before = scan_ssh_keys(&ctx, &cfg, &tools).unwrap();
+        let meta_before = scanned_before
+            .iter()
+            .find(|k| k.filename == "id_ed25519_open644")
+            .expect("expected 0644 key to be scanned");
+        assert!(!meta_before.permission_ok);
+        assert_eq!(meta_before.has_passphrase, None);
+
+        // regenerate_ssh_public_key must return COMMAND_FAILED (bad permissions), NOT PASSPHRASE_REQUIRED
+        let err = regenerate_ssh_public_key(&ctx, &cfg, &tools, "id_ed25519_open644", None, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "COMMAND_FAILED");
+
+        // After fixing permissions, passphrase probe returns Some(false) and regeneration succeeds
+        fix_key_permission(&ctx.ssh_dir, &key_path).unwrap();
+        invalidate_passphrase_cache(&key_path);
+        assert_eq!(probe_key_has_passphrase("ssh-keygen", &key_path), Some(false));
+        let regenerated =
+            regenerate_ssh_public_key(&ctx, &cfg, &tools, "id_ed25519_open644", None, None)
+                .unwrap();
+        assert!(!regenerated.already_existed);
+        let meta_after = regenerated
+            .keys
+            .iter()
+            .find(|k| k.filename == "id_ed25519_open644")
+            .expect("expected fixed key in scan");
+        assert!(meta_after.permission_ok);
+        assert_eq!(meta_after.has_passphrase, Some(false));
+    }
+
+    #[test]
+    fn scans_uppercase_pub_suffix_and_coalesces_case_variants() {
+        if std_cmd("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        fs::create_dir_all(&ctx.ssh_dir).unwrap();
+        let cfg = ManagedConfig::default();
+        let tools = ToolPaths::default();
+
+        let key_path = ctx.ssh_dir.join("id_ed25519_casepub");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "pub@example.com", "-f"])
+            .arg(&key_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let pub_orig = ctx.ssh_dir.join("id_ed25519_casepub.pub");
+        let pub_upper = ctx.ssh_dir.join("id_ed25519_casepub.PUB");
+        let tmp_pub = ctx.ssh_dir.join(".tmp_upper_pub");
+        fs::rename(&pub_orig, &tmp_pub).unwrap();
+        fs::rename(&tmp_pub, &pub_upper).unwrap();
+
+        let scanned = scan_ssh_keys(&ctx, &cfg, &tools).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].filename, "id_ed25519_casepub");
+        assert!(scanned[0].has_private_key);
+        assert!(scanned[0].public_key_text.is_some());
     }
 
     #[test]
@@ -3147,7 +3707,8 @@ mod tests {
         let cfg = ManagedConfig::default();
         let tools = ToolPaths::default();
 
-        // 1. External .pem key without sibling .pub -> copies into ~/.ssh/ and auto-generates .pub
+        // 1. External .pem key with real-world 0644 download permissions & no sibling .pub
+        //    -> copies to 0600 temp file BEFORE validation, imports cleanly, and auto-generates .pub
         let pem_src = ext_dir.join("cloud-vps.pem");
         assert!(std_cmd("ssh-keygen")
             .args(["-t", "ed25519", "-N", "", "-C", "vps@example.com", "-f"])
@@ -3163,6 +3724,11 @@ mod tests {
             .trim()
             .to_string();
         fs::remove_file(ext_dir.join("cloud-vps.pem.pub")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pem_src, fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let imported = import_ssh_key(
             &ctx,
@@ -3227,7 +3793,8 @@ mod tests {
         assert!(imported_pair.copied_sibling_pub);
         assert!(!imported_pair.generated_pub);
 
-        // 4. Encrypted key without sibling .pub imports cleanly and flags needs_passphrase_for_pub
+        // 4. Encrypted key without sibling .pub: wrong supplied passphrase fails & cleans up target_priv,
+        //    while empty passphrase imports cleanly and flags needs_passphrase_for_pub
         let enc_src = ext_dir.join("vault.key");
         assert!(std_cmd("ssh-keygen")
             .args(["-t", "ed25519", "-N", "s3cr3t!", "-C", "", "-f"])
@@ -3239,6 +3806,25 @@ mod tests {
             .unwrap()
             .success());
         fs::remove_file(ext_dir.join("vault.key.pub")).unwrap();
+        let wrong_pass_err = import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: enc_src.to_string_lossy().to_string(),
+                filename: "id_ed25519_wrongpass".to_string(),
+                purpose: None,
+                passphrase: Some("incorrect-pass".to_string()),
+                draft_config: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(wrong_pass_err.code(), "VALIDATION_ERROR");
+        assert!(
+            !ctx.ssh_dir.join("id_ed25519_wrongpass").exists(),
+            "wrong passphrase import must clean up target private key"
+        );
+
         let imported_enc = import_ssh_key(
             &ctx,
             &cfg,
@@ -3255,6 +3841,41 @@ mod tests {
         assert!(imported_enc.needs_passphrase_for_pub);
         assert!(imported_enc.key.has_private_key);
         assert!(imported_enc.key.public_key_text.is_none());
+
+        // 4b. Encrypted legacy PEM key with 0644 permissions, custom filename, and no purpose
+        //     must import cleanly and remain visible in scan_ssh_keys
+        let enc_pem_src = ext_dir.join("legacy-rsa.pem");
+        assert!(std_cmd("ssh-keygen")
+            .args(["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", "p3m-s3cr3t!", "-f"])
+            .arg(&enc_pem_src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_file(ext_dir.join("legacy-rsa.pem.pub")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&enc_pem_src, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let imported_enc_pem = import_ssh_key(
+            &ctx,
+            &cfg,
+            &tools,
+            &ImportKeyRequest {
+                source_path: enc_pem_src.to_string_lossy().to_string(),
+                filename: "prod_bastion".to_string(),
+                purpose: None,
+                passphrase: None,
+                draft_config: None,
+            },
+        )
+        .unwrap();
+        assert!(imported_enc_pem.needs_passphrase_for_pub);
+        assert_eq!(imported_enc_pem.key.filename, "prod_bastion");
+        assert_eq!(imported_enc_pem.key.has_passphrase, Some(true));
 
         // 5. Reject .ppk, .pub, .zip, and non-key text files
         let fake_ppk = ext_dir.join("legacy.ppk");

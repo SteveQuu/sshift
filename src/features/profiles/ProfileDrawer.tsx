@@ -427,11 +427,13 @@ export function ProfileDrawer({
   const applying = useAppStore((s) => s.applying);
   const settings = useAppStore((s) => s.settings);
   const keys = useAppStore((s) => s.keys);
+  const health = useAppStore((s) => s.health);
   const externalHosts = useAppStore((s) => s.externalHosts);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
   const addToast = useAppStore((s) => s.addToast);
 
+  const isMac = health?.os === "macos";
   const isEdit = Boolean(initialProfile);
   const isReadOnly = committedConfig.protectionMode === "read_only";
   const actionBlocked = isReadOnly || applying;
@@ -1189,16 +1191,18 @@ export function ProfileDrawer({
                   onCheckedChange={(v) => updateEndpoint(ep.id, { addKeysToAgent: v })}
                 />
               </div>
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[11.5px] text-muted-foreground">
-                  {t.profiles.useKeychain}
-                </span>
-                <Switch
-                  checked={ep.useKeychain}
-                  aria-label={t.profiles.useKeychain}
-                  onCheckedChange={(v) => updateEndpoint(ep.id, { useKeychain: v })}
-                />
-              </div>
+              {isMac && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[11.5px] text-muted-foreground">
+                    {t.profiles.useKeychain}
+                  </span>
+                  <Switch
+                    checked={ep.useKeychain}
+                    aria-label={t.profiles.useKeychain}
+                    onCheckedChange={(v) => updateEndpoint(ep.id, { useKeychain: v })}
+                  />
+                </div>
+              )}
               <div className="grid gap-2.5 pt-0.5 sm:grid-cols-2">
                 <div>
                   <Label>{t.profiles.proxyJump}</Label>

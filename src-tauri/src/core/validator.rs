@@ -203,11 +203,68 @@ pub fn validate_config(
         }
     }
 
-    // Check key metadata map by path and id
-    let key_by_id: HashMap<&str, &SshKeyMeta> = keys.iter().map(|k| (k.id.as_str(), k)).collect();
+    // Check key metadata map by filename and id (case-insensitive on macOS/Windows)
+    let key_lookup_token = |name: &str| -> String {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+    let mut key_by_name: HashMap<String, &SshKeyMeta> = HashMap::new();
+    for km in keys {
+        key_by_name.insert(key_lookup_token(&km.filename), km);
+        if km.id != km.filename {
+            key_by_name.entry(key_lookup_token(&km.id)).or_insert(km);
+        }
+    }
+    let same_dir_or_unset = |km: &SshKeyMeta, expanded: &Path| -> bool {
+        if km.path.trim().is_empty() {
+            return true;
+        }
+        Path::new(&km.path)
+            .parent()
+            .zip(expanded.parent())
+            .map(|(a, b)| {
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
+                    a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy())
+                } else {
+                    a == b
+                }
+            })
+            .unwrap_or(true)
+    };
+    let find_key_meta = |key_id: &str, expanded: &Path| -> Option<&SshKeyMeta> {
+        if let Some(fname) = expanded.file_name().map(|n| n.to_string_lossy()) {
+            let trimmed = fname.trim();
+            if !trimmed.is_empty() {
+                if let Some(&km) = key_by_name.get(&key_lookup_token(trimmed)) {
+                    if same_dir_or_unset(km, expanded) {
+                        return Some(km);
+                    }
+                }
+            }
+        }
+        let id_trim = key_id.trim();
+        if !id_trim.is_empty() {
+            if let Some(&km) = key_by_name.get(&key_lookup_token(id_trim)) {
+                if same_dir_or_unset(km, expanded) {
+                    return Some(km);
+                }
+            }
+        }
+        None
+    };
+
+    struct SeenHostOwner {
+        owner_id: String,
+        label: String,
+        is_ssh_host: bool,
+    }
 
     // Check Host / Alias conflicts among enabled managed endpoints & against external hosts
-    let mut seen_hosts: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut seen_hosts: HashMap<String, SeenHostOwner> = HashMap::new();
     for profile in config.profiles.iter().filter(|p| p.enabled) {
         if profile.route_strategy == RouteStrategy::SshCommand && profile.endpoints.len() > 1 {
             issues.push(ValidationIssue {
@@ -278,10 +335,16 @@ pub fn validate_config(
 
             for token in tokens {
                 let lower = token.to_lowercase();
-                if let Some((prev_pid, prev_pname, _)) =
-                    seen_hosts.insert(lower.clone(), (profile.id.clone(), profile.name.clone(), ep.id.clone()))
-                {
-                    let same_profile = prev_pid == profile.id;
+                if let Some(prev) = seen_hosts.insert(
+                    lower.clone(),
+                    SeenHostOwner {
+                        owner_id: profile.id.clone(),
+                        label: profile.name.clone(),
+                        is_ssh_host: false,
+                    },
+                ) {
+                    let same_profile = !prev.is_ssh_host && prev.owner_id == profile.id;
+                    let prev_pname = prev.label;
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Error,
                         code: "HOST_CONFLICT_MANAGED".to_string(),
@@ -353,7 +416,7 @@ pub fn validate_config(
                         endpoint_id: Some(ep.id.clone()),
                         host: Some(hn.to_string()),
                     });
-                } else if let Some(km) = key_by_id.get(ep.key_id.as_str()) {
+                } else if let Some(km) = find_key_meta(&ep.key_id, &expanded) {
                     if !km.permission_ok {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
@@ -422,7 +485,17 @@ pub fn validate_config(
                 issues.push(control_char_issue("ssh_host.proxy_command", None, Some(host.id.clone())));
             }
         }
-        if !host.id.trim().is_empty() && !seen_host_ids.insert(host.id.trim().to_lowercase()) {
+        if host.id.trim().is_empty() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "EMPTY_SSH_HOST_ID".to_string(),
+                message_zh: format!("SSH 主机「{host_label}」缺少主机 ID"),
+                message_en: format!("SSH host \"{host_label}\" is missing a host ID"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(host.alias.trim().to_string()),
+            });
+        } else if !seen_host_ids.insert(host.id.trim().to_lowercase()) {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Error,
                 code: "DUPLICATE_SSH_HOST_ID".to_string(),
@@ -467,22 +540,33 @@ pub fn validate_config(
             });
         } else {
             let lower = alias.to_lowercase();
-            if let Some((_, prev_name, _)) = seen_hosts.insert(
+            if let Some(prev) = seen_hosts.insert(
                 lower.clone(),
-                (
-                    format!("ssh_host:{}", host.id),
-                    format!("SSH 主机「{host_label}」"),
-                    host.id.clone(),
-                ),
+                SeenHostOwner {
+                    owner_id: format!("ssh_host:{}", host.id),
+                    label: host_label.to_string(),
+                    is_ssh_host: true,
+                },
             ) {
+                let (prev_zh, prev_en) = if prev.is_ssh_host {
+                    (
+                        format!("SSH 主机「{}」", prev.label),
+                        format!("SSH host \"{}\"", prev.label),
+                    )
+                } else {
+                    (
+                        format!("账号「{}」", prev.label),
+                        format!("profile \"{}\"", prev.label),
+                    )
+                };
                 issues.push(ValidationIssue {
                     severity: IssueSeverity::Error,
                     code: "HOST_CONFLICT_MANAGED".to_string(),
                     message_zh: format!(
-                        "Host「{alias}」冲突：SSH 主机「{host_label}」与「{prev_name}」占用了相同的 SSH Host 别名"
+                        "Host「{alias}」冲突：SSH 主机「{host_label}」与{prev_zh}占用了相同的 SSH Host 别名"
                     ),
                     message_en: format!(
-                        "Host conflict on \"{alias}\": SSH host \"{host_label}\" collides with \"{prev_name}\""
+                        "Host conflict on \"{alias}\": SSH host \"{host_label}\" collides with {prev_en}"
                     ),
                     profile_id: None,
                     endpoint_id: Some(host.id.clone()),
@@ -558,7 +642,7 @@ pub fn validate_config(
                     endpoint_id: Some(host.id.clone()),
                     host: Some(alias.to_string()),
                 });
-            } else if let Some(km) = key_by_id.get(host.key_id.as_str()) {
+            } else if let Some(km) = find_key_meta(&host.key_id, &expanded) {
                 if !km.permission_ok {
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Warning,
@@ -894,5 +978,104 @@ mod tests {
         assert!(issues.iter().any(|i| i.code == "INVALID_HOSTNAME"));
         assert!(issues.iter().any(|i| i.code == "INVALID_SSH_USER"));
         assert!(issues.iter().any(|i| i.code == "INVALID_KEY_PATH"));
+    }
+
+    #[test]
+    fn checks_empty_ssh_host_id_english_conflict_and_key_path_basename_permissions() {
+        use crate::models::{KeyAlgorithm, SshHost};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_dir = tmp.path();
+        let ssh_dir = home_dir.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let key_file = ssh_dir.join("id_ed25519_work");
+        std::fs::write(&key_file, "dummy").unwrap();
+
+        let make_host = |id: &str, name: &str, alias: &str, key_path: &str| SshHost {
+            id: id.to_string(),
+            name: name.to_string(),
+            alias: alias.to_string(),
+            hostname: "203.0.113.10".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            key_id: String::new(),
+            key_path: key_path.to_string(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        };
+
+        let mut prof = base_profile();
+        prof.endpoints[0].key_id.clear();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            prof.endpoints[0].key_path = "~/.ssh/ID_ED25519_WORK".to_string();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            prof.endpoints[0].key_path = "~/.ssh/id_ed25519_work".to_string();
+        }
+
+        let cfg = ManagedConfig {
+            profiles: vec![prof],
+            ssh_hosts: vec![
+                make_host("", "No ID Host", "srv-no-id", ""),
+                make_host("h1", "Tokyo Node", "dup-box", "~/.ssh/id_ed25519_work"),
+                make_host("h2", "Osaka Node", "dup-box", ""),
+            ],
+            ..Default::default()
+        };
+
+        let unsafe_key = SshKeyMeta {
+            id: "id_ed25519_work".to_string(),
+            filename: "id_ed25519_work".to_string(),
+            path: key_file.to_string_lossy().to_string(),
+            display_path: "~/.ssh/id_ed25519_work".to_string(),
+            public_key_path: None,
+            algorithm: KeyAlgorithm::Ed25519,
+            bits: Some(256),
+            fingerprint_sha256: None,
+            comment: String::new(),
+            public_key_text: None,
+            has_private_key: true,
+            permission_ok: false,
+            permission_mode: "0644".to_string(),
+            permission_detail: "Too open".to_string(),
+            has_passphrase: Some(false),
+            in_ssh_agent: false,
+            modified_at: None,
+            referenced_by: vec![],
+            host_references: vec![],
+            external_host_references: vec![],
+            declared_purpose: None,
+        };
+
+        let issues = validate_config(&cfg, &[], &[], &[unsafe_key], &dummy_health(), home_dir);
+        assert!(issues.iter().any(|i| i.code == "EMPTY_SSH_HOST_ID"));
+
+        let conflict = issues
+            .iter()
+            .find(|i| i.code == "HOST_CONFLICT_MANAGED")
+            .expect("expected SSH host alias conflict");
+        assert!(
+            conflict.message_en.is_ascii(),
+            "English conflict message leaked non-ASCII text: {}",
+            conflict.message_en
+        );
+        assert!(conflict.message_en.contains("SSH host \"Tokyo Node\""));
+
+        let unsafe_perm_count = issues
+            .iter()
+            .filter(|i| i.code == "KEY_PERMISSION_UNSAFE")
+            .count();
+        assert_eq!(
+            unsafe_perm_count, 2,
+            "expected KEY_PERMISSION_UNSAFE for both profile endpoint and SSH host"
+        );
     }
 }

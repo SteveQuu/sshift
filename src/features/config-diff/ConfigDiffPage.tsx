@@ -90,6 +90,17 @@ export function ConfigDiffPage() {
   const discardDraft = useAppStore((s) => s.discardDraft);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
+  const terminalOpen = useAppStore((s) => s.terminalOpen);
+  const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
+  const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
+
+  const splitPaneHeightClass = !terminalOpen
+    ? "min-h-[460px] lg:h-[calc(100vh-216px)]"
+    : terminalCollapsed
+      ? "min-h-[420px] lg:h-[calc(100vh-252px)]"
+      : terminalExpandedHeight
+        ? "min-h-[220px] lg:h-[max(220px,calc(100vh-276px-min(320px,40vh)))]"
+        : "min-h-[280px] lg:h-[max(280px,calc(100vh-406px))]";
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
@@ -554,7 +565,12 @@ export function ConfigDiffPage() {
 
       {/* Tab 1: Unified IDE Split Config Viewer */}
       {tab === "viewer" && (
-        <Card className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)] overflow-hidden min-h-[460px] lg:h-[calc(100vh-216px)]">
+        <Card
+          className={cn(
+            "grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)] overflow-hidden",
+            splitPaneHeightClass,
+          )}
+        >
           <aside className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
             <div className="flex-1 overflow-y-auto p-2.5 space-y-3">
               {coreFiles.length > 0 && (
@@ -841,7 +857,12 @@ export function ConfigDiffPage() {
             </div>
           </Card>
         ) : (
-          <Card className="grid grid-cols-1 lg:grid-cols-[330px_minmax(0,1fr)] 2xl:grid-cols-[390px_minmax(0,1fr)] overflow-hidden min-h-[460px] lg:h-[calc(100vh-216px)]">
+          <Card
+            className={cn(
+              "grid grid-cols-1 lg:grid-cols-[330px_minmax(0,1fr)] 2xl:grid-cols-[390px_minmax(0,1fr)] overflow-hidden",
+              splitPaneHeightClass,
+            )}
+          >
             {/* Left timeline column */}
             <aside className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
               <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5 shrink-0">

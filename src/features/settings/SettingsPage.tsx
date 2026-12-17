@@ -97,6 +97,7 @@ export function SettingsPage() {
 
   const [toolPaths, setToolPaths] = useState<ToolPaths>(() => ({ ...settings.toolPaths }));
   const [savingPaths, setSavingPaths] = useState(false);
+  const [detectingTerminals, setDetectingTerminals] = useState(false);
   const [confirmReadOnlyOpen, setConfirmReadOnlyOpen] = useState(false);
   const [enteringReadOnly, setEnteringReadOnly] = useState(false);
 
@@ -146,6 +147,23 @@ export function SettingsPage() {
   // Only persist the changed preference so unsaved/half-typed toolPaths are not committed silently.
   const applyImmediate = (patch: Partial<AppSettings>) => {
     void saveSettings(patch);
+  };
+
+  const handleRedetectTerminals = async () => {
+    if (detectingTerminals) return;
+    setDetectingTerminals(true);
+    try {
+      await loadInstalledTerminals(true);
+      const count = useAppStore.getState().installedTerminals.length;
+      addToast(
+        "info",
+        zh
+          ? `已检测到 ${count} 个可用终端`
+          : `Detected ${count} available terminal(s)`,
+      );
+    } finally {
+      setDetectingTerminals(false);
+    }
   };
 
   const trimmedToolPaths: ToolPaths = {
@@ -543,11 +561,12 @@ export function SettingsPage() {
             <Button
               variant="ghost"
               size="icon-sm"
+              disabled={detectingTerminals}
               title={zh ? "重新检测本机终端" : "Re-detect installed terminals"}
               aria-label={zh ? "重新检测本机终端" : "Re-detect installed terminals"}
-              onClick={() => void loadInstalledTerminals(true)}
+              onClick={() => void handleRedetectTerminals()}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={cn("h-3.5 w-3.5", detectingTerminals && "animate-spin")} />
             </Button>
           </div>
         </InsetRow>
@@ -677,6 +696,8 @@ export function SettingsPage() {
               <Badge variant="success">
                 {zh ? `发现 v${availableVersion}` : `v${availableVersion} available`}
               </Badge>
+            ) : updateStatus === "error" ? (
+              <Badge variant="destructive">{zh ? "检查失败" : "Check failed"}</Badge>
             ) : updateStatus === "up_to_date" ? (
               <Badge variant="outline">{zh ? "已是最新" : "Up to date"}</Badge>
             ) : updaterConfigured === false && isTauriRuntime() ? (
@@ -700,15 +721,24 @@ export function SettingsPage() {
                     ? zh
                       ? `新版本 v${availableVersion} 已通过 GitHub Releases 发布，下载校验后将自动替换并重启`
                       : `Version v${availableVersion} is ready to download, verify, and install.`
-                    : updateError
-                      ? updateError
-                      : updateCheckedAt
-                        ? zh
-                          ? `上次检查：${formatTime(updateCheckedAt, zh)}`
-                          : `Last checked: ${formatTime(updateCheckedAt, zh)}`
-                        : zh
-                          ? "支持签名校验的应用内版本检测、下载替换与重启"
-                          : "Check, verify signature, download, and install releases directly in-app"
+                    : updateStatus === "error"
+                      ? (
+                          <span className="text-red-600 dark:text-red-400">
+                            {updateError ||
+                              (zh
+                                ? "检查更新失败，请稍后重试"
+                                : "Failed to check for updates. Please try again.")}
+                          </span>
+                        )
+                      : updateError
+                        ? updateError
+                        : updateCheckedAt
+                          ? zh
+                            ? `上次检查：${formatTime(updateCheckedAt, zh)}`
+                            : `Last checked: ${formatTime(updateCheckedAt, zh)}`
+                          : zh
+                            ? "支持签名校验的应用内版本检测、下载替换与重启"
+                            : "Check, verify signature, download, and install releases directly in-app"
           }
         >
           <div className="flex flex-wrap items-center gap-2">

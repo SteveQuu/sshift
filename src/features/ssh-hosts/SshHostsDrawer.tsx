@@ -33,11 +33,11 @@ import {
 } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
+  buildSshDirectLoginCmd,
   cn,
   copyToClipboard,
   isGitPreferredKey,
   parseBackendError,
-  slugifyId,
   uid,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
@@ -62,6 +62,15 @@ interface HostFormState {
   enabled: boolean;
 }
 
+function slugifyHostAlias(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 function makeBlankHostForm(prefill?: {
   keyId: string;
   keyPath: string;
@@ -71,7 +80,7 @@ function makeBlankHostForm(prefill?: {
   return {
     id: uid("host"),
     name: suggested,
-    alias: suggested ? slugifyId(suggested) : "",
+    alias: suggested ? slugifyHostAlias(suggested) : "",
     hostname: "",
     port: "22",
     user: "root",
@@ -175,7 +184,8 @@ export function SshHostsDrawer({
   const [showAllKeys, setShowAllKeys] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightHostId, setHighlightHostId] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [terminalHostId, setTerminalHostId] = useState<string | null>(null);
   const [terminalVerbose, setTerminalVerbose] = useState(false);
@@ -226,6 +236,10 @@ export function SshHostsDrawer({
       if (highlightTimerRef.current) {
         window.clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
+      }
+      if (copiedTimerRef.current) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
       }
     };
   }, [open, consumePendingAction]);
@@ -366,19 +380,68 @@ export function SshHostsDrawer({
     setMode("form");
   };
 
-  const formValid = useMemo(() => {
+  const formValidation = useMemo(() => {
     const alias = form.alias.trim();
     const hn = form.hostname.trim();
     const user = form.user.trim();
-    const portNum = Number(form.port || "22");
-    if (!alias || !isSafeAliasFormat(alias)) return false;
-    if (aliasConflict?.severity === "error") return false;
-    if (!hn || /\s/.test(hn) || hn.startsWith("-")) return false;
-    if (user && (/\s/.test(user) || user.startsWith("-"))) return false;
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
-    if (form.keyPath.includes('"')) return false;
-    return true;
-  }, [form, aliasConflict]);
+    const portStr = form.port.trim();
+    const portNum = portStr === "" ? 22 : Number(portStr);
+
+    let hostnameError: string | null = null;
+    if (hn && (/\s/.test(hn) || hn.startsWith("-"))) {
+      hostnameError = zh
+        ? "服务器地址不能包含空格或以 - 开头"
+        : "HostName cannot contain spaces or start with '-'";
+    }
+
+    let userError: string | null = null;
+    if (user && (/\s/.test(user) || user.startsWith("-"))) {
+      userError = zh
+        ? "登录用户不能包含空格或以 - 开头"
+        : "User cannot contain spaces or start with '-'";
+    }
+
+    let portError: string | null = null;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      portError = zh ? "端口需为 1–65535 的整数" : "Port must be an integer between 1 and 65535";
+    }
+
+    let keyPathError: string | null = null;
+    if (form.keyPath.includes('"')) {
+      keyPathError = zh
+        ? '密钥路径不能包含双引号 (")'
+        : 'Key path cannot contain double quotes (")';
+    }
+
+    let reason: string | null = null;
+    if (!alias) {
+      reason = zh
+        ? "请填写 Host 别名（仅英文字母、数字、._-）"
+        : "Enter an ASCII Host alias (letters, digits, . _ -)";
+    } else if (!isSafeAliasFormat(alias) || aliasConflict?.severity === "error") {
+      reason = aliasConflict?.message ?? (zh ? "Host 别名格式无效" : "Invalid Host alias");
+    } else if (!hn) {
+      reason = zh ? "请填写服务器地址（IP 或域名）" : "Enter HostName (IP or domain)";
+    } else if (hostnameError) {
+      reason = hostnameError;
+    } else if (userError) {
+      reason = userError;
+    } else if (portError) {
+      reason = portError;
+    } else if (keyPathError) {
+      reason = keyPathError;
+    }
+
+    return {
+      valid: reason === null,
+      reason,
+      hostnameError,
+      userError,
+      portError,
+      keyPathError,
+    };
+  }, [form, aliasConflict, zh]);
+  const formValid = formValidation.valid;
 
   const handleSaveHost = async () => {
     if (!formValid || actionBlocked || saving) return;
@@ -535,15 +598,33 @@ export function SshHostsDrawer({
     }
   };
 
-  const handleCopyCmd = async (host: SshHost) => {
-    const ok = await copyToClipboard(`ssh ${host.alias}`);
+  const copyHostCommand = async (badgeKey: string, cmd: string) => {
+    const ok = await copyToClipboard(cmd);
     if (ok) {
-      setCopiedId(host.id);
-      addToast("success", zh ? `已复制 ssh ${host.alias}` : `Copied ssh ${host.alias}`);
-      window.setTimeout(() => {
-        setCopiedId((curr) => (curr === host.id ? null : curr));
+      setCopiedKey(badgeKey);
+      addToast("success", zh ? `已复制：${cmd}` : `Copied: ${cmd}`);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === badgeKey ? null : curr));
       }, 1500);
+    } else {
+      addToast("error", zh ? "复制失败，请手动复制" : "Copy failed");
     }
+  };
+
+  const handleCopyCmd = async (host: SshHost) => {
+    await copyHostCommand(`${host.id}:alias`, `ssh ${host.alias}`);
+  };
+
+  const handleCopyDirectCmd = async (host: SshHost, keyDisplayPath?: string | null) => {
+    const cmd = buildSshDirectLoginCmd({
+      keyPath: keyDisplayPath || host.keyPath,
+      user: host.user,
+      hostname: host.hostname,
+      port: host.port,
+      proxyJump: host.proxyJump,
+    });
+    await copyHostCommand(`${host.id}:direct`, cmd);
   };
 
   const handleKeyJump = (keyId: string) => {
@@ -639,21 +720,31 @@ export function SshHostsDrawer({
                 <ArrowLeft className="h-3.5 w-3.5" />
                 {zh ? "返回列表" : "Back"}
               </Button>
-              <Button
-                size="sm"
-                disabled={!formValid || actionBlocked || saving}
-                title={isReadOnly ? readOnlyTip : undefined}
-                onClick={() => void handleSaveHost()}
-              >
-                {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {settings.writeMode === "draft"
-                  ? zh
-                    ? "暂存到草稿"
-                    : "Stage to Draft"
-                  : zh
-                    ? "保存并写入 ~/.ssh/config"
-                    : "Save & Apply"}
-              </Button>
+              <div className="flex items-center gap-2.5 min-w-0">
+                {!formValid && !isReadOnly && formValidation.reason && (
+                  <span
+                    className="truncate text-[11px] text-amber-700 dark:text-amber-400 max-w-[260px]"
+                    title={formValidation.reason}
+                  >
+                    {formValidation.reason}
+                  </span>
+                )}
+                <Button
+                  size="sm"
+                  disabled={!formValid || actionBlocked || saving}
+                  title={isReadOnly ? readOnlyTip : formValidation.reason ?? undefined}
+                  onClick={() => void handleSaveHost()}
+                >
+                  {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {settings.writeMode === "draft"
+                    ? zh
+                      ? "暂存到草稿"
+                      : "Stage to Draft"
+                    : zh
+                      ? "保存并写入 ~/.ssh/config"
+                      : "Save & Apply"}
+                </Button>
+              </div>
             </>
           ) : (
             <>
@@ -965,14 +1056,46 @@ export function SshHostsDrawer({
                           <Button
                             variant="outline"
                             size="xs"
+                            title={
+                              zh
+                                ? `复制别名命令：ssh ${host.alias}（依赖本机 ~/.ssh/config）`
+                                : `Copy alias command: ssh ${host.alias} (uses ~/.ssh/config)`
+                            }
                             onClick={() => void handleCopyCmd(host)}
                           >
-                            {copiedId === host.id ? (
+                            {copiedKey === `${host.id}:alias` ? (
                               <Check className="h-3 w-3 text-emerald-500" />
                             ) : (
                               <Copy className="h-3 w-3" />
                             )}
                             {zh ? "复制命令" : "Copy"}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            title={buildSshDirectLoginCmd({
+                              keyPath: matchedKeyMeta?.displayPath || host.keyPath,
+                              user: host.user,
+                              hostname: host.hostname,
+                              port: host.port,
+                              proxyJump: host.proxyJump,
+                            })}
+                            onClick={() =>
+                              void handleCopyDirectCmd(host, matchedKeyMeta?.displayPath)
+                            }
+                          >
+                            {copiedKey === `${host.id}:direct` ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <KeyRound className="h-3 w-3" />
+                            )}
+                            {matchedKeyMeta?.displayPath || host.keyPath
+                              ? zh
+                                ? "复制 -i"
+                                : "Copy -i"
+                              : zh
+                                ? "直连命令"
+                                : "Direct"}
                           </Button>
                           <Button
                             variant="outline"
@@ -1011,13 +1134,18 @@ export function SshHostsDrawer({
                           </Button>
                           <Button
                             variant="ghost"
-                            size="xs"
+                            size="icon-sm"
                             disabled={actionBlocked}
+                            aria-label={
+                              zh
+                                ? `删除主机 ${host.name || host.alias}`
+                                : `Delete host ${host.name || host.alias}`
+                            }
                             title={isReadOnly ? readOnlyTip : zh ? "删除" : "Delete"}
                             className="text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400"
                             onClick={() => setDeleteTarget(host)}
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </Button>
                         </div>
                       </div>
@@ -1043,7 +1171,7 @@ export function SshHostsDrawer({
                     setForm((prev) => ({
                       ...prev,
                       name: nextName,
-                      alias: aliasTouched ? prev.alias : slugifyId(nextName),
+                      alias: aliasTouched ? prev.alias : slugifyHostAlias(nextName),
                     }));
                   }}
                 />
@@ -1102,6 +1230,11 @@ export function SshHostsDrawer({
                   placeholder="203.0.113.10"
                   onChange={(e) => setForm((prev) => ({ ...prev, hostname: e.target.value }))}
                 />
+                {formValidation.hostnameError && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {formValidation.hostnameError}
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-3">
                 <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
@@ -1113,6 +1246,11 @@ export function SshHostsDrawer({
                   placeholder="root"
                   onChange={(e) => setForm((prev) => ({ ...prev, user: e.target.value }))}
                 />
+                {formValidation.userError && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {formValidation.userError}
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-3">
                 <label className="mb-1.5 block text-[12px] font-medium text-foreground/85">
@@ -1126,6 +1264,11 @@ export function SshHostsDrawer({
                   value={form.port}
                   onChange={(e) => setForm((prev) => ({ ...prev, port: e.target.value }))}
                 />
+                {formValidation.portError && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {formValidation.portError}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1189,14 +1332,21 @@ export function SshHostsDrawer({
               </div>
 
               {manualKeyMode ? (
-                <Input
-                  className="font-mono text-[12px]"
-                  value={form.keyPath}
-                  placeholder="~/.ssh/id_ed25519_dmit"
-                  onChange={(e) =>
-                    setForm((prev) => ({ ...prev, keyId: "", keyPath: e.target.value }))
-                  }
-                />
+                <div>
+                  <Input
+                    className="font-mono text-[12px]"
+                    value={form.keyPath}
+                    placeholder="~/.ssh/id_ed25519_dmit"
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, keyId: "", keyPath: e.target.value }))
+                    }
+                  />
+                  {formValidation.keyPathError && (
+                    <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                      {formValidation.keyPathError}
+                    </p>
+                  )}
+                </div>
               ) : (
                 <Select
                   className="font-mono text-[12px]"

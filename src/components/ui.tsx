@@ -289,7 +289,7 @@ export function InsetRow({
   className,
 }: {
   title: string;
-  description?: string;
+  description?: React.ReactNode;
   badge?: React.ReactNode;
   icon?: React.ReactNode;
   children?: React.ReactNode;

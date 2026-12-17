@@ -26,39 +26,15 @@ import {
   copyToClipboard,
   countMergeableEndpoints,
   countMergeableScopes,
+  isEndpointSynced,
   mergeCompatibleScopes,
   mergeDuplicateEndpoints,
   parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { PlatformKind, Profile, SshEndpoint } from "@/types/models";
+import type { PlatformKind, Profile } from "@/types/models";
 
 const FILTER_AUTO_THRESHOLD = 5;
-
-function isEndpointCommitted(
-  committedProfiles: Profile[],
-  profile: Profile,
-  ep: SshEndpoint,
-): boolean {
-  const cp = committedProfiles.find((p) => p.id === profile.id);
-  if (!cp || !cp.enabled || cp.routeStrategy !== profile.routeStrategy) return false;
-  const cep = cp.endpoints.find((e) => e.id === ep.id);
-  if (!cep) return false;
-  return (
-    cep.hostname === ep.hostname &&
-    cep.port === ep.port &&
-    cep.user === ep.user &&
-    cep.keyPath === ep.keyPath &&
-    cep.isDefaultHost === ep.isDefaultHost &&
-    cep.identitiesOnly === ep.identitiesOnly &&
-    cep.useKeychain === ep.useKeychain &&
-    cep.addKeysToAgent === ep.addKeysToAgent &&
-    (cep.proxyJump ?? "") === (ep.proxyJump ?? "") &&
-    (cep.proxyCommand ?? "") === (ep.proxyCommand ?? "") &&
-    cep.aliases.length === ep.aliases.length &&
-    cep.aliases.every((a, i) => a === ep.aliases[i])
-  );
-}
 
 export function ProfilesPage({
   onCreateProfile,
@@ -267,13 +243,23 @@ export function ProfilesPage({
       const livePub = await api.readPublicKey(keyMeta.id);
       if (!livePub) {
         await refreshKeys();
-        addToast(
-          "warning",
-          zh
-            ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
-            : `~/.ssh/${keyMeta.filename}.pub was not found on disk — jumped to SSH Keys to restore`,
-        );
-        navigateToKey(keyMeta.id);
+        const fresh = useAppStore.getState().keys.find((item) => item.id === keyMeta.id);
+        if (fresh?.hasPrivateKey) {
+          addToast(
+            "warning",
+            zh
+              ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
+              : `~/.ssh/${keyMeta.filename}.pub was not found on disk — jumped to SSH Keys to restore`,
+          );
+          navigateToKey(fresh.id);
+        } else {
+          addToast(
+            "warning",
+            zh
+              ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，且私钥已不存在，已刷新密钥列表`
+              : `~/.ssh/${keyMeta.filename}.pub and its private key were not found on disk; key list refreshed`,
+          );
+        }
         return;
       }
       const ok = await copyToClipboard(livePub);
@@ -562,7 +548,6 @@ export function ProfilesPage({
           availablePlatforms={availablePlatforms}
           hasActiveFilter={hasActiveFilter}
           onResetFilters={resetFilters}
-          isEndpointCommitted={isEndpointCommitted}
           findPubKeyForProfile={findPubKeyForProfile}
           mutateDisabled={mutateDisabled}
           mutateTip={mutateTip}
@@ -592,9 +577,9 @@ export function ProfilesPage({
             const isFallback =
               draft.protectionMode === "default_fallback" && draft.defaultProfileId === p.id;
             const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
-            const allEndpointsCommitted =
+            const allEndpointsSynced =
               p.endpoints.length > 0 &&
-              p.endpoints.every((e) => isEndpointCommitted(committed.profiles, p, e));
+              p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
             const issueTooltip = pIssues
               .map((i) => (zh ? i.messageZh : i.messageEn))
               .join("\n");
@@ -627,6 +612,9 @@ export function ProfilesPage({
                           <h3 className="text-[14px] font-semibold leading-tight truncate" title={p.name}>
                             {p.name}
                           </h3>
+                          {p.enabled && !allEndpointsSynced && p.endpoints.length > 0 && (
+                            <Badge variant="warning">{zh ? "待应用" : "Pending"}</Badge>
+                          )}
                           {isFallback && (
                             <Badge variant="warning">{t.profiles.fallbackBadge}</Badge>
                           )}
@@ -839,7 +827,7 @@ export function ProfilesPage({
                         anyTesting ||
                         !p.enabled ||
                         p.endpoints.length === 0 ||
-                        !allEndpointsCommitted
+                        !allEndpointsSynced
                       }
                       title={
                         !p.enabled
@@ -850,7 +838,7 @@ export function ProfilesPage({
                             ? zh
                               ? "尚未配置 SSH 连接"
                               : "No SSH endpoint configured"
-                            : !allEndpointsCommitted
+                            : !allEndpointsSynced
                               ? uncommittedTestTip
                               : undefined
                       }
@@ -901,15 +889,15 @@ export function ProfilesPage({
       ) : (
         <Card className="overflow-hidden">
           <div className="table-scroll-x w-full overflow-x-auto">
-            <table className="w-full min-w-[780px] table-fixed border-separate border-spacing-0 text-left text-[12px]">
+            <table className="w-full min-w-[880px] table-fixed border-separate border-spacing-0 text-left text-[12px]">
               <colgroup>
-                <col className="w-[22%]" />
-                <col className="w-[17%]" />
-                <col className="w-[16%]" />
+                <col className="w-[23%]" />
+                <col className="w-[15%]" />
+                <col className="w-[14%]" />
                 <col />
-                <col className="w-[48px]" />
-                <col className="w-[54px]" />
-                <col className="w-[152px]" />
+                <col className="w-[46px]" />
+                <col className="w-[52px]" />
+                <col className="w-[228px]" />
               </colgroup>
               <thead>
                 <tr className="bg-muted text-[11px] text-muted-foreground select-none">
@@ -966,10 +954,25 @@ export function ProfilesPage({
                       ? `${distinctKeys[0]}${distinctKeys.length > 1 ? ` (+${distinctKeys.length - 1})` : ""}`
                       : "";
                   const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
-                  const allEndpointsCommitted =
+                  const allEndpointsSynced =
                     p.endpoints.length > 0 &&
-                    p.endpoints.every((e) => isEndpointCommitted(committed.profiles, p, e));
-                  const primaryTest = ep ? lastTests[ep.id] : undefined;
+                    p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
+                  const pIssues = issues.filter(
+                    (i) => i.profileId === p.id && (i.severity === "error" || i.severity === "warning"),
+                  );
+                  const isFallback =
+                    draft.protectionMode === "default_fallback" && draft.defaultProfileId === p.id;
+                  const pubKeyMeta = findPubKeyForProfile(p);
+                  const endpointTests = p.endpoints.map((e) => ({
+                    ep: e,
+                    target: e.isDefaultHost ? e.hostname : e.aliases[0] || e.hostname,
+                    res: lastTests[e.id],
+                  }));
+                  const failedEndpointTest =
+                    endpointTests.find((x) => x.res && !x.res.success) ?? null;
+                  const passedEndpointCount = endpointTests.filter((x) => x.res?.success).length;
+                  const spotlightEndpointTest =
+                    failedEndpointTest ?? endpointTests.find((x) => Boolean(x.res)) ?? null;
                   const primaryKeyMeta = ep
                     ? keys.find(
                         (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
@@ -997,8 +1000,41 @@ export function ProfilesPage({
                             style={{ backgroundColor: p.color }}
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium text-foreground" title={p.name}>
-                              {p.name}
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="truncate font-medium text-foreground" title={p.name}>
+                                {p.name}
+                              </span>
+                              {p.enabled && !allEndpointsSynced && p.endpoints.length > 0 && (
+                                <Badge variant="warning" className="px-1.5 py-0 text-[9.5px]">
+                                  {zh ? "待应用" : "Pending"}
+                                </Badge>
+                              )}
+                              {isFallback && (
+                                <Badge variant="warning" className="px-1.5 py-0 text-[9.5px]">
+                                  {t.profiles.fallbackBadge}
+                                </Badge>
+                              )}
+                              {p.signCommits && (
+                                <Badge variant="success" className="px-1.5 py-0 text-[9.5px]">
+                                  {t.profiles.signedBadge}
+                                </Badge>
+                              )}
+                              {pIssues.length > 0 && (
+                                <Badge
+                                  variant={
+                                    pIssues.some((i) => i.severity === "error")
+                                      ? "destructive"
+                                      : "warning"
+                                  }
+                                  className="px-1.5 py-0 text-[9.5px]"
+                                  title={pIssues
+                                    .map((i) => (zh ? i.messageZh : i.messageEn))
+                                    .join("\n")}
+                                >
+                                  <AlertTriangle className="h-2.5 w-2.5" />
+                                  {t.profiles.conflictBadge}
+                                </Badge>
+                              )}
                             </div>
                             <div
                               className="truncate font-mono text-[10.5px] text-muted-foreground"
@@ -1074,6 +1110,39 @@ export function ProfilesPage({
                       </td>
                       <td className="whitespace-nowrap border-b border-border/70 py-3 pl-2 pr-4 text-right align-middle group-last:border-b-0">
                         <div className="inline-flex items-center justify-end gap-0.5">
+                          {spotlightEndpointTest?.res && !anyTesting && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                inspectEndpointTest(
+                                  p.id,
+                                  spotlightEndpointTest.ep.id,
+                                  spotlightEndpointTest.target,
+                                )
+                              }
+                              title={`${spotlightEndpointTest.res.summary} · ${zh ? "点击在测试终端查看完整输出" : "Click to inspect output in test terminal"}`}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors hover:bg-accent cursor-pointer",
+                                failedEndpointTest
+                                  ? "text-red-600 dark:text-red-400"
+                                  : "text-emerald-600 dark:text-emerald-400",
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "h-1.5 w-1.5 rounded-full shrink-0",
+                                  failedEndpointTest ? "bg-red-500" : "bg-emerald-500",
+                                )}
+                              />
+                              <span>
+                                {failedEndpointTest
+                                  ? t.dashboard.failed
+                                  : p.endpoints.length > 1
+                                    ? `${passedEndpointCount}/${p.endpoints.length}`
+                                    : `${spotlightEndpointTest.res.latencyMs}ms`}
+                              </span>
+                            </button>
+                          )}
                           <Button
                             variant="ghost"
                             size="xs"
@@ -1081,7 +1150,7 @@ export function ProfilesPage({
                               anyTesting ||
                               !p.enabled ||
                               p.endpoints.length === 0 ||
-                              !allEndpointsCommitted
+                              !allEndpointsSynced
                             }
                             title={
                               !p.enabled
@@ -1092,23 +1161,28 @@ export function ProfilesPage({
                                   ? zh
                                     ? "尚未配置 SSH 连接"
                                     : "No SSH endpoint"
-                                  : !allEndpointsCommitted
+                                  : !allEndpointsSynced
                                     ? uncommittedTestTip
-                                    : primaryTest
-                                      ? `${primaryTest.success ? `${primaryTest.latencyMs}ms · ` : ""}${primaryTest.summary}`
-                                      : undefined
+                                    : t.profiles.testConn
                             }
                             onClick={() => runProfileTest(p)}
                           >
-                            {primaryTest && !anyTesting && (
-                              <span
-                                className={cn(
-                                  "h-1.5 w-1.5 rounded-full shrink-0",
-                                  primaryTest.success ? "bg-emerald-500" : "bg-red-500",
-                                )}
-                              />
-                            )}
                             {anyTesting ? "..." : t.dashboard.testOne}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={!pubKeyMeta}
+                            aria-label={t.profiles.copyPub}
+                            title={
+                              pubKeyMeta
+                                ? `${t.profiles.copyPub} (${pubKeyMeta.filename}.pub)`
+                                : t.profiles.noPubKey
+                            }
+                            onClick={() => void copyPubForProfile(p)}
+                            className="text-muted-foreground enabled:hover:text-foreground"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
                           </Button>
                           <Button
                             variant="ghost"

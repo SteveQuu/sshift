@@ -1626,7 +1626,7 @@ pub fn open_repo_in_app(
         };
         let launched = match target {
             OpenTargetApp::FileManager => try_open("open", &[]),
-            OpenTargetApp::Terminal => try_open("open", &["-a", "Terminal"]),
+            OpenTargetApp::Terminal => unreachable!("handled above"),
             OpenTargetApp::VsCode => {
                 try_open("code", &[]) || try_open("open", &["-a", "Visual Studio Code"])
             }
@@ -1744,9 +1744,7 @@ pub fn open_repo_in_app(
     {
         let res = match target {
             OpenTargetApp::FileManager => Command::new("xdg-open").arg(p).spawn(),
-            OpenTargetApp::Terminal => Command::new("x-terminal-emulator")
-                .current_dir(p)
-                .spawn(),
+            OpenTargetApp::Terminal => unreachable!("handled above"),
             OpenTargetApp::VsCode => Command::new("code").arg(p).spawn(),
             OpenTargetApp::Idea => Command::new("idea").arg(p).spawn(),
         };

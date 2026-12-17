@@ -15,7 +15,7 @@ use crate::core::diff::{
 use crate::core::generator::{
     build_apply_plan, build_rule_pack, compile_rules, contains_control_chars,
     contains_private_key_header, prepare_rule_pack_import, reject_if_contains_private_key,
-    PathContext, GENERATED_IDENTITY_MARKER,
+    PathContext, PlannedFile, GENERATED_IDENTITY_MARKER,
 };
 use crate::core::managed_block::{build_segments, split_managed_block};
 use crate::core::matcher::{
@@ -30,9 +30,10 @@ use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::{atomic_write, load_store, save_store};
 use crate::infra::cli_runner::{
     delete_ssh_key_to_trash, detect_installed_terminals, generate_ssh_key, import_ssh_key,
-    open_ssh_host_in_terminal, probe_environment, probe_git_health, probe_ssh_identity,
-    read_ssh_public_key, regenerate_ssh_public_key, rename_ssh_key_files, resolve_ssh_host,
-    scan_ssh_keys, test_ssh_connection, test_ssh_host_connectivity, validate_safe_key_filename,
+    invalidate_passphrase_cache, open_ssh_host_in_terminal, probe_environment, probe_git_health,
+    probe_ssh_identity, read_ssh_public_key, regenerate_ssh_public_key, rename_ssh_key_files,
+    resolve_ssh_host, same_key_name, scan_ssh_keys, test_ssh_connection,
+    test_ssh_host_connectivity, validate_safe_key_filename,
 };
 use crate::infra::perm_fixer::{fix_key_permission, fix_ssh_dir_permission};
 use crate::infra::snapshot::{
@@ -225,6 +226,107 @@ fn tracked_native_paths(paths: &PathContext, config: &ManagedConfig) -> Vec<Path
     let mut vec: Vec<PathBuf> = set.into_iter().collect();
     vec.sort();
     vec
+}
+
+/// Collect the full deduplicated tracked native file set (`~/.ssh/config`, `~/.gitconfig`, and all
+/// `~/.gitconfig.d/*` from `planned`, previous managed IDs, and current/next profiles) so rolling
+/// back any snapshot with `store_config.json` restores a 100% consistent cross-file state.
+fn collect_full_snapshot_targets(
+    paths: &PathContext,
+    planned: &[PlannedFile],
+    current_config: &ManagedConfig,
+    next_config: &ManagedConfig,
+) -> Vec<PathBuf> {
+    let mut set: HashSet<PathBuf> = HashSet::new();
+    set.insert(paths.ssh_config_path.clone());
+    set.insert(paths.gitconfig_path.clone());
+    for pf in planned {
+        set.insert(pf.path.clone());
+    }
+    for p in tracked_native_paths(paths, current_config) {
+        set.insert(p);
+    }
+    for p in tracked_native_paths(paths, next_config) {
+        set.insert(p);
+    }
+    let mut vec: Vec<PathBuf> = set.into_iter().collect();
+    vec.sort();
+    vec
+}
+
+fn prune_stale_last_tests(
+    last_tests: &mut BTreeMap<String, SshTestResult>,
+    config: &ManagedConfig,
+) {
+    let valid_endpoints: HashSet<&str> = config
+        .profiles
+        .iter()
+        .flat_map(|p| p.endpoints.iter().map(|e| e.id.as_str()))
+        .collect();
+    let valid_hosts: HashSet<&str> = config.ssh_hosts.iter().map(|h| h.id.as_str()).collect();
+    last_tests.retain(|key, _| {
+        if let Some(host_id) = key.strip_prefix("ssh_host:") {
+            valid_hosts.contains(host_id)
+        } else {
+            valid_endpoints.contains(key.as_str())
+        }
+    });
+}
+
+fn is_newer_tested_at(existing: &str, candidate: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(existing),
+        chrono::DateTime::parse_from_rfc3339(candidate),
+    ) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => existing > candidate,
+    }
+}
+
+fn set_key_purpose_in_map(
+    map: &mut BTreeMap<String, KeyPurpose>,
+    filename: &str,
+    purpose: Option<KeyPurpose>,
+) {
+    let to_remove: Vec<String> = map
+        .keys()
+        .filter(|k| same_key_name(k.trim(), filename))
+        .cloned()
+        .collect();
+    for k in to_remove {
+        map.remove(&k);
+    }
+    if let Some(p) = purpose {
+        map.insert(filename.to_string(), p);
+    }
+}
+
+fn same_path_dir(a: &Path, b: &Path) -> bool {
+    let a_comps: Vec<_> = a.components().collect();
+    let b_comps: Vec<_> = b.components().collect();
+    if a_comps.len() != b_comps.len() {
+        return false;
+    }
+    a_comps.iter().zip(b_comps.iter()).all(|(ac, bc)| {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            ac.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bc.as_os_str().to_string_lossy())
+        } else {
+            ac == bc
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_launch_path(canon: &Path) -> PathBuf {
+    let raw = canon.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+            return PathBuf::from(stripped);
+        }
+    }
+    canon.to_path_buf()
 }
 
 #[tauri::command]
@@ -525,7 +627,12 @@ pub async fn apply_changes(
                 .collect();
 
             let snapshot_id = if !changed_items.is_empty() {
-                let targets: Vec<PathBuf> = changed_items.iter().map(|pf| pf.path.clone()).collect();
+                let targets = collect_full_snapshot_targets(
+                    &paths,
+                    &planned,
+                    &current_store.config,
+                    &draft_config,
+                );
                 let snap = create_snapshot(&paths, &targets, &reason)?;
                 let _ = save_snapshot_config(&paths, &snap.id, &current_store.config);
                 Some(snap.id)
@@ -560,6 +667,7 @@ pub async fn apply_changes(
 
                 let mut next = current_store;
                 next.config = draft_config.clone();
+                prune_stale_last_tests(&mut next.last_tests, &next.config);
                 if complete_onboarding == Some(true) {
                     next.settings.onboarding_completed = true;
                 }
@@ -696,7 +804,7 @@ pub async fn generate_key(
                 .lock()
                 .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
             let mut copy = store.clone();
-            copy.config.key_purposes.insert(created.filename.clone(), p);
+            set_key_purpose_in_map(&mut copy.config.key_purposes, &created.filename, Some(p));
             copy
         };
         let to_save = next_store.clone();
@@ -735,19 +843,7 @@ pub async fn set_key_purpose(
         }
         let mut copy = store.clone();
         // Remove any prior casing variant before inserting the canonical filename key
-        let to_remove: Vec<String> = copy
-            .config
-            .key_purposes
-            .keys()
-            .filter(|k| k.eq_ignore_ascii_case(&filename))
-            .cloned()
-            .collect();
-        for k in to_remove {
-            copy.config.key_purposes.remove(&k);
-        }
-        if let Some(p) = purpose {
-            copy.config.key_purposes.insert(filename, p);
-        }
+        set_key_purpose_in_map(&mut copy.config.key_purposes, &filename, purpose);
         copy
     };
     let to_save = next_store.clone();
@@ -785,6 +881,7 @@ pub async fn fix_key_permissions(
     tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
         if key_id == "__ssh_dir__" {
             fix_ssh_dir_permission(&paths.ssh_dir)?;
+            invalidate_passphrase_cache(&paths.ssh_dir);
         } else {
             let filename = validate_safe_key_filename(&key_id)?;
             let key_path = paths.ssh_dir.join(&filename);
@@ -801,6 +898,7 @@ pub async fn fix_key_permissions(
                 )));
             }
             fix_key_permission(&paths.ssh_dir, &key_path)?;
+            invalidate_passphrase_cache(&key_path);
         }
         scan_ssh_keys(&paths, &cfg, &tool_paths)
     })
@@ -827,7 +925,7 @@ pub async fn delete_key(
         }
         (store.config.clone(), store.settings.tool_paths.clone())
     };
-    let key_id_for_cleanup = key_id.clone();
+    let key_id_for_cleanup = key_id.trim().to_string();
     let paths_cleanup = state.paths.clone();
     let keys = tokio::task::spawn_blocking(move || -> AppResult<Vec<SshKeyMeta>> {
         // Check references in BOTH persisted and draft config (profiles + SSH hosts) to prevent accidental deletion
@@ -855,7 +953,7 @@ pub async fn delete_key(
             .config
             .key_purposes
             .keys()
-            .filter(|k| k.eq_ignore_ascii_case(&key_id_for_cleanup))
+            .filter(|k| same_key_name(k.trim(), &key_id_for_cleanup))
             .cloned()
             .collect();
         if stale.is_empty() {
@@ -915,17 +1013,6 @@ pub async fn rename_key(
         let old_priv_path = paths.ssh_dir.join(&old_name);
         let old_pub_path = paths.ssh_dir.join(format!("{old_name}.pub"));
 
-        let same_name = |a: &str, b: &str| -> bool {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            {
-                a.eq_ignore_ascii_case(b)
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                a == b
-            }
-        };
-
         let path_matches = |raw: &str, target: &Path, expected_fname: &str| -> bool {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -939,7 +1026,8 @@ pub async fn rename_key(
                 .parent()
                 .zip(expanded.file_name())
                 .map(|(par, fname)| {
-                    par == paths.ssh_dir && same_name(&fname.to_string_lossy(), expected_fname)
+                    same_path_dir(par, &paths.ssh_dir)
+                        && same_key_name(&fname.to_string_lossy(), expected_fname)
                 })
                 .unwrap_or(false)
         };
@@ -951,7 +1039,9 @@ pub async fn rename_key(
 
         for profile in &mut next_config.profiles {
             for ep in &mut profile.endpoints {
-                let id_match = !ep.key_id.trim().is_empty() && same_name(ep.key_id.trim(), &old_name);
+                let id_match = ep.key_path.trim().is_empty()
+                    && !ep.key_id.trim().is_empty()
+                    && same_key_name(ep.key_id.trim(), &old_name);
                 let path_match = path_matches(&ep.key_path, &old_priv_path, &old_name);
                 if id_match || path_match {
                     ep.key_id = new_name.clone();
@@ -970,8 +1060,9 @@ pub async fn rename_key(
         }
 
         for host in &mut next_config.ssh_hosts {
-            let id_match =
-                !host.key_id.trim().is_empty() && same_name(host.key_id.trim(), &old_name);
+            let id_match = host.key_path.trim().is_empty()
+                && !host.key_id.trim().is_empty()
+                && same_key_name(host.key_id.trim(), &old_name);
             let path_match = path_matches(&host.key_path, &old_priv_path, &old_name);
             if id_match || path_match {
                 host.key_id = new_name.clone();
@@ -984,7 +1075,7 @@ pub async fn rename_key(
         let old_purpose_keys: Vec<String> = next_config
             .key_purposes
             .keys()
-            .filter(|k| k.eq_ignore_ascii_case(&old_name))
+            .filter(|k| same_key_name(k.trim(), &old_name))
             .cloned()
             .collect();
         let mut migrated_purpose = None;
@@ -994,33 +1085,46 @@ pub async fn rename_key(
             }
         }
         if let Some(p) = migrated_purpose {
-            next_config.key_purposes.insert(new_name.clone(), p);
+            set_key_purpose_in_map(&mut next_config.key_purposes, &new_name, Some(p));
         }
 
         let has_managed_refs = updated_endpoints > 0 || updated_hosts > 0 || updated_signing > 0;
-        let mut snapshot_id: Option<String> = None;
-
-        let planned_changes = if has_managed_refs {
+        let (planned_all, planned_changes) = if has_managed_refs {
             let prev_managed = current_store.config.managed_profile_ids.clone();
             let (planned, _rules) = build_apply_plan(&paths, &next_config, &prev_managed, None)?;
             let changed: Vec<_> = planned
-                .into_iter()
+                .iter()
                 .filter(|pf| pf.original != pf.proposed)
+                .cloned()
                 .collect();
-            if !changed.is_empty() {
-                let targets: Vec<PathBuf> = changed.iter().map(|pf| pf.path.clone()).collect();
-                let reason = format!("Rename SSH key {old_name} -> {new_name}");
-                let snap = create_snapshot(&paths, &targets, &reason)?;
-                let _ = save_snapshot_config(&paths, &snap.id, &current_store.config);
-                snapshot_id = Some(snap.id);
-            }
-            changed
+            (planned, changed)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
-        // Rename key files on disk first (strictly non-destructive, symlink-safe, rollback-safe)
+        // Rename key files on disk BEFORE creating any snapshot so a failed rename never leaves an orphan snapshot
         rename_ssh_key_files(&paths, &old_name, &new_name)?;
+
+        let mut snapshot_id: Option<String> = None;
+        if !planned_changes.is_empty() {
+            let targets = collect_full_snapshot_targets(
+                &paths,
+                &planned_all,
+                &current_store.config,
+                &next_config,
+            );
+            let reason = format!("Rename SSH key {old_name} -> {new_name}");
+            match create_snapshot(&paths, &targets, &reason) {
+                Ok(snap) => {
+                    let _ = save_snapshot_config(&paths, &snap.id, &current_store.config);
+                    snapshot_id = Some(snap.id);
+                }
+                Err(err) => {
+                    let _ = rename_ssh_key_files(&paths, &new_name, &old_name);
+                    return Err(err);
+                }
+            }
+        }
 
         // Write updated native config files & persisted store; roll back both on any failure
         let write_outcome = (|| -> AppResult<PersistedStore> {
@@ -1144,7 +1248,7 @@ pub async fn import_key(
         let mut cfg = request.draft_config.clone().unwrap_or(persisted_cfg);
         if let Some(p) = request.purpose {
             if let Ok(safe_name) = validate_safe_key_filename(&request.filename) {
-                cfg.key_purposes.insert(safe_name, p);
+                set_key_purpose_in_map(&mut cfg.key_purposes, &safe_name, Some(p));
             }
         }
         import_ssh_key(&paths, &cfg, &tool_paths, &request)
@@ -1161,7 +1265,7 @@ pub async fn import_key(
                 .lock()
                 .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
             let mut copy = store.clone();
-            copy.config.key_purposes.insert(key_fname.clone(), p);
+            set_key_purpose_in_map(&mut copy.config.key_purposes, &key_fname, Some(p));
             copy
         };
         let to_save = next_store.clone();
@@ -1266,18 +1370,33 @@ pub async fn test_ssh_host(
     let cfg_path = state.paths.ssh_config_path.clone();
     let res = test_ssh_host_connectivity(&tool_paths, host_id.clone(), alias, Some(&cfg_path), verbose).await;
     let _write_guard = state.write_lock.lock().await;
-    let next_store = {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-        store
-            .last_tests
-            .insert(format!("ssh_host:{host_id}"), res.clone());
-        store.clone()
-    };
-    let paths = state.paths.clone();
-    let _ = tokio::task::spawn_blocking(move || save_store(&paths, &next_store)).await;
+    let next_opt = state.store.lock().ok().and_then(|s| {
+        if !s.config.ssh_hosts.iter().any(|h| h.id == host_id) {
+            return None;
+        }
+        let key = format!("ssh_host:{host_id}");
+        if let Some(existing) = s.last_tests.get(&key) {
+            if is_newer_tested_at(&existing.tested_at, &res.tested_at) {
+                return None;
+            }
+        }
+        let mut next = s.clone();
+        next.last_tests.insert(key, res.clone());
+        Some(next)
+    });
+    if let Some(next_store) = next_opt {
+        let paths = state.paths.clone();
+        let to_save = next_store.clone();
+        if tokio::task::spawn_blocking(move || save_store(&paths, &to_save))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            if let Ok(mut store) = state.store.lock() {
+                *store = next_store;
+            }
+        }
+    }
     Ok(res)
 }
 
@@ -1549,12 +1668,28 @@ pub async fn test_all_endpoints_ssh(
     }
 
     let _write_guard = state.write_lock.lock().await;
-    let next_opt = state.store.lock().ok().map(|s| {
+    let next_opt = state.store.lock().ok().and_then(|s| {
+        let valid_endpoints: HashSet<&str> = s
+            .config
+            .profiles
+            .iter()
+            .flat_map(|p| p.endpoints.iter().map(|e| e.id.as_str()))
+            .collect();
         let mut next = s.clone();
+        let mut changed = false;
         for r in &results {
+            if !valid_endpoints.contains(r.endpoint_id.as_str()) {
+                continue;
+            }
+            if let Some(existing) = next.last_tests.get(&r.endpoint_id) {
+                if is_newer_tested_at(&existing.tested_at, &r.tested_at) {
+                    continue;
+                }
+            }
             next.last_tests.insert(r.endpoint_id.clone(), r.clone());
+            changed = true;
         }
-        next
+        changed.then_some(next)
     });
     if let Some(next_store) = next_opt {
         let save_paths = state.paths.clone();
@@ -1949,16 +2084,20 @@ pub fn open_config_file_external(
     #[cfg(target_os = "macos")]
     {
         let status = if reveal_mode {
-            Command::new("open").arg("-R").arg(&target).status()?
+            Command::new("open").arg("-R").arg(&canon_target).status()?
         } else if let Some(ref app_bundle) = chosen_app {
-            Command::new("open").arg("-a").arg(app_bundle).arg(&target).status()?
+            Command::new("open")
+                .arg("-a")
+                .arg(app_bundle)
+                .arg(&canon_target)
+                .status()?
         } else {
             // `-t` opens extensionless dotfiles (like `.gitconfig` & `config`) in the default text editor
-            let s = Command::new("open").arg("-t").arg(&target).status()?;
+            let s = Command::new("open").arg("-t").arg(&canon_target).status()?;
             if s.success() {
                 s
             } else {
-                Command::new("open").arg(&target).status()?
+                Command::new("open").arg(&canon_target).status()?
             }
         };
         if !status.success() {
@@ -1971,25 +2110,35 @@ pub fn open_config_file_external(
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let launch_target = windows_launch_path(&canon_target);
+
         if reveal_mode {
             Command::new("explorer")
-                .arg(format!("/select,{}", target.display()))
+                .arg(format!("/select,{}", launch_target.display()))
                 .spawn()
                 .map_err(|e| AppError::CommandFailed {
                     cmd: "explorer".to_string(),
                     detail: e.to_string(),
                 })?;
         } else if let Some(ref exe) = chosen_app {
-            Command::new(exe)
-                .arg(&target)
-                .spawn()
-                .map_err(|e| AppError::CommandFailed {
-                    cmd: exe.display().to_string(),
-                    detail: e.to_string(),
-                })?;
+            let is_batch = exe
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let mut cmd = Command::new(exe);
+            cmd.arg(&launch_target);
+            if is_batch {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn().map_err(|e| AppError::CommandFailed {
+                cmd: exe.display().to_string(),
+                detail: e.to_string(),
+            })?;
         } else {
             Command::new("notepad")
-                .arg(&target)
+                .arg(&launch_target)
                 .spawn()
                 .map_err(|e| AppError::CommandFailed {
                     cmd: "notepad".to_string(),
@@ -2001,21 +2150,27 @@ pub fn open_config_file_external(
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         if reveal_mode {
-            let dir = target.parent().unwrap_or(target.as_path());
+            let dir = canon_target.parent().unwrap_or(canon_target.as_path());
             Command::new("xdg-open").arg(dir).spawn().map_err(|e| AppError::CommandFailed {
                 cmd: "xdg-open".to_string(),
                 detail: e.to_string(),
             })?;
         } else if let Some(ref bin) = chosen_app {
-            Command::new(bin).arg(&target).spawn().map_err(|e| AppError::CommandFailed {
-                cmd: bin.display().to_string(),
-                detail: e.to_string(),
-            })?;
+            Command::new(bin)
+                .arg(&canon_target)
+                .spawn()
+                .map_err(|e| AppError::CommandFailed {
+                    cmd: bin.display().to_string(),
+                    detail: e.to_string(),
+                })?;
         } else {
-            Command::new("xdg-open").arg(&target).spawn().map_err(|e| AppError::CommandFailed {
-                cmd: "xdg-open".to_string(),
-                detail: e.to_string(),
-            })?;
+            Command::new("xdg-open")
+                .arg(&canon_target)
+                .spawn()
+                .map_err(|e| AppError::CommandFailed {
+                    cmd: "xdg-open".to_string(),
+                    detail: e.to_string(),
+                })?;
         }
     }
 
@@ -2039,30 +2194,46 @@ pub async fn get_snapshot_storage(state: State<'_, AppState>) -> AppResult<Snaps
 }
 
 #[tauri::command]
-pub fn delete_snapshot_item(state: State<'_, AppState>, snapshot_id: String) -> AppResult<()> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
+pub async fn delete_snapshot_item(
+    state: State<'_, AppState>,
+    snapshot_id: String,
+) -> AppResult<()> {
+    let _write_guard = state.write_lock.lock().await;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
     }
-    delete_snapshot(&state.paths, &snapshot_id)
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || delete_snapshot(&paths, &snapshot_id))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn clear_all_snapshots(
+pub async fn clear_all_snapshots(
     state: State<'_, AppState>,
     keep_latest: Option<usize>,
 ) -> AppResult<usize> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
-    if store.config.protection_mode == ProtectionMode::ReadOnly {
-        return Err(AppError::ReadOnlyMode);
+    let _write_guard = state.write_lock.lock().await;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        if store.config.protection_mode == ProtectionMode::ReadOnly {
+            return Err(AppError::ReadOnlyMode);
+        }
     }
-    clear_snapshots(&state.paths, keep_latest.unwrap_or(0))
+    let paths = state.paths.clone();
+    let keep = keep_latest.unwrap_or(0);
+    tokio::task::spawn_blocking(move || clear_snapshots(&paths, keep))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]
@@ -2247,6 +2418,7 @@ pub async fn apply_snapshot_rollback(
                     next.config = recovered;
                 } else {
                     next.config.profiles.clear();
+                    next.config.ssh_hosts.clear();
                     next.config.custom_rules.clear();
                     next.config.managed_profile_ids.clear();
                     next.config.disabled_rule_conditions.clear();
@@ -2254,6 +2426,7 @@ pub async fn apply_snapshot_rollback(
                     next.config.default_profile_id = None;
                 }
             }
+            prune_stale_last_tests(&mut next.last_tests, &next.config);
             save_store(&paths, &next)?;
             Ok((next, backup))
         })
@@ -2971,5 +3144,187 @@ mod tests {
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("super-secret-passphrase"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn collects_full_deduplicated_snapshot_target_set() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+
+        let prev_cfg = ManagedConfig {
+            managed_profile_ids: vec!["legacy-id".to_string()],
+            profiles: vec![Profile {
+                id: "work".to_string(),
+                name: "Work".to_string(),
+                color: "#10b981".to_string(),
+                git_user_name: "Alice".to_string(),
+                git_user_email: "alice@corp.com".to_string(),
+                route_strategy: RouteStrategy::SshAlias,
+                enabled: true,
+                endpoints: vec![],
+                scopes: vec![],
+                sign_commits: false,
+                signing_key_path: None,
+                notes: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut next_cfg = prev_cfg.clone();
+        next_cfg.profiles.push(Profile {
+            id: "personal".to_string(),
+            name: "Personal".to_string(),
+            color: "#3b82f6".to_string(),
+            git_user_name: "Alice".to_string(),
+            git_user_email: "alice@example.com".to_string(),
+            route_strategy: RouteStrategy::SshAlias,
+            enabled: true,
+            endpoints: vec![],
+            scopes: vec![],
+            sign_commits: false,
+            signing_key_path: None,
+            notes: None,
+        });
+
+        let planned = vec![PlannedFile {
+            path: ctx.ssh_config_path.clone(),
+            display_path: "~/.ssh/config".to_string(),
+            original: None,
+            proposed: Some("Host x\n".to_string()),
+            strict_perm: true,
+        }];
+
+        let targets = collect_full_snapshot_targets(&ctx, &planned, &prev_cfg, &next_cfg);
+        assert!(targets.contains(&ctx.ssh_config_path));
+        assert!(targets.contains(&ctx.gitconfig_path));
+        assert!(targets.contains(&ctx.gitconfig_d_dir.join("legacy-id")));
+        assert!(targets.contains(&ctx.gitconfig_d_dir.join("work")));
+        assert!(targets.contains(&ctx.gitconfig_d_dir.join("personal")));
+        let unique: HashSet<_> = targets.iter().collect();
+        assert_eq!(unique.len(), targets.len());
+    }
+
+    #[test]
+    fn prunes_stale_last_tests_and_compares_tested_at_timestamps() {
+        use crate::models::SshHost;
+
+        let make_res = |id: &str, ts: &str| SshTestResult {
+            endpoint_id: id.to_string(),
+            profile_id: "p1".to_string(),
+            target_host: "github.com".to_string(),
+            success: true,
+            authenticated_user: None,
+            exit_code: Some(0),
+            latency_ms: 10,
+            summary: "ok".to_string(),
+            raw_output: String::new(),
+            tested_at: ts.to_string(),
+            command: "ssh -T github.com".to_string(),
+            verbose: false,
+        };
+
+        assert!(is_newer_tested_at(
+            "2026-12-17T06:15:00.500+00:00",
+            "2026-12-17T06:15:00.100Z"
+        ));
+        assert!(!is_newer_tested_at(
+            "2026-12-17T06:14:59Z",
+            "2026-12-17T06:15:00Z"
+        ));
+
+        let mut cfg = ManagedConfig::default();
+        cfg.profiles.push(Profile {
+            id: "p1".to_string(),
+            name: "P1".to_string(),
+            color: "#3b82f6".to_string(),
+            git_user_name: "A".to_string(),
+            git_user_email: "a@b.c".to_string(),
+            route_strategy: RouteStrategy::SshAlias,
+            enabled: true,
+            endpoints: vec![SshEndpoint {
+                id: "ep-live".to_string(),
+                key_id: String::new(),
+                key_path: String::new(),
+                platform: PlatformKind::Github,
+                hostname: "github.com".to_string(),
+                port: 22,
+                user: "git".to_string(),
+                aliases: vec![],
+                is_default_host: true,
+                identities_only: true,
+                use_keychain: false,
+                add_keys_to_agent: false,
+                proxy_jump: None,
+                proxy_command: None,
+                custom_key_settings_url: None,
+            }],
+            scopes: vec![],
+            sign_commits: false,
+            signing_key_path: None,
+            notes: None,
+        });
+        cfg.ssh_hosts.push(SshHost {
+            id: "h-live".to_string(),
+            name: "Live".to_string(),
+            alias: "live".to_string(),
+            hostname: "1.2.3.4".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            key_id: String::new(),
+            key_path: String::new(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        });
+
+        let mut last_tests = BTreeMap::new();
+        last_tests.insert("ep-live".to_string(), make_res("ep-live", "2026-12-17T06:00:00Z"));
+        last_tests.insert("ep-deleted".to_string(), make_res("ep-deleted", "2026-12-17T06:00:00Z"));
+        last_tests.insert(
+            "ssh_host:h-live".to_string(),
+            make_res("h-live", "2026-12-17T06:00:00Z"),
+        );
+        last_tests.insert(
+            "ssh_host:h-deleted".to_string(),
+            make_res("h-deleted", "2026-12-17T06:00:00Z"),
+        );
+
+        prune_stale_last_tests(&mut last_tests, &cfg);
+        assert!(last_tests.contains_key("ep-live"));
+        assert!(!last_tests.contains_key("ep-deleted"));
+        assert!(last_tests.contains_key("ssh_host:h-live"));
+        assert!(!last_tests.contains_key("ssh_host:h-deleted"));
+    }
+
+    #[test]
+    fn key_purposes_and_parent_dir_respect_platform_case_sensitivity() {
+        let mut map = BTreeMap::new();
+        map.insert("id_ed25519_Work".to_string(), KeyPurpose::Git);
+        set_key_purpose_in_map(&mut map, "id_ed25519_work", Some(KeyPurpose::SshHost));
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get("id_ed25519_work"), Some(&KeyPurpose::SshHost));
+            assert!(same_path_dir(
+                Path::new("/Users/Alice/.ssh"),
+                Path::new("/users/alice/.SSH")
+            ));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(map.len(), 2);
+            assert_eq!(map.get("id_ed25519_Work"), Some(&KeyPurpose::Git));
+            assert_eq!(map.get("id_ed25519_work"), Some(&KeyPurpose::SshHost));
+            assert!(!same_path_dir(
+                Path::new("/home/Alice/.ssh"),
+                Path::new("/home/alice/.ssh")
+            ));
+        }
     }
 }

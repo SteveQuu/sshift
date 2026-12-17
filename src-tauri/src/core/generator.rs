@@ -1251,7 +1251,13 @@ pub fn prepare_rule_pack_import(
                     added_custom_rules += 1;
                 }
             }
-            for incoming_host in pack.ssh_hosts {
+            let mut used_host_ids: HashSet<String> = merged
+                .ssh_hosts
+                .iter()
+                .map(|h| h.id.trim().to_lowercase())
+                .filter(|id| !id.is_empty())
+                .collect();
+            for mut incoming_host in pack.ssh_hosts {
                 let alias_low = incoming_host.alias.trim().to_lowercase();
                 if alias_low.is_empty() {
                     continue;
@@ -1261,6 +1267,21 @@ pub fn prepare_rule_pack_import(
                     .iter()
                     .any(|h| h.alias.trim().eq_ignore_ascii_case(&alias_low));
                 if !exists {
+                    let base_id = if incoming_host.id.trim().is_empty() {
+                        format!("host-{}", sanitize_profile_id(&alias_low))
+                    } else {
+                        incoming_host.id.trim().to_string()
+                    };
+                    let mut final_id = base_id.clone();
+                    if used_host_ids.contains(&final_id.to_lowercase()) {
+                        let mut n = 2usize;
+                        while used_host_ids.contains(&format!("{base_id}-{n}").to_lowercase()) {
+                            n += 1;
+                        }
+                        final_id = format!("{base_id}-{n}");
+                    }
+                    used_host_ids.insert(final_id.to_lowercase());
+                    incoming_host.id = final_id;
                     merged.ssh_hosts.push(incoming_host);
                 }
             }
@@ -1846,5 +1867,49 @@ mod tests {
         assert_eq!(recovered.ssh_hosts[0].port, 2222);
         assert_eq!(recovered.ssh_hosts[0].server_alive_interval, Some(60));
         assert!(!recovered.profiles.iter().any(|p| p.id.contains("vps-tokyo")));
+    }
+
+    #[test]
+    fn deduplicates_colliding_ssh_host_ids_on_rule_pack_merge() {
+        use crate::models::SshHost;
+
+        let make_host = |id: &str, alias: &str, ip: &str| SshHost {
+            id: id.to_string(),
+            name: alias.to_string(),
+            alias: alias.to_string(),
+            hostname: ip.to_string(),
+            port: 22,
+            user: "root".to_string(),
+            key_id: String::new(),
+            key_path: String::new(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        };
+
+        let mut existing = ManagedConfig::default();
+        existing.ssh_hosts.push(make_host("host-1", "srv-a", "203.0.113.1"));
+
+        let mut incoming_cfg = ManagedConfig::default();
+        incoming_cfg
+            .ssh_hosts
+            .push(make_host("HOST-1", "srv-b", "203.0.113.2"));
+        incoming_cfg
+            .ssh_hosts
+            .push(make_host("", "srv-c", "203.0.113.3"));
+
+        let pack = build_rule_pack(&incoming_cfg, Path::new("/Users/alice"), "0.1.13");
+        let json = serde_json::to_string(&pack).unwrap();
+        let plan = prepare_rule_pack_import(&existing, &json, RulePackImportMode::Merge).unwrap();
+
+        assert_eq!(plan.next_config.ssh_hosts.len(), 3);
+        assert_eq!(plan.next_config.ssh_hosts[0].id, "host-1");
+        assert_eq!(plan.next_config.ssh_hosts[1].id, "HOST-1-2");
+        assert_eq!(plan.next_config.ssh_hosts[2].id, "host-srv-c");
     }
 }

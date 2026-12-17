@@ -10,6 +10,10 @@ on:
         description: "Mark GitHub release as pre-release"
         type: boolean
         default: false
+      draft:
+        description: "Keep GitHub release as draft instead of publishing automatically"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -232,19 +236,20 @@ jobs:
           path: all-artifacts
           merge-multiple: true
 
-      - name: Upload release assets and latest.json sequentially
+      - name: Upload release assets, latest.json, and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           TAG: ${{ needs.create-release.outputs.tag }}
           VERSION: ${{ needs.create-release.outputs.version }}
           REPO: ${{ github.repository }}
+          KEEP_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
         run: |
           set -euo pipefail
           node <<'NODE'
           const fs = require("node:fs");
           const path = require("node:path");
-          const { GH_TOKEN, RELEASE_ID, TAG, VERSION, REPO } = process.env;
+          const { GH_TOKEN, RELEASE_ID, TAG, VERSION, REPO, KEEP_DRAFT } = process.env;
           const ARTIFACTS_DIR = "all-artifacts";
           const apiHeaders = {
             Authorization: `Bearer ${GH_TOKEN}`,
@@ -377,6 +382,28 @@ jobs:
               console.log(`Removed stale draft asset ${oldName}`);
             }
             console.log(`Manifest ready for ${TAG}:`, Object.keys(platforms).join(", "));
+
+            if (KEEP_DRAFT === "true") {
+              console.log(`Keeping release ${TAG} (id=${RELEASE_ID}) as draft (KEEP_DRAFT=true).`);
+              return;
+            }
+
+            const publishRes = await fetch(`https://api.github.com/repos/${REPO}/releases/${RELEASE_ID}`, {
+              method: "PATCH",
+              headers: {
+                ...apiHeaders,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                draft: false,
+                make_latest: release.prerelease ? "false" : "true",
+              }),
+            });
+            if (!publishRes.ok) {
+              throw new Error(`Failed to publish release ${TAG}: ${publishRes.status} ${await publishRes.text()}`);
+            }
+            const published = await publishRes.json();
+            console.log(`Published release ${TAG}: ${published.html_url || "(ok)"}`);
           }
 
           main().catch((err) => {

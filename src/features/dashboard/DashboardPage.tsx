@@ -25,10 +25,11 @@ import {
   copyToClipboard,
   formatRelativeTime,
   hasRepoIssue,
+  isEndpointSynced,
   parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { Profile, SshEndpoint, ValidationIssue } from "@/types/models";
+import type { Profile, ValidationIssue } from "@/types/models";
 
 function shortenSshVersion(raw: string | null | undefined): string {
   if (!raw) return "—";
@@ -39,31 +40,6 @@ function shortenSshVersion(raw: string | null | undefined): string {
 function shortenPath(raw: string): string {
   const parts = raw.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || raw;
-}
-
-function isEndpointCommitted(
-  committedProfiles: Profile[],
-  profile: Profile,
-  ep: SshEndpoint,
-): boolean {
-  const cp = committedProfiles.find((p) => p.id === profile.id);
-  if (!cp || !cp.enabled || cp.routeStrategy !== profile.routeStrategy) return false;
-  const cep = cp.endpoints.find((e) => e.id === ep.id);
-  if (!cep) return false;
-  return (
-    cep.hostname === ep.hostname &&
-    cep.port === ep.port &&
-    cep.user === ep.user &&
-    cep.keyPath === ep.keyPath &&
-    cep.isDefaultHost === ep.isDefaultHost &&
-    cep.identitiesOnly === ep.identitiesOnly &&
-    cep.useKeychain === ep.useKeychain &&
-    cep.addKeysToAgent === ep.addKeysToAgent &&
-    (cep.proxyJump ?? "") === (ep.proxyJump ?? "") &&
-    (cep.proxyCommand ?? "") === (ep.proxyCommand ?? "") &&
-    cep.aliases.length === ep.aliases.length &&
-    cep.aliases.every((a, i) => a === ep.aliases[i])
-  );
 }
 
 interface AttentionItem {
@@ -392,8 +368,8 @@ export function DashboardPage({
             title={
               !hasEnabledCommitted
                 ? zh
-                  ? "暂无已启用的账号可测试"
-                  : "No enabled profiles to test"
+                  ? "暂无已生效且启用的账号可测试"
+                  : "No enabled applied profiles to test"
                 : undefined
             }
           >
@@ -724,7 +700,7 @@ export function DashboardPage({
                     )
                   : undefined;
                 const pubKeyText = keyMeta?.publicKeyText?.trim() || "";
-                const epCommitted = ep ? isEndpointCommitted(committed.profiles, p, ep) : false;
+                const epSynced = ep ? isEndpointSynced(committed.profiles, p, ep) : false;
                 const isCopiedPub = copiedPubRow === rowKey;
 
                 return (
@@ -906,13 +882,25 @@ export function DashboardPage({
                             const livePub = await api.readPublicKey(keyMeta.id);
                             if (!livePub) {
                               await refreshKeys();
-                              addToast(
-                                "warning",
-                                zh
-                                  ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
-                                  : `~/.ssh/${keyMeta.filename}.pub not found on disk — jumped to SSH Keys to restore`,
-                              );
-                              navigateToKey(keyMeta.id);
+                              const fresh = useAppStore
+                                .getState()
+                                .keys.find((item) => item.id === keyMeta.id);
+                              if (fresh?.hasPrivateKey) {
+                                addToast(
+                                  "warning",
+                                  zh
+                                    ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，已跳转到密钥页以便一键恢复`
+                                    : `~/.ssh/${keyMeta.filename}.pub not found on disk — jumped to SSH Keys to restore`,
+                                );
+                                navigateToKey(fresh.id);
+                              } else {
+                                addToast(
+                                  "warning",
+                                  zh
+                                    ? `未在磁盘找到 ~/.ssh/${keyMeta.filename}.pub，且私钥已不存在，已刷新密钥列表`
+                                    : `~/.ssh/${keyMeta.filename}.pub and its private key were not found on disk; key list refreshed`,
+                                );
+                              }
                               return;
                             }
                             const ok = await copyToClipboard(livePub);
@@ -947,13 +935,13 @@ export function DashboardPage({
                         <Button
                           variant="outline"
                           size="xs"
-                          disabled={busy || !targetHost || !p.enabled || !epCommitted}
+                          disabled={busy || !targetHost || !p.enabled || !epSynced}
                           title={
                             !p.enabled
                               ? zh
                                 ? "账号已停用，启用后可测试连接"
                                 : "Enable profile to test connection"
-                              : !epCommitted
+                              : !epSynced
                                 ? uncommittedTestTip
                                 : undefined
                           }

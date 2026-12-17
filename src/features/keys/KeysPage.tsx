@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -27,6 +28,8 @@ import { Badge, Button, Card, Input, Modal, SegmentedControl } from "@/component
 import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
+  buildSshCopyIdCmd,
+  buildSshDirectLoginCmd,
   cn,
   copyToClipboard,
   deduplicateKeyFilename,
@@ -70,6 +73,7 @@ export function KeysPage({
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const refreshKeys = useAppStore((s) => s.refreshKeys);
+  const setKeysFromCommand = useAppStore((s) => s.setKeysFromCommand);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
   const scanResult = useAppStore((s) => s.scanResult);
@@ -230,7 +234,35 @@ export function KeysPage({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fixingId, setFixingId] = useState<string | null>(null);
   const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!copiedCmdId) return;
+    const timer = window.setTimeout(() => {
+      setCopiedCmdId((curr) => (curr === copiedCmdId ? null : curr));
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [copiedCmdId]);
+
+  const handleCopyCommand = async (badgeId: string, cmd: string, appendIpHint = false) => {
+    const ok = await copyToClipboard(cmd);
+    if (ok) {
+      setCopiedCmdId(badgeId);
+      addToast(
+        "success",
+        appendIpHint
+          ? zh
+            ? `已复制：${cmd}（粘贴后补上服务器 IP 回车即可登录）`
+            : `Copied: ${cmd} (append server IP and press Enter to connect)`
+          : zh
+            ? `已复制：${cmd}`
+            : `Copied: ${cmd}`,
+      );
+    } else {
+      addToast("error", zh ? "复制失败，请手动复制" : "Copy failed");
+    }
+  };
   const [restoreModal, setRestoreModal] = useState<{
     key: SshKeyMeta;
     reason: "deleted_on_copy" | "passphrase";
@@ -246,6 +278,7 @@ export function KeysPage({
   const [importOpen, setImportOpen] = useState(false);
   const [importSourcePath, setImportSourcePath] = useState("");
   const [importFilename, setImportFilename] = useState("");
+  const [importFilenameTouched, setImportFilenameTouched] = useState(false);
   const [importPurpose, setImportPurpose] = useState<KeyPurpose>("git");
   const [importPurposeTouched, setImportPurposeTouched] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -318,7 +351,8 @@ export function KeysPage({
         comment: opts?.comment?.trim() || null,
         draftConfig: draft,
       });
-      useAppStore.setState({ keys: res.keys });
+      setKeysFromCommand(res.keys);
+      void loadBootstrap({ preserveDraft: true });
       if (fromModal) {
         setRestoreModal(null);
         setRestorePassphrase("");
@@ -396,8 +430,9 @@ export function KeysPage({
       const livePub = await api.readPublicKey(k.id);
       if (!livePub) {
         await refreshKeys();
-        if (k.hasPrivateKey) {
-          openRestoreModal(k, "deleted_on_copy", k.hasPassphrase === true);
+        const fresh = useAppStore.getState().keys.find((item) => item.id === k.id);
+        if (fresh?.hasPrivateKey) {
+          openRestoreModal(fresh, "deleted_on_copy", fresh.hasPassphrase === true);
         } else {
           addToast(
             "warning",
@@ -595,6 +630,7 @@ export function KeysPage({
   const openImportModal = () => {
     setImportSourcePath("");
     setImportFilename("");
+    setImportFilenameTouched(false);
     setImportPurpose(activeTab === "ssh_host" ? "ssh_host" : "git");
     setImportPurposeTouched(false);
     setImportError(null);
@@ -627,7 +663,9 @@ export function KeysPage({
       if (!picked) return;
       setImportSourcePath(picked);
       setImportError(null);
-      setImportFilename(suggestImportedFilename(picked));
+      if (!importFilenameTouched) {
+        setImportFilename(suggestImportedFilename(picked));
+      }
       if (!importPurposeTouched && /\.(pem|key)$/i.test(picked.trim())) {
         setImportPurpose("ssh_host");
       }
@@ -716,8 +754,8 @@ export function KeysPage({
         purpose: importPurpose,
         draftConfig: draft,
       });
+      setKeysFromCommand(res.keys);
       useAppStore.setState((s) => ({
-        keys: res.keys,
         committedConfig: {
           ...s.committedConfig,
           keyPurposes: {
@@ -733,9 +771,11 @@ export function KeysPage({
           },
         },
       }));
+      void loadBootstrap({ preserveDraft: true });
       setImportOpen(false);
       setImportSourcePath("");
       setImportFilename("");
+      setImportFilenameTouched(false);
       if (
         (activeTab === "git" && importPurpose === "ssh_host") ||
         (activeTab === "ssh_host" && importPurpose === "git") ||
@@ -785,8 +825,28 @@ export function KeysPage({
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await api.deleteKey(deleteTarget.id, confirmName.trim(), draft);
-      await refreshKeys();
+      const updatedKeys = await api.deleteKey(deleteTarget.id, confirmName.trim(), draft);
+      setKeysFromCommand(updatedKeys);
+      const deletedLower = deleteTarget.id.toLowerCase();
+      const prunePurposes = (map: Record<string, KeyPurpose> | undefined) => {
+        const next: Record<string, KeyPurpose> = {};
+        for (const [k, v] of Object.entries(map ?? {})) {
+          if (k.toLowerCase() !== deletedLower) {
+            next[k] = v;
+          }
+        }
+        return next;
+      };
+      useAppStore.setState((s) => ({
+        committedConfig: {
+          ...s.committedConfig,
+          keyPurposes: prunePurposes(s.committedConfig.keyPurposes),
+        },
+        draftConfig: {
+          ...s.draftConfig,
+          keyPurposes: prunePurposes(s.draftConfig.keyPurposes),
+        },
+      }));
       addToast(
         "success",
         zh
@@ -1010,9 +1070,46 @@ export function KeysPage({
             const firstLinkedHost = hasHostRefs
               ? (draft.sshHosts ?? []).find((h) => h.id === k.hostReferences[0].hostId) ?? null
               : null;
-            const sshCopyIdCmd = firstLinkedHost
-              ? `ssh-copy-id -i ~/.ssh/${k.filename}.pub${firstLinkedHost.port && firstLinkedHost.port !== 22 ? ` -p ${firstLinkedHost.port}` : ""} ${firstLinkedHost.user || "root"}@${firstLinkedHost.hostname}`
-              : `ssh-copy-id -i ~/.ssh/${k.filename}.pub root@<server-ip>`;
+            const committedLinkedHost = firstLinkedHost
+              ? (committed.sshHosts ?? []).find((h) => h.id === firstLinkedHost.id) ?? null
+              : null;
+            const linkedHostAliasSynced = Boolean(
+              firstLinkedHost &&
+                committedLinkedHost &&
+                firstLinkedHost.enabled &&
+                committedLinkedHost.enabled &&
+                committedLinkedHost.alias.trim() === firstLinkedHost.alias.trim() &&
+                committedLinkedHost.hostname.trim() === firstLinkedHost.hostname.trim() &&
+                committedLinkedHost.port === firstLinkedHost.port &&
+                committedLinkedHost.user.trim() === firstLinkedHost.user.trim() &&
+                committedLinkedHost.keyPath.trim() === firstLinkedHost.keyPath.trim(),
+            );
+            const firstSafeExternalAlias =
+              k.externalHostReferences.find(
+                (p) => p && !p.startsWith("-") && /^[A-Za-z0-9._-]+$/.test(p),
+              ) ?? null;
+            const keyDisplayPath = k.displayPath || `~/.ssh/${k.filename}`;
+            const directLoginCmd = buildSshDirectLoginCmd({
+              keyPath: keyDisplayPath,
+              user: firstLinkedHost?.user,
+              hostname: firstLinkedHost?.hostname,
+              port: firstLinkedHost?.port,
+              proxyJump: firstLinkedHost?.proxyJump,
+            });
+            const aliasLoginCmd =
+              firstLinkedHost && linkedHostAliasSynced
+                ? `ssh ${firstLinkedHost.alias}`
+                : !firstLinkedHost && firstSafeExternalAlias
+                  ? `ssh ${firstSafeExternalAlias}`
+                  : null;
+            const primaryLoginCmd = aliasLoginCmd ?? directLoginCmd;
+            const needsIpHint = !aliasLoginCmd && !firstLinkedHost?.hostname?.trim();
+            const sshCopyIdCmd = buildSshCopyIdCmd({
+              pubPath: `~/.ssh/${k.filename}.pub`,
+              user: firstLinkedHost?.user,
+              hostname: firstLinkedHost?.hostname,
+              port: firstLinkedHost?.port,
+            });
             return (
               <Card
                 key={k.id}
@@ -1208,6 +1305,31 @@ export function KeysPage({
                             >
                               <Copy className="h-3 w-3" />
                               {copyingId === k.id ? "..." : t.keys.copyPub}
+                            </Button>
+                          )}
+                          {isSshHostKey && k.hasPrivateKey && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              title={
+                                zh
+                                  ? `一键复制登录命令：${primaryLoginCmd}`
+                                  : `Copy SSH login command: ${primaryLoginCmd}`
+                              }
+                              onClick={() =>
+                                void handleCopyCommand(
+                                  `${k.id}:login-top`,
+                                  primaryLoginCmd,
+                                  needsIpHint,
+                                )
+                              }
+                            >
+                              {copiedCmdId === `${k.id}:login-top` ? (
+                                <Check className="h-3 w-3 text-emerald-500" />
+                              ) : (
+                                <Terminal className="h-3 w-3" />
+                              )}
+                              {zh ? "登录命令" : "SSH Cmd"}
                             </Button>
                           )}
                           {inManagedUse ? (
@@ -1467,19 +1589,22 @@ export function KeysPage({
                         <span className="text-[11px] text-muted-foreground">
                           {zh ? "用途分类：" : "Purpose:"}
                         </span>
-                        <SegmentedControl<"auto" | KeyPurpose>
-                          size="sm"
-                          value={k.declaredPurpose ?? "auto"}
-                          onChange={(v) => {
-                            if (isReadOnly || updatingPurposeId === k.id) return;
-                            void handlePurposeChange(k.id, v);
-                          }}
-                          options={[
-                            { value: "auto", label: zh ? "自动" : "Auto" },
-                            { value: "git", label: "Git" },
-                            { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host" },
-                          ]}
-                        />
+                        <span title={isReadOnly ? readOnlyTip : undefined}>
+                          <SegmentedControl<"auto" | KeyPurpose>
+                            size="sm"
+                            disabled={isReadOnly || updatingPurposeId === k.id}
+                            value={k.declaredPurpose ?? "auto"}
+                            onChange={(v) => {
+                              if (isReadOnly || updatingPurposeId === k.id) return;
+                              void handlePurposeChange(k.id, v);
+                            }}
+                            options={[
+                              { value: "auto", label: zh ? "自动" : "Auto" },
+                              { value: "git", label: "Git" },
+                              { value: "ssh_host", label: zh ? "SSH 主机" : "SSH Host" },
+                            ]}
+                          />
+                        </span>
                         <span className="text-[10.5px] text-muted-foreground/80">
                           {zh
                             ? "标记为「SSH 主机」后，新建 Git 账号档案时默认不会出现此密钥"
@@ -1518,30 +1643,89 @@ export function KeysPage({
                     </div>
 
                     {isSshHostKey ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-border/75 bg-card/70 px-3 py-2">
-                        <span className="text-[11px] text-muted-foreground">
-                          {zh
-                            ? "部署到服务器：将上方公钥粘进云厂商控制台（如 VPS 创建页），或写入目标机 ~/.ssh/authorized_keys"
-                            : "Deploy to server: paste the public key into your cloud provider panel or append it to ~/.ssh/authorized_keys"}
-                        </span>
-                        {k.publicKeyText && (
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={async () => {
-                              const ok = await copyToClipboard(sshCopyIdCmd);
-                              if (ok) {
-                                addToast(
-                                  "success",
-                                  zh ? `已复制：${sshCopyIdCmd}` : `Copied: ${sshCopyIdCmd}`,
-                                );
-                              }
-                            }}
-                          >
-                            <Terminal className="h-3 w-3" />
-                            {zh ? "复制 ssh-copy-id 命令" : "Copy ssh-copy-id"}
-                          </Button>
+                      <div className="divide-y divide-border/70 rounded-[7px] border border-border/75 bg-card/70">
+                        {k.hasPrivateKey && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="text-[11px] font-medium text-foreground/85">
+                                {zh
+                                  ? "快捷登录命令（可直接粘到任意终端使用）"
+                                  : "Quick SSH login command (works in any terminal)"}
+                              </div>
+                              <code className="block truncate font-mono text-[11px] text-muted-foreground select-all">
+                                {directLoginCmd}
+                              </code>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              {aliasLoginCmd && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  title={aliasLoginCmd}
+                                  onClick={() =>
+                                    void handleCopyCommand(`${k.id}:alias`, aliasLoginCmd)
+                                  }
+                                >
+                                  {copiedCmdId === `${k.id}:alias` ? (
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                  ) : (
+                                    <Terminal className="h-3 w-3" />
+                                  )}
+                                  {zh ? `复制 ${aliasLoginCmd}` : `Copy ${aliasLoginCmd}`}
+                                </Button>
+                              )}
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                title={directLoginCmd}
+                                onClick={() =>
+                                  void handleCopyCommand(
+                                    `${k.id}:direct`,
+                                    directLoginCmd,
+                                    !firstLinkedHost?.hostname?.trim(),
+                                  )
+                                }
+                              >
+                                {copiedCmdId === `${k.id}:direct` ? (
+                                  <Check className="h-3 w-3 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                {aliasLoginCmd
+                                  ? zh
+                                    ? "复制 -i 直连命令"
+                                    : "Copy -i Cmd"
+                                  : zh
+                                    ? "复制登录命令"
+                                    : "Copy Login Cmd"}
+                              </Button>
+                            </div>
+                          </div>
                         )}
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                          <span className="text-[11px] text-muted-foreground">
+                            {zh
+                              ? "部署到服务器：将上方公钥粘进云厂商控制台（如 VPS 创建页），或写入目标机 ~/.ssh/authorized_keys"
+                              : "Deploy to server: paste the public key into your cloud provider panel or append it to ~/.ssh/authorized_keys"}
+                          </span>
+                          {k.publicKeyText && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              title={sshCopyIdCmd}
+                              onClick={() =>
+                                void handleCopyCommand(`${k.id}:copyid`, sshCopyIdCmd)
+                              }
+                            >
+                              {copiedCmdId === `${k.id}:copyid` ? (
+                                <Check className="h-3 w-3 text-emerald-500" />
+                              ) : (
+                                <Terminal className="h-3 w-3" />
+                              )}
+                              {zh ? "复制 ssh-copy-id 命令" : "Copy ssh-copy-id"}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1716,8 +1900,11 @@ export function KeysPage({
                   const val = e.target.value;
                   setImportSourcePath(val);
                   if (importError) setImportError(null);
-                  if (!importFilename.trim() && val.trim()) {
-                    setImportFilename(suggestImportedFilename(val));
+                  if (!importFilenameTouched) {
+                    setImportFilename(val.trim() ? suggestImportedFilename(val) : "");
+                  }
+                  if (!importPurposeTouched && /\.(pem|key)$/i.test(val.trim())) {
+                    setImportPurpose("ssh_host");
                   }
                 }}
               />
@@ -1749,7 +1936,7 @@ export function KeysPage({
               {zh ? "保存到 ~/.ssh/ 的文件名" : "Filename in ~/.ssh/"}
             </label>
             <div className="flex items-center">
-              <span className="inline-flex h-8 shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
+              <span className="inline-flex h-[30px] shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
                 ~/.ssh/
               </span>
               <Input
@@ -1759,6 +1946,7 @@ export function KeysPage({
                 placeholder="id_ed25519_server"
                 onChange={(e) => {
                   setImportFilename(e.target.value);
+                  setImportFilenameTouched(true);
                   if (importError) setImportError(null);
                 }}
                 onKeyDown={(e) => {
@@ -1987,7 +2175,7 @@ export function KeysPage({
                 {zh ? "新文件名" : "New filename"}
               </label>
               <div className="flex items-center">
-                <span className="inline-flex h-8 shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
+                <span className="inline-flex h-[30px] shrink-0 items-center rounded-l-[7px] border border-r-0 border-input bg-muted/60 px-2.5 font-mono text-[11.5px] text-muted-foreground">
                   ~/.ssh/
                 </span>
                 <Input

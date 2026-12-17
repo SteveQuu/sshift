@@ -47,6 +47,22 @@ pub fn detect_system_locale() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        let mut buf = [0u16; 85];
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 && (len as usize) <= buf.len() {
+            let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            let trimmed = locale.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
     "en-US".to_string()
 }
 

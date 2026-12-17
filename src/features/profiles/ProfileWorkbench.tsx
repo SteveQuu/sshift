@@ -27,9 +27,11 @@ import { Badge, Button, Card, Input, Select, Switch } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
+  buildSshCommandPreview,
   cn,
   copyToClipboard,
   formatRelativeTime,
+  isEndpointSynced,
   parseBackendError,
   pickDirectory,
   uid,
@@ -61,7 +63,7 @@ function getProfileMonogram(profile: Profile): string {
 }
 
 function normalizeGitdirPath(raw: string, homeDir?: string): string {
-  let p = raw.trim().replace(/\\/g, "/");
+  let p = raw.trim().replace(/^"+|"+$/g, "").replace(/\\/g, "/");
   if (!p) return "";
   if (homeDir) {
     const normHome = homeDir.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -69,48 +71,93 @@ function normalizeGitdirPath(raw: string, homeDir?: string): string {
       p = `~${p.slice(normHome.length)}`;
     }
   }
-  if (!p.endsWith("/")) p += "/";
+  if (!p.endsWith("/") && !p.endsWith("*")) p += "/";
   return p;
 }
 
-function buildSshConfigPreview(profile: Profile, ep: SshEndpoint): string {
-  const tokens: string[] = [];
-  if (ep.isDefaultHost && ep.hostname.trim()) tokens.push(ep.hostname.trim());
+function toRustGitdirNorm(raw: string): string {
+  const s = raw.trim().replace(/^"+|"+$/g, "").replace(/\\/g, "/");
+  if (!s) return "";
+  return s.endsWith("/") || s.endsWith("*") ? s : `${s}/`;
+}
+
+function quoteSshPath(path: string): string {
+  const trimmed = path.trim().replace(/^"+|"+$/g, "");
+  if (/[\s"]/.test(trimmed)) {
+    return `"${trimmed.replace(/"/g, '\\"')}"`;
+  }
+  return trimmed;
+}
+
+function isSshCommandOnlyEndpoint(profile: Profile, ep: SshEndpoint): boolean {
+  const hasAlias = ep.aliases.some((a) => a.trim().length > 0);
+  return profile.routeStrategy === "ssh_command" && !ep.isDefaultHost && !hasAlias;
+}
+
+function buildSshConfigPreview(profile: Profile, ep: SshEndpoint, os?: string): string {
+  if (!profile.enabled) {
+    return "# Profile is disabled (not written to ~/.ssh/config)";
+  }
+  const hn = ep.hostname.trim();
+  const hostTokens: string[] = [];
+  const seen = new Set<string>();
+  if (ep.isDefaultHost && hn) {
+    seen.add(hn.toLowerCase());
+    hostTokens.push(hn);
+  }
+  const cleanAliases: string[] = [];
   for (const a of ep.aliases) {
     const t = a.trim();
-    if (t && !tokens.includes(t)) tokens.push(t);
+    if (t && !seen.has(t.toLowerCase())) {
+      seen.add(t.toLowerCase());
+      hostTokens.push(t);
+      cleanAliases.push(t);
+    }
   }
-  if (tokens.length === 0 && ep.hostname.trim()) {
-    tokens.push(ep.hostname.trim());
+  if (profile.routeStrategy === "ssh_command" && !ep.isDefaultHost && cleanAliases.length === 0) {
+    const cmd = buildSshCommandPreview(ep.keyPath, ep.port);
+    if (!cmd) {
+      return `# Routed via ~/.gitconfig.d/${profile.id} core.sshCommand (not written to ~/.ssh/config)\n# Select an SSH private key to emit core.sshCommand`;
+    }
+    const escaped = cmd.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return [
+      `# Routed via ~/.gitconfig.d/${profile.id} (not written to ~/.ssh/config)`,
+      "[core]",
+      `    sshCommand = "${escaped}"`,
+    ].join("\n");
+  }
+  if (hostTokens.length === 0) {
+    if (!hn) {
+      return "# HostName is required to generate an ~/.ssh/config Host block";
+    }
+    hostTokens.push(hn);
   }
   const lines = [
-    `Host ${tokens.join(" ")}`,
-    `    HostName ${ep.hostname || "—"}`,
-    `    User ${ep.user || "git"}`,
+    `Host ${hostTokens.join(" ")}`,
+    `    HostName ${hn || "—"}`,
+    `    User ${ep.user.trim() || "git"}`,
   ];
   if (ep.port && ep.port !== 22) {
     lines.push(`    Port ${ep.port}`);
   }
-  if (ep.keyPath || ep.keyId) {
-    lines.push(`    IdentityFile ${ep.keyPath || `~/.ssh/${ep.keyId}`}`);
+  if (ep.keyPath.trim()) {
+    lines.push(`    IdentityFile ${quoteSshPath(ep.keyPath)}`);
   }
   if (ep.identitiesOnly) {
     lines.push("    IdentitiesOnly yes");
   }
-  if (ep.useKeychain) {
-    lines.push("    UseKeychain yes");
-  }
   if (ep.addKeysToAgent) {
     lines.push("    AddKeysToAgent yes");
+  }
+  if (os === "macos" && ep.useKeychain) {
+    lines.push("    IgnoreUnknown UseKeychain");
+    lines.push("    UseKeychain yes");
   }
   if (ep.proxyJump?.trim()) {
     lines.push(`    ProxyJump ${ep.proxyJump.trim()}`);
   }
   if (ep.proxyCommand?.trim()) {
     lines.push(`    ProxyCommand ${ep.proxyCommand.trim()}`);
-  }
-  if (profile.routeStrategy === "ssh_command" && !ep.isDefaultHost && ep.aliases.length === 0) {
-    lines.unshift("# Routed via core.sshCommand (no Host alias required)");
   }
   return lines.join("\n");
 }
@@ -160,7 +207,6 @@ export function ProfileWorkbench({
   availablePlatforms,
   hasActiveFilter,
   onResetFilters,
-  isEndpointCommitted,
   findPubKeyForProfile,
   mutateDisabled,
   mutateTip,
@@ -184,7 +230,6 @@ export function ProfileWorkbench({
   availablePlatforms: PlatformKind[];
   hasActiveFilter: boolean;
   onResetFilters: () => void;
-  isEndpointCommitted: (committedProfiles: Profile[], profile: Profile, ep: SshEndpoint) => boolean;
   findPubKeyForProfile: (profile: Profile) => SshKeyMeta | undefined;
   mutateDisabled: boolean;
   mutateTip?: string;
@@ -208,6 +253,7 @@ export function ProfileWorkbench({
   const applying = useAppStore((s) => s.applying);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
+  const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
   const inspectEndpointTest = useAppStore((s) => s.inspectEndpointTest);
@@ -240,17 +286,33 @@ export function ProfileWorkbench({
 
   const handleQuickAddDirectory = async (profile: Profile) => {
     if (mutateDisabled) return;
-    const picked = await pickDirectory(
-      zh ? `为「${profile.name}」选择自动匹配目录` : `Pick directory for ${profile.name}`,
-    );
+    let picked: string | null = null;
+    try {
+      picked = await pickDirectory(
+        zh ? `为「${profile.name}」选择自动匹配目录` : `Pick directory for ${profile.name}`,
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+      return;
+    }
     if (!picked) return;
-    const normalized = normalizeGitdirPath(picked, health?.homeDir);
+    const liveState = useAppStore.getState();
+    const homeDir = liveState.health?.homeDir;
+    const normalized = normalizeGitdirPath(picked, homeDir);
     if (!normalized) return;
 
+    const next = structuredClone(liveState.draftConfig);
+    const target = next.profiles.find((p) => p.id === profile.id);
+    if (!target) return;
+
     const existingDirs = new Set(
-      profile.scopes
+      target.scopes
         .filter((sc) => sc.kind === "gitdir")
-        .flatMap((sc) => sc.values.map((v) => v.trim().toLowerCase())),
+        .flatMap((sc) =>
+          sc.values
+            .map((v) => normalizeGitdirPath(v, homeDir).toLowerCase())
+            .filter(Boolean),
+        ),
     );
     if (existingDirs.has(normalized.toLowerCase())) {
       addToast(
@@ -260,21 +322,17 @@ export function ProfileWorkbench({
       return;
     }
 
-    const next = structuredClone(draft);
-    const target = next.profiles.find((p) => p.id === profile.id);
-    if (!target) return;
-
     const existingGitdirScope = target.scopes.find((sc) => sc.kind === "gitdir" && sc.enabled);
     if (existingGitdirScope) {
       existingGitdirScope.values.push(normalized);
     } else {
       const newScope: MatchScope = {
         id: uid("scope"),
-        endpointId: target.endpoints[0]?.id ?? null,
+        endpointId: null,
         kind: "gitdir",
         values: [normalized],
-        protocols: ["ssh", "scp", "https"],
-        caseInsensitiveVariants: true,
+        protocols: [],
+        caseInsensitiveVariants: false,
         autoRewriteUrl: false,
         enabled: true,
       };
@@ -284,14 +342,14 @@ export function ProfileWorkbench({
     await commitOrStage({
       nextConfig: next,
       reason: zh
-        ? `为「${profile.name}」添加自动匹配目录 ${normalized}`
-        : `Add auto-match directory ${normalized} to ${profile.name}`,
+        ? `为「${target.name}」添加自动匹配目录 ${normalized}`
+        : `Add auto-match directory ${normalized} to ${target.name}`,
     });
   };
 
   const handleRemoveDirectory = async (profile: Profile, scopeId: string, dirValue: string) => {
     if (mutateDisabled) return;
-    const next = structuredClone(draft);
+    const next = structuredClone(useAppStore.getState().draftConfig);
     const target = next.profiles.find((p) => p.id === profile.id);
     if (!target) return;
 
@@ -308,8 +366,24 @@ export function ProfileWorkbench({
     await commitOrStage({
       nextConfig: next,
       reason: zh
-        ? `从「${profile.name}」移除匹配目录 ${dirValue}`
-        : `Remove matched directory ${dirValue} from ${profile.name}`,
+        ? `从「${target.name}」移除匹配目录 ${dirValue}`
+        : `Remove matched directory ${dirValue} from ${target.name}`,
+    });
+  };
+
+  const handleRemoveCustomGitdirRule = async (
+    profile: Profile,
+    ruleId: string,
+    pattern: string,
+  ) => {
+    if (mutateDisabled) return;
+    const next = structuredClone(useAppStore.getState().draftConfig);
+    next.customRules = next.customRules.filter((r) => r.id !== ruleId);
+    await commitOrStage({
+      nextConfig: next,
+      reason: zh
+        ? `从「${profile.name}」移除自定义目录规则 ${pattern}`
+        : `Remove custom directory rule ${pattern} from ${profile.name}`,
     });
   };
 
@@ -349,9 +423,9 @@ export function ProfileWorkbench({
     const debugEndpointTarget =
       failedEndpointTest ?? (primaryEp ? { ep: primaryEp, target: primaryTarget } : null);
     const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
-    const allEndpointsCommitted =
+    const allEndpointsSynced =
       p.endpoints.length > 0 &&
-      p.endpoints.every((e) => isEndpointCommitted(committed.profiles, p, e));
+      p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
     const isFallback =
       draft.protectionMode === "default_fallback" && draft.defaultProfileId === p.id;
     const pRules: GitIncludeRule[] = compiledRules.filter((r) => r.profileId === p.id);
@@ -362,7 +436,7 @@ export function ProfileWorkbench({
     const pubKeyMeta = findPubKeyForProfile(p);
     const repoCount = scanResult?.profileRepoCounts[p.id] ?? 0;
 
-    // Collect unique keys referenced by this profile's endpoints
+    // Collect unique keys explicitly configured on this profile's endpoints
     const profileKeys: Array<{
       id: string;
       keyPath: string;
@@ -370,46 +444,63 @@ export function ProfileWorkbench({
       endpoints: SshEndpoint[];
     }> = [];
     for (const ep of p.endpoints) {
+      if (!ep.keyId.trim() && !ep.keyPath.trim()) continue;
       const meta = resolveKeyMeta(ep);
-      const idKey = meta?.id || ep.keyId || ep.keyPath || "default";
+      const idKey = meta?.id || ep.keyId.trim() || ep.keyPath.trim();
       const existing = profileKeys.find((item) => item.id === idKey);
       if (existing) {
         existing.endpoints.push(ep);
       } else {
         profileKeys.push({
           id: idKey,
-          keyPath: meta?.displayPath || ep.keyPath || ep.keyId || "",
+          keyPath: meta?.displayPath || ep.keyPath.trim() || ep.keyId.trim(),
           meta,
           endpoints: [ep],
         });
       }
     }
 
-    // Collect gitdir entries & remote rules cleanly
+    // Collect gitdir entries (scope + custom rules) & remote rules cleanly
+    const disabledRuleSet = new Set(draft.disabledRuleConditions);
     const gitdirItems = p.scopes
       .filter((sc) => sc.kind === "gitdir")
       .flatMap((sc) =>
         sc.values
           .map((v) => v.trim())
           .filter(Boolean)
-          .map((value) => ({
-            scopeId: sc.id,
-            value,
-            enabled: p.enabled && sc.enabled,
-          })),
+          .map((value) => {
+            const norm = toRustGitdirNorm(value);
+            const cond = `gitdir/i:${norm}`;
+            const sortKey = `${p.id}::${cond}`;
+            const enabled =
+              p.enabled &&
+              sc.enabled &&
+              !disabledRuleSet.has(cond) &&
+              !disabledRuleSet.has(sortKey);
+            return {
+              scopeId: sc.id,
+              value,
+              enabled,
+            };
+          }),
       );
+    const customGitdirRules = pRules.filter((r) => r.kind === "gitdir" && !r.scopeId);
     const remoteRules = pRules.filter((r) => r.kind === "remote_url");
-    const matchingRowCount = gitdirItems.length + remoteRules.length;
+    const totalGitdirCount = gitdirItems.length + customGitdirRules.length;
+    const matchingRowCount = totalGitdirCount + remoteRules.length;
 
     // 4 Diagnostic checks for Tab 4
     const keyPermBad = profileKeys.find((item) => item.meta?.hasPrivateKey && !item.meta.permissionOk);
+    const keyMissingOrPubOnly = profileKeys.find((item) => !item.meta || !item.meta.hasPrivateKey);
     const keyPermOk =
       profileKeys.length > 0 &&
-      profileKeys.every((item) => !item.meta || !item.meta.hasPrivateKey || item.meta.permissionOk);
+      profileKeys.every((item) => Boolean(item.meta?.hasPrivateKey && item.meta.permissionOk));
+    const okKeyMeta = profileKeys[0]?.meta ?? primaryKeyMeta;
     const anyAgentLoaded = profileKeys.some((item) => item.meta?.inSshAgent);
-    const configClean = p.enabled && allEndpointsCommitted && pIssues.length === 0;
+    const configClean = p.enabled && allEndpointsSynced && pIssues.length === 0;
     const hasDiagnosticAlert =
       Boolean(keyPermBad) ||
+      Boolean(keyMissingOrPubOnly) ||
       pIssues.some((i) => i.severity === "error") ||
       Boolean(failedEndpointTest);
 
@@ -433,7 +524,7 @@ export function ProfileWorkbench({
       },
       {
         id: "matching",
-        label: zh ? "目录自动匹配" : "Auto-Matching",
+        label: zh ? "自动匹配规则" : "Auto-Matching",
         icon: FolderGit2,
         badge: matchingRowCount > 0 ? String(matchingRowCount) : undefined,
       },
@@ -464,7 +555,7 @@ export function ProfileWorkbench({
                   </h2>
                   {!p.enabled ? (
                     <Badge variant="outline">{zh ? "已停用" : "Disabled"}</Badge>
-                  ) : !allEndpointsCommitted && p.endpoints.length > 0 ? (
+                  ) : !allEndpointsSynced && p.endpoints.length > 0 ? (
                     <Badge variant="warning">{zh ? "待应用" : "Pending"}</Badge>
                   ) : spotlightEndpointTest?.res ? (
                     <button
@@ -636,7 +727,7 @@ export function ProfileWorkbench({
                 anyTesting ||
                 !p.enabled ||
                 p.endpoints.length === 0 ||
-                !allEndpointsCommitted
+                !allEndpointsSynced
               }
               title={
                 !p.enabled
@@ -647,7 +738,7 @@ export function ProfileWorkbench({
                     ? zh
                       ? "尚未配置 SSH 连接"
                       : "No SSH endpoint configured"
-                    : !allEndpointsCommitted
+                    : !allEndpointsSynced
                       ? uncommittedTestTip
                       : undefined
               }
@@ -942,27 +1033,31 @@ export function ProfileWorkbench({
               </Card>
             ) : (
               p.endpoints.map((ep) => {
-                const epCommitted = isEndpointCommitted(committed.profiles, p, ep);
+                const epSynced = isEndpointSynced(committed.profiles, p, ep);
                 const epTest = lastTests[ep.id];
                 const epBusy = Boolean(testingEndpoints[ep.id]);
                 const epTarget = ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname;
                 const cleanAliases = ep.aliases
                   .map((a) => a.trim())
                   .filter((a) => a && a.toLowerCase() !== ep.hostname.trim().toLowerCase());
+                const sshCmdOnly = p.enabled && isSshCommandOnlyEndpoint(p, ep);
 
                 return (
                   <Card key={ep.id} className="overflow-hidden">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 bg-muted/25 px-4 py-2.5">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
                         <PlatformBadge platform={ep.platform} />
-                        <span className="font-mono text-[13px] font-semibold text-foreground whitespace-nowrap">
+                        <span
+                          className="font-mono text-[13px] font-semibold text-foreground min-w-0 truncate"
+                          title={`${ep.hostname}${ep.port !== 22 ? `:${ep.port}` : ""}`}
+                        >
                           {ep.hostname}
                           {ep.port !== 22 ? `:${ep.port}` : ""}
                         </span>
                         {ep.isDefaultHost && (
                           <Badge variant="info">{t.profiles.defaultHostBadge}</Badge>
                         )}
-                        {!epCommitted && (
+                        {!epSynced && (
                           <Badge variant="warning">{zh ? "待应用" : "Pending"}</Badge>
                         )}
                         {epTest && (
@@ -983,8 +1078,16 @@ export function ProfileWorkbench({
                       <Button
                         variant="outline"
                         size="xs"
-                        disabled={epBusy || !p.enabled || !epCommitted || !epTarget}
-                        title={!epCommitted ? uncommittedTestTip : undefined}
+                        disabled={epBusy || !p.enabled || !epSynced || !epTarget}
+                        title={
+                          !p.enabled
+                            ? zh
+                              ? "账号已停用，启用后可测试连接"
+                              : "Enable profile to test connection"
+                            : !epSynced
+                              ? uncommittedTestTip
+                              : undefined
+                        }
                         onClick={() => void testEndpoint(p.id, ep.id, epTarget)}
                       >
                         <Play className="h-3 w-3" />
@@ -1040,7 +1143,7 @@ export function ProfileWorkbench({
                           label={zh ? "防串号与 Agent 选项" : "Isolation & Agent"}
                           value={`IdentitiesOnly: ${ep.identitiesOnly ? "yes" : "no"}`}
                           sub={[
-                            ep.useKeychain ? "UseKeychain: yes" : null,
+                            health?.os === "macos" && ep.useKeychain ? "UseKeychain: yes" : null,
                             ep.addKeysToAgent ? "AddKeysToAgent: yes" : null,
                           ]
                             .filter(Boolean)
@@ -1065,10 +1168,18 @@ export function ProfileWorkbench({
                     <div className="border-t border-border/75 bg-muted/20 px-4 py-3 space-y-1.5">
                       <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
                         <FileCode2 className="h-3 w-3" />
-                        <span>{zh ? "~/.ssh/config 生成片段" : "~/.ssh/config Snippet"}</span>
+                        <span>
+                          {sshCmdOnly
+                            ? zh
+                              ? `~/.gitconfig.d/${p.id} 路由片段`
+                              : `~/.gitconfig.d/${p.id} Snippet`
+                            : zh
+                              ? "~/.ssh/config 生成片段"
+                              : "~/.ssh/config Snippet"}
+                        </span>
                       </div>
                       <pre className="overflow-x-auto rounded-[7px] border border-border/70 bg-card px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90 select-all">
-                        {buildSshConfigPreview(p, ep)}
+                        {buildSshConfigPreview(p, ep, health?.os)}
                       </pre>
                     </div>
                   </Card>
@@ -1084,13 +1195,13 @@ export function ProfileWorkbench({
               <div>
                 <h3 className="text-[13.5px] font-semibold text-foreground">
                   {zh
-                    ? "按本地项目目录自动匹配账号 (Git includeIf)"
-                    : "Auto-Match by Local Directory (Git includeIf)"}
+                    ? "仓库自动匹配规则 (Git includeIf)"
+                    : "Auto-Match Rules (Git includeIf)"}
                 </h3>
                 <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                   {zh
-                    ? `当你在以下目录执行 git commit / git push 时，自动应用 ${p.gitUserName} 与对应 SSH 密钥`
-                    : `Automatically applies ${p.gitUserName} and its SSH key inside the directories below`}
+                    ? `当仓库命中以下本地目录或远程 URL 规则时，自动应用 ${p.gitUserName} 与对应 SSH 密钥`
+                    : `Automatically applies ${p.gitUserName} and its SSH key when matching local directories or remote URLs`}
                 </p>
               </div>
               <Button
@@ -1105,14 +1216,21 @@ export function ProfileWorkbench({
               </Button>
             </div>
 
-            {gitdirItems.length === 0 && remoteRules.length === 0 ? (
+            {totalGitdirCount === 0 && remoteRules.length === 0 ? (
               <div className="rounded-[9px] border border-dashed border-border px-4 py-6 text-center text-[12px] text-muted-foreground">
                 {zh
                   ? "暂未配置目录或远程仓库匹配规则；点击右上角「添加本地目录」，即可让该文件夹下的所有仓库自动使用此账号。"
                   : "No directory or remote URL rules configured yet. Click Add Directory to bind a local workspace folder."}
               </div>
-            ) : gitdirItems.length > 0 ? (
+            ) : totalGitdirCount > 0 ? (
               <div className="space-y-2">
+                {remoteRules.length > 0 && (
+                  <div className="text-[11.5px] font-medium text-muted-foreground">
+                    {zh
+                      ? `本地目录自动匹配规则（${totalGitdirCount} 条 · gitdir/i:）`
+                      : `Local Directory Rules (${totalGitdirCount} · gitdir/i:)`}
+                  </div>
+                )}
                 {gitdirItems.map((item) => (
                   <div
                     key={`${item.scopeId}-${item.value}`}
@@ -1156,6 +1274,54 @@ export function ProfileWorkbench({
                     </div>
                   </div>
                 ))}
+                {customGitdirRules.map((rule) => (
+                  <div
+                    key={`custom-${rule.id}`}
+                    className="group flex items-center justify-between gap-3 rounded-[9px] border border-border/80 bg-muted/20 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <FolderGit2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[12.5px] font-medium text-foreground break-words">
+                            {rule.pattern}
+                          </span>
+                          <Badge variant="outline">{t.rules.customTag}</Badge>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-muted-foreground truncate">
+                          {zh
+                            ? `自定义目录规则 · 自动应用 ${p.gitUserName}${primaryKeyMeta ? ` 与 ${primaryKeyMeta.filename}` : ""}`
+                            : `Custom directory rule · Auto-applies ${p.gitUserName}${primaryKeyMeta ? ` & ${primaryKeyMeta.filename}` : ""}`}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Badge variant={rule.enabled && p.enabled ? "success" : "outline"}>
+                        {rule.enabled && p.enabled
+                          ? zh
+                            ? "已生效"
+                            : "Active"
+                          : zh
+                            ? "已停用"
+                            : "Inactive"}
+                      </Badge>
+                      {!mutateDisabled && (
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="text-muted-foreground/60 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-red-500 transition-opacity"
+                          title={zh ? "移除此自定义目录规则" : "Remove custom directory rule"}
+                          aria-label={zh ? "移除此自定义目录规则" : "Remove custom directory rule"}
+                          onClick={() =>
+                            void handleRemoveCustomGitdirRule(p, rule.id, rule.pattern)
+                          }
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : null}
 
@@ -1163,7 +1329,7 @@ export function ProfileWorkbench({
               <div
                 className={cn(
                   "space-y-2",
-                  gitdirItems.length > 0 && "pt-2 border-t border-border/70",
+                  totalGitdirCount > 0 && "pt-2 border-t border-border/70",
                 )}
               >
                 <div className="text-[11.5px] font-medium text-muted-foreground">
@@ -1189,8 +1355,8 @@ export function ProfileWorkbench({
                             ? "已生效"
                             : "Active"
                           : zh
-                            ? "未启用"
-                            : "Disabled"}
+                            ? "已停用"
+                            : "Inactive"}
                       </Badge>
                     </div>
                   ))}
@@ -1241,8 +1407,16 @@ export function ProfileWorkbench({
                   <Button
                     variant="outline"
                     size="xs"
-                    disabled={anyTesting || !p.enabled || !allEndpointsCommitted}
-                    title={!allEndpointsCommitted ? uncommittedTestTip : undefined}
+                    disabled={anyTesting || !p.enabled || !allEndpointsSynced}
+                    title={
+                      !p.enabled
+                        ? zh
+                          ? "账号已停用，启用后可测试连接"
+                          : "Enable profile to test connection"
+                        : !allEndpointsSynced
+                          ? uncommittedTestTip
+                          : undefined
+                    }
                     onClick={() =>
                       void testEndpoint(
                         p.id,
@@ -1262,9 +1436,21 @@ export function ProfileWorkbench({
                     anyTesting ||
                     !p.enabled ||
                     p.endpoints.length === 0 ||
-                    !allEndpointsCommitted
+                    !allEndpointsSynced
                   }
-                  title={!allEndpointsCommitted ? uncommittedTestTip : undefined}
+                  title={
+                    !p.enabled
+                      ? zh
+                        ? "账号已停用，启用后可测试连接"
+                        : "Enable profile to test connection"
+                      : p.endpoints.length === 0
+                        ? zh
+                          ? "尚未配置 SSH 连接"
+                          : "No SSH endpoint configured"
+                        : !allEndpointsSynced
+                          ? uncommittedTestTip
+                          : undefined
+                  }
                   onClick={() => onRunProfileTest(p)}
                 >
                   <Play className="h-3 w-3" />
@@ -1286,6 +1472,8 @@ export function ProfileWorkbench({
                 <div className="flex items-start gap-2.5 min-w-0">
                   {keyPermBad ? (
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-500" />
+                  ) : keyMissingOrPubOnly ? (
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                   ) : (
                     <CheckCircle2
                       className={cn(
@@ -1300,16 +1488,32 @@ export function ProfileWorkbench({
                     </div>
                     <div className="mt-0.5 text-[11.5px] text-muted-foreground break-words">
                       {keyPermBad?.meta
-                        ? zh
-                          ? `${keyPermBad.meta.filename} 权限过宽（${keyPermBad.meta.permissionMode}），需修复为 0600`
-                          : `${keyPermBad.meta.filename} is too open (${keyPermBad.meta.permissionMode}), expected 0600`
-                        : primaryKeyMeta
+                        ? health?.os === "windows"
                           ? zh
-                            ? `chmod ${primaryKeyMeta.permissionMode} / 仅当前用户可读写`
-                            : `Mode ${primaryKeyMeta.permissionMode} / owner-only`
+                            ? `${keyPermBad.meta.filename} ACL 权限过宽（${keyPermBad.meta.permissionMode}），建议修复为仅当前用户可读写`
+                            : `${keyPermBad.meta.filename} ACL is too open (${keyPermBad.meta.permissionMode}); restrict to owner`
                           : zh
-                            ? "尚未绑定本地私钥文件"
-                            : "No local private key linked"}
+                            ? `${keyPermBad.meta.filename} 权限过宽（${keyPermBad.meta.permissionMode}），需修复为 0600`
+                            : `${keyPermBad.meta.filename} is too open (${keyPermBad.meta.permissionMode}), expected 0600`
+                        : keyMissingOrPubOnly
+                          ? keyMissingOrPubOnly.meta
+                            ? zh
+                              ? `${keyMissingOrPubOnly.meta.filename} 仅存在 .pub 公钥，缺少本地私钥文件`
+                              : `${keyMissingOrPubOnly.meta.filename} is public-key only (private key missing)`
+                            : zh
+                              ? `未在本地找到私钥文件：${keyMissingOrPubOnly.keyPath}`
+                              : `Private key file not found: ${keyMissingOrPubOnly.keyPath}`
+                          : keyPermOk && okKeyMeta
+                            ? health?.os === "windows"
+                              ? zh
+                                ? `ACL 权限安全（${okKeyMeta.permissionMode}）`
+                                : `ACL permissions secure (${okKeyMeta.permissionMode})`
+                              : zh
+                                ? `chmod ${okKeyMeta.permissionMode} / 仅当前用户可读写`
+                                : `Mode ${okKeyMeta.permissionMode} / owner-only`
+                            : zh
+                              ? "尚未绑定本地私钥文件"
+                              : "No local private key linked"}
                     </div>
                   </div>
                 </div>
@@ -1323,6 +1527,8 @@ export function ProfileWorkbench({
                     >
                       {fixingKeyId === keyPermBad.meta.id ? "..." : zh ? "修复" : "Fix"}
                     </Button>
+                  ) : keyMissingOrPubOnly ? (
+                    <Badge variant="warning">{zh ? "缺失" : "Missing"}</Badge>
                   ) : (
                     <Badge variant={keyPermOk ? "success" : "outline"}>
                       {keyPermOk ? (zh ? "通过" : "Pass") : zh ? "未绑定" : "None"}
@@ -1371,6 +1577,8 @@ export function ProfileWorkbench({
                 <div className="flex items-start gap-2.5 min-w-0">
                   {configClean ? (
                     <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : !p.enabled && allEndpointsSynced && pIssues.length === 0 ? (
+                    <Activity className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                   ) : (
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                   )}
@@ -1380,14 +1588,18 @@ export function ProfileWorkbench({
                     </div>
                     <div className="mt-0.5 text-[11.5px] text-muted-foreground break-words">
                       {!p.enabled
-                        ? zh
-                          ? "账号当前处于停用状态，未写入激活规则"
-                          : "Profile is currently disabled"
+                        ? allEndpointsSynced
+                          ? zh
+                            ? "账号当前处于停用状态，未写入激活规则"
+                            : "Profile is currently disabled"
+                          : zh
+                            ? "账号停用变更尚未落盘，请先应用草稿"
+                            : "Disabled state is staged in draft; apply changes to sync"
                         : pIssues.length > 0
                           ? zh
                             ? pIssues[0].messageZh
                             : pIssues[0].messageEn
-                          : !allEndpointsCommitted
+                          : !allEndpointsSynced
                             ? zh
                               ? "有草稿变更尚未写入 ~/.ssh/config，请先应用变更"
                               : "Pending draft changes have not been written to ~/.ssh/config yet"
@@ -1403,7 +1615,9 @@ export function ProfileWorkbench({
                       ? "success"
                       : pIssues.some((i) => i.severity === "error")
                         ? "destructive"
-                        : "warning"
+                        : pIssues.length > 0 || !allEndpointsSynced
+                          ? "warning"
+                          : "outline"
                   }
                   className="shrink-0"
                 >
@@ -1415,14 +1629,20 @@ export function ProfileWorkbench({
                       ? zh
                         ? "冲突"
                         : "Conflict"
-                      : zh
-                        ? "待应用"
-                        : "Pending"}
+                      : !allEndpointsSynced
+                        ? zh
+                          ? "待应用"
+                          : "Pending"
+                        : zh
+                          ? "已停用"
+                          : "Disabled"}
                 </Badge>
               </div>
 
               {/* 4. Remote Git SSH Public Key Auth */}
               <div
+                role={spotlightEndpointTest?.res ? "button" : undefined}
+                tabIndex={spotlightEndpointTest?.res ? 0 : undefined}
                 onClick={() => {
                   if (spotlightEndpointTest?.res) {
                     inspectEndpointTest(
@@ -1432,9 +1652,21 @@ export function ProfileWorkbench({
                     );
                   }
                 }}
+                onKeyDown={(ev) => {
+                  if (!spotlightEndpointTest?.res) return;
+                  if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    inspectEndpointTest(
+                      p.id,
+                      spotlightEndpointTest.ep.id,
+                      spotlightEndpointTest.target,
+                    );
+                  }
+                }}
                 className={cn(
                   "flex items-start justify-between gap-3 rounded-[10px] border border-border/85 bg-muted/20 p-3.5 transition-colors",
-                  spotlightEndpointTest?.res && "hover:border-foreground/30 cursor-pointer",
+                  spotlightEndpointTest?.res &&
+                    "hover:border-foreground/30 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 )}
                 title={
                   spotlightEndpointTest?.res
@@ -1516,9 +1748,13 @@ export function ProfileWorkbench({
       <aside
         className={cn(
           "sticky top-0 flex w-[258px] xl:w-[276px] shrink-0 flex-col space-y-2.5",
-          terminalOpen && !terminalCollapsed
-            ? "max-h-[calc(100vh-385px)]"
-            : "max-h-[calc(100vh-195px)]",
+          !terminalOpen
+            ? "max-h-[calc(100vh-195px)]"
+            : terminalCollapsed
+              ? "max-h-[calc(100vh-232px)]"
+              : terminalExpandedHeight
+                ? "max-h-[max(160px,calc(100vh-265px-min(320px,40vh)))]"
+                : "max-h-[calc(100vh-385px)]",
         )}
       >
         <div className="flex items-center justify-between px-0.5">

@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::core::generator::PathContext;
-use crate::error::{AppError, AppResult};
+#[cfg(unix)]
+use crate::error::AppError;
+use crate::error::AppResult;
 use crate::infra::perm_fixer::{fix_ssh_dir_permission, set_file_mode};
 use crate::models::PersistedStore;
 

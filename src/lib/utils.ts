@@ -141,21 +141,49 @@ const RESERVED_SSH_FILENAMES = new Set([
 
 export type KeyFilenameError = "empty" | "invalid" | "reserved" | null;
 
+const WINDOWS_RESERVED_FILENAMES = new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
+
 /** Mirrors Rust `validate_safe_key_filename` for instant inline feedback. */
 export function validateKeyFilename(raw: string): KeyFilenameError {
   const trimmed = raw.trim();
   if (!trimmed) return "empty";
+  const lower = trimmed.toLowerCase();
   if (
     trimmed.includes("/") ||
     trimmed.includes("\\") ||
     trimmed.includes("..") ||
     trimmed.startsWith(".") ||
-    trimmed.endsWith(".pub") ||
-    /\s/.test(trimmed)
+    trimmed.endsWith(".") ||
+    lower.endsWith(".pub") ||
+    /[\s":*?<>|\x00-\x1f\x7f]/.test(trimmed)
   ) {
     return "invalid";
   }
-  if (RESERVED_SSH_FILENAMES.has(trimmed.toLowerCase())) {
+  const stem = lower.split(".")[0] ?? "";
+  if (RESERVED_SSH_FILENAMES.has(lower) || WINDOWS_RESERVED_FILENAMES.has(stem)) {
     return "reserved";
   }
   return null;
@@ -555,4 +583,92 @@ export function isKeyReferencedAnywhere(k: SshKeyMeta): boolean {
     k.hostReferences.length > 0 ||
     k.externalHostReferences.length > 0
   );
+}
+
+/**
+ * True when an endpoint (along with its profile's enabled state and routing strategy)
+ * matches what is currently committed on disk.
+ */
+export function isEndpointSynced(
+  committedProfiles: Profile[],
+  profile: Profile,
+  ep: SshEndpoint,
+): boolean {
+  const cp = committedProfiles.find((p) => p.id === profile.id);
+  if (!cp || cp.enabled !== profile.enabled || cp.routeStrategy !== profile.routeStrategy) {
+    return false;
+  }
+  const cep = cp.endpoints.find((e) => e.id === ep.id);
+  if (!cep) return false;
+  return (
+    cep.hostname === ep.hostname &&
+    cep.port === ep.port &&
+    cep.user === ep.user &&
+    cep.keyPath === ep.keyPath &&
+    cep.isDefaultHost === ep.isDefaultHost &&
+    cep.identitiesOnly === ep.identitiesOnly &&
+    cep.useKeychain === ep.useKeychain &&
+    cep.addKeysToAgent === ep.addKeysToAgent &&
+    (cep.proxyJump ?? "") === (ep.proxyJump ?? "") &&
+    (cep.proxyCommand ?? "") === (ep.proxyCommand ?? "") &&
+    cep.aliases.length === ep.aliases.length &&
+    cep.aliases.every((a, i) => a === ep.aliases[i])
+  );
+}
+
+/** Quote a shell argument only when it contains whitespace or shell metacharacters. */
+export function quoteShellArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:@~-]+$/.test(arg)) return arg;
+  if (arg.startsWith("~/")) {
+    const rest = arg.slice(2).replace(/(["\\$`])/g, "\\$1");
+    return `~/"${rest}"`;
+  }
+  return `"${arg.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/**
+ * Build a portable standalone `ssh` login command (independent of ~/.ssh/config aliases).
+ * When `hostname` is omitted, produces `ssh -i <key> root@` so pasting into a terminal
+ * lets the user type the IP/host and press Enter immediately.
+ */
+export function buildSshDirectLoginCmd(opts: {
+  keyPath?: string | null;
+  user?: string | null;
+  hostname?: string | null;
+  port?: number | null;
+  proxyJump?: string | null;
+}): string {
+  const parts = ["ssh"];
+  const key = opts.keyPath?.trim();
+  if (key) {
+    parts.push("-i", quoteShellArg(key));
+  }
+  if (opts.port && opts.port !== 22) {
+    parts.push("-p", String(opts.port));
+  }
+  const jump = opts.proxyJump?.trim();
+  if (jump) {
+    parts.push("-J", quoteShellArg(jump));
+  }
+  const user = opts.user?.trim() || "root";
+  const host = opts.hostname?.trim();
+  parts.push(host ? quoteShellArg(`${user}@${host}`) : `${quoteShellArg(user)}@`);
+  return parts.join(" ");
+}
+
+/** Build a portable `ssh-copy-id` command to deploy a public key to a remote server. */
+export function buildSshCopyIdCmd(opts: {
+  pubPath: string;
+  user?: string | null;
+  hostname?: string | null;
+  port?: number | null;
+}): string {
+  const parts = ["ssh-copy-id", "-i", quoteShellArg(opts.pubPath.trim())];
+  if (opts.port && opts.port !== 22) {
+    parts.push("-p", String(opts.port));
+  }
+  const user = opts.user?.trim() || "root";
+  const host = opts.hostname?.trim();
+  parts.push(host ? quoteShellArg(`${user}@${host}`) : `${quoteShellArg(user)}@<server-ip>`);
+  return parts.join(" ");
 }
