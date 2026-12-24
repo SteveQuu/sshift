@@ -43,6 +43,23 @@ fn is_invalid_ssh_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+fn same_path_components(a: &Path, b: &Path) -> bool {
+    let ac: Vec<_> = a.components().collect();
+    let bc: Vec<_> = b.components().collect();
+    if ac.len() != bc.len() {
+        return false;
+    }
+    ac.iter().zip(bc.iter()).all(|(x, y)| {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            x.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy())
+        } else {
+            x == y
+        }
+    })
+}
+
 fn ends_with_pub_suffix(path: &str) -> bool {
     let trimmed = path.trim().trim_matches('"').trim_matches('\'');
     trimmed
@@ -290,14 +307,7 @@ pub fn validate_config(
         Path::new(&km.path)
             .parent()
             .zip(expanded.parent())
-            .map(|(a, b)| {
-                if cfg!(any(target_os = "macos", target_os = "windows")) {
-                    a.to_string_lossy()
-                        .eq_ignore_ascii_case(&b.to_string_lossy())
-                } else {
-                    a == b
-                }
-            })
+            .map(|(a, b)| same_path_components(a, b))
             .unwrap_or(true)
     };
     let find_key_meta = |key_id: &str, expanded: &Path| -> Option<&SshKeyMeta> {

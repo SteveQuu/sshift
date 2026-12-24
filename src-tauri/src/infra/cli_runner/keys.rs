@@ -153,11 +153,7 @@ pub fn invalidate_passphrase_cache(path: &Path) {
             return true;
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if key
-            .0
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&path.to_string_lossy())
-        {
+        if same_dir_components(&key.0, path) {
             return true;
         }
         false
