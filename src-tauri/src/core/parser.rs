@@ -2238,15 +2238,19 @@ Host prod-box\r\n\
             std::os::unix::fs::symlink(&target, home.join(".gitconfig-sym")).unwrap();
         }
 
-        let mut gitconfig = String::from(
-            "[includeIf \"gitdir:~/valid/\"]\n\tpath = ~/.gitconfig-valid\n\
-             [includeIf \"gitdir:~/big/\"]\n\tpath = ~/.gitconfig-big\n\
-             [includeIf \"gitdir:~/key/\"]\n\tpath = ~/.gitconfig-key\n",
-        );
         #[cfg(unix)]
-        gitconfig.push_str("[includeIf \"gitdir:~/sym/\"]\n\tpath = ~/.gitconfig-sym\n");
+        let gitconfig = "\
+[includeIf \"gitdir:~/valid/\"]\n\tpath = ~/.gitconfig-valid\n\
+[includeIf \"gitdir:~/big/\"]\n\tpath = ~/.gitconfig-big\n\
+[includeIf \"gitdir:~/key/\"]\n\tpath = ~/.gitconfig-key\n\
+[includeIf \"gitdir:~/sym/\"]\n\tpath = ~/.gitconfig-sym\n";
+        #[cfg(not(unix))]
+        let gitconfig = "\
+[includeIf \"gitdir:~/valid/\"]\n\tpath = ~/.gitconfig-valid\n\
+[includeIf \"gitdir:~/big/\"]\n\tpath = ~/.gitconfig-big\n\
+[includeIf \"gitdir:~/key/\"]\n\tpath = ~/.gitconfig-key\n";
 
-        let parsed = parse_gitconfig(&gitconfig, home);
+        let parsed = parse_gitconfig(gitconfig, home);
         let find_cond = |c: &str| {
             parsed
                 .include_ifs

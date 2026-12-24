@@ -665,6 +665,14 @@ fn detect_installed_editors(home_dir: &std::path::Path) -> Vec<DetectedEditor> {
 
     #[cfg(target_os = "windows")]
     {
+        struct WinEditorCandidate {
+            id: &'static str,
+            name: &'static str,
+            exe_bins: &'static [&'static str],
+            cmd_bins: &'static [&'static str],
+            fallbacks: &'static [(&'static str, &'static str)],
+        }
+
         let _ = home_dir;
         let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|v| std::env::split_paths(&v).collect())
@@ -682,18 +690,57 @@ fn detect_installed_editors(home_dir: &std::path::Path) -> Vec<DetectedEditor> {
         };
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let prog = std::env::var_os("ProgramFiles").map(PathBuf::from);
-        let candidates: &[(&str, &str, &[&str], &[&str], &[(&str, &str)])] = &[
-            ("cursor", "Cursor", &["cursor.exe"], &["cursor.cmd"], &[("local", "Programs/cursor/Cursor.exe")]),
-            ("vscode", "VS Code", &["Code.exe", "code.exe"], &["code.cmd"], &[("local", "Programs/Microsoft VS Code/Code.exe"), ("prog", "Microsoft VS Code/Code.exe")]),
-            ("notepadpp", "Notepad++", &["notepad++.exe"], &[], &[("prog", "Notepad++/notepad++.exe")]),
-            ("sublime", "Sublime Text", &["subl.exe", "sublime_text.exe"], &[], &[("prog", "Sublime Text/sublime_text.exe")]),
-            ("idea", "IntelliJ IDEA", &["idea64.exe"], &["idea.cmd"], &[]),
-            ("webstorm", "WebStorm", &["webstorm64.exe"], &["webstorm.cmd"], &[]),
+        let candidates: &[WinEditorCandidate] = &[
+            WinEditorCandidate {
+                id: "cursor",
+                name: "Cursor",
+                exe_bins: &["cursor.exe"],
+                cmd_bins: &["cursor.cmd"],
+                fallbacks: &[("local", "Programs/cursor/Cursor.exe")],
+            },
+            WinEditorCandidate {
+                id: "vscode",
+                name: "VS Code",
+                exe_bins: &["Code.exe", "code.exe"],
+                cmd_bins: &["code.cmd"],
+                fallbacks: &[
+                    ("local", "Programs/Microsoft VS Code/Code.exe"),
+                    ("prog", "Microsoft VS Code/Code.exe"),
+                ],
+            },
+            WinEditorCandidate {
+                id: "notepadpp",
+                name: "Notepad++",
+                exe_bins: &["notepad++.exe"],
+                cmd_bins: &[],
+                fallbacks: &[("prog", "Notepad++/notepad++.exe")],
+            },
+            WinEditorCandidate {
+                id: "sublime",
+                name: "Sublime Text",
+                exe_bins: &["subl.exe", "sublime_text.exe"],
+                cmd_bins: &[],
+                fallbacks: &[("prog", "Sublime Text/sublime_text.exe")],
+            },
+            WinEditorCandidate {
+                id: "idea",
+                name: "IntelliJ IDEA",
+                exe_bins: &["idea64.exe"],
+                cmd_bins: &["idea.cmd"],
+                fallbacks: &[],
+            },
+            WinEditorCandidate {
+                id: "webstorm",
+                name: "WebStorm",
+                exe_bins: &["webstorm64.exe"],
+                cmd_bins: &["webstorm.cmd"],
+                fallbacks: &[],
+            },
         ];
-        for (id, name, exe_bins, cmd_bins, fallbacks) in candidates {
-            let mut hit = find_in_path(exe_bins);
+        for cand in candidates {
+            let mut hit = find_in_path(cand.exe_bins);
             if hit.is_none() {
-                for (kind, rel) in *fallbacks {
+                for (kind, rel) in cand.fallbacks {
                     let base = if *kind == "local" { local.as_ref() } else { prog.as_ref() };
                     if let Some(b) = base {
                         let p = b.join(rel);
@@ -705,10 +752,14 @@ fn detect_installed_editors(home_dir: &std::path::Path) -> Vec<DetectedEditor> {
                 }
             }
             if hit.is_none() {
-                hit = find_in_path(cmd_bins);
+                hit = find_in_path(cand.cmd_bins);
             }
             if let Some(target) = hit {
-                found.push(DetectedEditor { id, name, target: Some(target) });
+                found.push(DetectedEditor {
+                    id: cand.id,
+                    name: cand.name,
+                    target: Some(target),
+                });
             }
         }
     }

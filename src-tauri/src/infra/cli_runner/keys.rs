@@ -149,14 +149,14 @@ fn build_file_cache_key(path: &Path) -> Option<PassphraseCacheKey> {
 /// Evict cached passphrase & fingerprint probe results for a specific key path or directory subtree.
 pub fn invalidate_passphrase_cache(path: &Path) {
     let matches_target = |key: &PassphraseCacheKey| -> bool {
-        if key.0 == path || key.0.starts_with(path) {
-            return true;
-        }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if same_dir_components(&key.0, path) {
-            return true;
+        {
+            key.0 == path || key.0.starts_with(path) || same_dir_components(&key.0, path)
         }
-        false
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            key.0 == path || key.0.starts_with(path)
+        }
     };
     if let Ok(mut guard) = passphrase_cache().lock() {
         guard.retain(|key, _| !matches_target(key));
@@ -1042,19 +1042,23 @@ impl TempAskpassGuard {
         use std::io::Write;
 
         let dir = if !base_dir.as_os_str().is_empty() {
-            let ready = if base_dir.is_dir() {
-                true
-            } else if fs::create_dir_all(base_dir).is_ok() {
+            let ensure_dir = || -> bool {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+                    if fs::create_dir_all(base_dir).is_ok() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+                        true
+                    } else {
+                        false
+                    }
                 }
-                true
-            } else {
-                false
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir_all(base_dir).is_ok()
+                }
             };
-            if ready {
+            if base_dir.is_dir() || ensure_dir() {
                 base_dir.to_path_buf()
             } else {
                 std::env::temp_dir()
