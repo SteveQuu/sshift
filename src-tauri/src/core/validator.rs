@@ -24,6 +24,34 @@ fn control_char_issue(
     }
 }
 
+fn is_invalid_ssh_hostname(hn: &str) -> bool {
+    hn.chars().any(char::is_whitespace)
+        || hn.starts_with('-')
+        || hn.contains(['*', '?', '!', '#', '"', '\''])
+}
+
+fn is_invalid_ssh_user(user: &str) -> bool {
+    user.chars().any(char::is_whitespace)
+        || user.starts_with('-')
+        || user.contains(['#', '"', '\''])
+}
+
+fn is_invalid_ssh_alias(alias: &str) -> bool {
+    alias.starts_with('-')
+        || !alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn ends_with_pub_suffix(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
+    trimmed
+        .len()
+        .checked_sub(4)
+        .and_then(|split| trimmed.get(split..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".pub"))
+}
+
 pub fn validate_config(
     config: &ManagedConfig,
     compiled_rules: &[GitIncludeRule],
@@ -59,13 +87,16 @@ pub fn validate_config(
             let eid_opt = Some(ep.id.clone());
             if contains_control_chars(&ep.hostname) {
                 issues.push(control_char_issue("hostname", pid_opt.clone(), eid_opt.clone()));
-            } else if ep.hostname.trim().chars().any(char::is_whitespace) {
+            } else if is_invalid_ssh_hostname(ep.hostname.trim()) {
                 issues.push(ValidationIssue {
                     severity: IssueSeverity::Error,
                     code: "INVALID_HOSTNAME".to_string(),
-                    message_zh: format!("SSH HostName「{}」不能包含空白字符", ep.hostname.trim()),
+                    message_zh: format!(
+                        "SSH HostName「{}」格式无效（不能包含空白、引号、通配符或以 - 开头）",
+                        ep.hostname.trim()
+                    ),
                     message_en: format!(
-                        "SSH HostName \"{}\" cannot contain whitespace",
+                        "SSH HostName \"{}\" is invalid (cannot contain whitespace, quotes, wildcards, '#' or start with '-')",
                         ep.hostname.trim()
                     ),
                     profile_id: pid_opt.clone(),
@@ -73,15 +104,29 @@ pub fn validate_config(
                     host: Some(ep.hostname.trim().to_string()),
                 });
             }
+            if ep.port == 0 {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_PORT".to_string(),
+                    message_zh: format!("账号「{}」的 SSH 端口不能为 0（有效范围 1–65535）", profile.name),
+                    message_en: format!("SSH port in profile \"{}\" cannot be 0 (valid range 1-65535)", profile.name),
+                    profile_id: pid_opt.clone(),
+                    endpoint_id: eid_opt.clone(),
+                    host: Some(ep.hostname.trim().to_string()),
+                });
+            }
             if contains_control_chars(&ep.user) {
                 issues.push(control_char_issue("user", pid_opt.clone(), eid_opt.clone()));
-            } else if ep.user.trim().chars().any(char::is_whitespace) {
+            } else if is_invalid_ssh_user(ep.user.trim()) {
                 issues.push(ValidationIssue {
                     severity: IssueSeverity::Error,
                     code: "INVALID_SSH_USER".to_string(),
-                    message_zh: format!("SSH User「{}」不能包含空白字符", ep.user.trim()),
+                    message_zh: format!(
+                        "SSH User「{}」格式无效（不能包含空白、引号、# 或以 - 开头）",
+                        ep.user.trim()
+                    ),
                     message_en: format!(
-                        "SSH User \"{}\" cannot contain whitespace",
+                        "SSH User \"{}\" is invalid (cannot contain whitespace, quotes, '#' or start with '-')",
                         ep.user.trim()
                     ),
                     profile_id: pid_opt.clone(),
@@ -115,6 +160,26 @@ pub fn validate_config(
             if let Some(ref pc) = ep.proxy_command {
                 if contains_control_chars(pc) {
                     issues.push(control_char_issue("proxy_command", pid_opt.clone(), eid_opt.clone()));
+                }
+            }
+            if let Some(ref url) = ep.custom_key_settings_url {
+                let u = url.trim();
+                if contains_control_chars(u) {
+                    issues.push(control_char_issue(
+                        "custom_key_settings_url",
+                        pid_opt.clone(),
+                        eid_opt.clone(),
+                    ));
+                } else if !u.is_empty() && !u.to_ascii_lowercase().starts_with("https://") {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "INVALID_SETTINGS_URL".to_string(),
+                        message_zh: format!("账号「{}」的密钥设置链接必须以 https:// 开头", profile.name),
+                        message_en: format!("Custom key settings URL in profile \"{}\" must start with https://", profile.name),
+                        profile_id: pid_opt.clone(),
+                        endpoint_id: eid_opt.clone(),
+                        host: None,
+                    });
                 }
             }
         }
@@ -310,12 +375,16 @@ pub fn validate_config(
             for alias in &ep.aliases {
                 let a = alias.trim();
                 if !a.is_empty() {
-                    if a.contains(char::is_whitespace) {
+                    if is_invalid_ssh_alias(a) {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Error,
                             code: "INVALID_ALIAS".to_string(),
-                            message_zh: format!("SSH 别名「{a}」不能包含空格"),
-                            message_en: format!("SSH alias \"{a}\" cannot contain whitespace"),
+                            message_zh: format!(
+                                "SSH 别名「{a}」格式无效（仅支持英文字母、数字、点、下划线和短横线，且不能以 - 开头）"
+                            ),
+                            message_en: format!(
+                                "SSH alias \"{a}\" is invalid (only ASCII letters, digits, '.', '_', '-', and no leading '-')"
+                            ),
                             profile_id: Some(profile.id.clone()),
                             endpoint_id: Some(ep.id.clone()),
                             host: Some(a.to_string()),
@@ -400,7 +469,26 @@ pub fn validate_config(
                 });
             } else {
                 let expanded = expand_tilde(&ep.key_path, home_dir);
-                if !expanded.exists() {
+                let matched_km = find_key_meta(&ep.key_id, &expanded);
+                if ends_with_pub_suffix(&ep.key_path)
+                    || matched_km.is_some_and(|km| !km.has_private_key)
+                {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "PUBLIC_KEY_AS_IDENTITY".to_string(),
+                        message_zh: format!(
+                            "账号「{}」绑定的密钥「{}」仅为公钥（缺少对应私钥文件），无法用于 SSH 认证",
+                            profile.name, ep.key_path
+                        ),
+                        message_en: format!(
+                            "Key \"{}\" in profile \"{}\" is a public-only (.pub) key without a private key and cannot authenticate over SSH",
+                            ep.key_path, profile.name
+                        ),
+                        profile_id: Some(profile.id.clone()),
+                        endpoint_id: Some(ep.id.clone()),
+                        host: Some(hn.to_string()),
+                    });
+                } else if !expanded.exists() {
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Warning,
                         code: "KEY_FILE_NOT_FOUND".to_string(),
@@ -416,7 +504,7 @@ pub fn validate_config(
                         endpoint_id: Some(ep.id.clone()),
                         host: Some(hn.to_string()),
                     });
-                } else if let Some(km) = find_key_meta(&ep.key_id, &expanded) {
+                } else if let Some(km) = matched_km {
                     if !km.permission_ok {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
@@ -590,6 +678,18 @@ pub fn validate_config(
             }
         }
 
+        if host.port == 0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_PORT".to_string(),
+                message_zh: format!("SSH 主机「{host_label}」的端口不能为 0（有效范围 1–65535）"),
+                message_en: format!("SSH host \"{host_label}\" port cannot be 0 (valid range 1-65535)"),
+                profile_id: None,
+                endpoint_id: Some(host.id.clone()),
+                host: Some(alias.to_string()),
+            });
+        }
+
         if hn.is_empty() {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Error,
@@ -600,24 +700,24 @@ pub fn validate_config(
                 endpoint_id: Some(host.id.clone()),
                 host: Some(alias.to_string()),
             });
-        } else if hn.chars().any(char::is_whitespace) || hn.starts_with('-') {
+        } else if is_invalid_ssh_hostname(hn) {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Error,
                 code: "INVALID_HOSTNAME".to_string(),
-                message_zh: format!("SSH 主机 HostName「{hn}」不能包含空白字符或以 - 开头"),
-                message_en: format!("SSH host HostName \"{hn}\" cannot contain whitespace or start with '-'"),
+                message_zh: format!("SSH 主机 HostName「{hn}」格式无效（不能包含空白、引号、通配符或以 - 开头）"),
+                message_en: format!("SSH host HostName \"{hn}\" is invalid (cannot contain whitespace, quotes, wildcards, '#' or start with '-')"),
                 profile_id: None,
                 endpoint_id: Some(host.id.clone()),
                 host: Some(hn.to_string()),
             });
         }
 
-        if user.chars().any(char::is_whitespace) || user.starts_with('-') {
+        if is_invalid_ssh_user(user) {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Error,
                 code: "INVALID_SSH_USER".to_string(),
-                message_zh: format!("SSH 主机 User「{user}」不能包含空白字符或以 - 开头"),
-                message_en: format!("SSH host User \"{user}\" cannot contain whitespace or start with '-'"),
+                message_zh: format!("SSH 主机 User「{user}」格式无效（不能包含空白、引号、# 或以 - 开头）"),
+                message_en: format!("SSH host User \"{user}\" is invalid (cannot contain whitespace, quotes, '#' or start with '-')"),
                 profile_id: None,
                 endpoint_id: Some(host.id.clone()),
                 host: Some(alias.to_string()),
@@ -626,7 +726,26 @@ pub fn validate_config(
 
         if !host.key_path.trim().is_empty() {
             let expanded = expand_tilde(&host.key_path, home_dir);
-            if !expanded.exists() {
+            let matched_km = find_key_meta(&host.key_id, &expanded);
+            if ends_with_pub_suffix(&host.key_path)
+                || matched_km.is_some_and(|km| !km.has_private_key)
+            {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "PUBLIC_KEY_AS_IDENTITY".to_string(),
+                    message_zh: format!(
+                        "SSH 主机「{host_label}」绑定的密钥「{}」仅为公钥（缺少对应私钥文件），无法用于 SSH 认证",
+                        host.key_path
+                    ),
+                    message_en: format!(
+                        "Key \"{}\" in SSH host \"{host_label}\" is a public-only (.pub) key without a private key and cannot authenticate over SSH",
+                        host.key_path
+                    ),
+                    profile_id: None,
+                    endpoint_id: Some(host.id.clone()),
+                    host: Some(alias.to_string()),
+                });
+            } else if !expanded.exists() {
                 issues.push(ValidationIssue {
                     severity: IssueSeverity::Warning,
                     code: "KEY_FILE_NOT_FOUND".to_string(),
@@ -642,7 +761,7 @@ pub fn validate_config(
                     endpoint_id: Some(host.id.clone()),
                     host: Some(alias.to_string()),
                 });
-            } else if let Some(km) = find_key_meta(&host.key_id, &expanded) {
+            } else if let Some(km) = matched_km {
                 if !km.permission_ok {
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Warning,
@@ -1077,5 +1196,81 @@ mod tests {
             unsafe_perm_count, 2,
             "expected KEY_PERMISSION_UNSAFE for both profile endpoint and SSH host"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_endpoint_port_wildcards_non_https_and_pub_only_keys() {
+        use crate::models::{KeyAlgorithm, SshHost};
+
+        let mut prof = base_profile();
+        prof.endpoints[0].port = 0;
+        prof.endpoints[0].hostname = "-evil.com".to_string();
+        prof.endpoints[0].user = "#root".to_string();
+        prof.endpoints[0].aliases = vec!["*".to_string(), "#bad".to_string()];
+        prof.endpoints[0].key_path = "~/.ssh/only_pub.pub".to_string();
+        prof.endpoints[0].custom_key_settings_url = Some("http://insecure.example/keys".to_string());
+
+        let pub_only_meta = SshKeyMeta {
+            id: "only_pub".to_string(),
+            filename: "only_pub".to_string(),
+            path: "/tmp/home/.ssh/only_pub.pub".to_string(),
+            display_path: "~/.ssh/only_pub.pub".to_string(),
+            public_key_path: Some("/tmp/home/.ssh/only_pub.pub".to_string()),
+            algorithm: KeyAlgorithm::Ed25519,
+            bits: Some(256),
+            fingerprint_sha256: None,
+            comment: String::new(),
+            public_key_text: Some("ssh-ed25519 AAAA".to_string()),
+            has_private_key: false,
+            permission_ok: true,
+            permission_mode: "pub-only".to_string(),
+            permission_detail: "Public key only".to_string(),
+            has_passphrase: None,
+            in_ssh_agent: false,
+            modified_at: None,
+            referenced_by: vec![],
+            host_references: vec![],
+            external_host_references: vec![],
+            declared_purpose: None,
+        };
+
+        let bad_host = SshHost {
+            id: "h-pub".to_string(),
+            name: "PubOnly".to_string(),
+            alias: "vps-pub".to_string(),
+            hostname: "203.0.113.10".to_string(),
+            port: 0,
+            user: "root".to_string(),
+            key_id: "only_pub".to_string(),
+            key_path: "~/.ssh/only_pub".to_string(),
+            identities_only: true,
+            use_keychain: false,
+            add_keys_to_agent: false,
+            server_alive_interval: None,
+            proxy_jump: None,
+            proxy_command: None,
+            notes: None,
+            enabled: true,
+        };
+
+        let cfg = ManagedConfig {
+            profiles: vec![prof],
+            ssh_hosts: vec![bad_host],
+            ..Default::default()
+        };
+        let issues = validate_config(
+            &cfg,
+            &[],
+            &[],
+            &[pub_only_meta],
+            &dummy_health(),
+            Path::new("/tmp/home"),
+        );
+        assert!(issues.iter().filter(|i| i.code == "INVALID_PORT").count() == 2);
+        assert!(issues.iter().any(|i| i.code == "INVALID_HOSTNAME"));
+        assert!(issues.iter().any(|i| i.code == "INVALID_SSH_USER"));
+        assert!(issues.iter().filter(|i| i.code == "INVALID_ALIAS").count() == 2);
+        assert!(issues.iter().any(|i| i.code == "INVALID_SETTINGS_URL"));
+        assert!(issues.iter().filter(|i| i.code == "PUBLIC_KEY_AS_IDENTITY").count() == 2);
     }
 }

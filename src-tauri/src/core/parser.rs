@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::core::generator::contains_private_key_header;
 use crate::core::managed_block::{normalize_to_lf, split_managed_block};
 use crate::models::{
-    DiscoveredGlobalUser, DiscoveredIncludeIf, DiscoveredSshHost, DiscoveryReport, LineRange,
-    ManagedConfig, MatchScope, OnboardingScenario, PlatformKind, Profile, ProtectionMode, Protocol,
-    RouteStrategy, ScopeKind, SshEndpoint, SshHostCategory,
+    CustomRule, DiscoveredGlobalUser, DiscoveredIncludeIf, DiscoveredSshHost, DiscoveryReport,
+    LineRange, ManagedConfig, MatchScope, OnboardingScenario, PlatformKind, Profile,
+    ProtectionMode, Protocol, RouteStrategy, RuleKind, ScopeKind, SshEndpoint, SshHostCategory,
 };
 
 const NON_GIT_USERS: &[&str] = &[
@@ -435,6 +436,20 @@ pub struct ParsedGitConfig {
     pub external_global_user_line_ranges: Vec<LineRange>,
     pub include_ifs: Vec<DiscoveredIncludeIf>,
     pub other_include_count: usize,
+    /// `(from, to)` pairs from `[url "<to>"] insteadOf = <from>` inside the managed block.
+    pub managed_instead_ofs: Vec<(String, String)>,
+}
+
+fn read_safe_git_include(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 65_536 {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    if contains_private_key_header(&content) {
+        return None;
+    }
+    Some(content)
 }
 
 fn parse_ini_section_header(line: &str) -> Option<(String, Option<String>)> {
@@ -621,9 +636,12 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
     let mut cur_sub: Option<String> = None;
     let mut cur_sec_start = 0usize;
     let mut cur_sec_in_managed = false;
+    let mut cur_sec_after_managed = false;
     let mut cur_user_other_keys = false;
     let mut cur_user_name_email_lines: Vec<usize> = Vec::new();
     let mut cur_user_end = 0usize;
+    let mut cur_inc_entries: Vec<(usize, String, String, bool)> = Vec::new();
+    let mut cur_inc_other_keys = false;
 
     let flush_user_section = |sec: &str,
                               in_managed: bool,
@@ -651,6 +669,52 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
     let mut has_any_global_user = false;
     let mut include_if_counter = 0usize;
 
+    let flush_include_if_section = |sec_start: usize,
+                                    after_managed: bool,
+                                    has_other: bool,
+                                    entries: &mut Vec<(usize, String, String, bool)>,
+                                    counter: &mut usize,
+                                    lines: &[&str],
+                                    home_dir: &Path,
+                                    out: &mut Vec<DiscoveredIncludeIf>| {
+        let single_clean = entries.len() == 1 && !has_other;
+        for (line_idx, cond, path_val, in_m) in entries.drain(..) {
+            let expanded = expand_tilde(&path_val, home_dir);
+            let target_path = if expanded.is_relative() {
+                home_dir.join(expanded)
+            } else {
+                expanded
+            };
+            let id_info = read_safe_git_include(&target_path)
+                .map(|txt| parse_identity_file(&txt))
+                .unwrap_or_default();
+            let (start_line, end_line, raw_text) = if single_clean {
+                (sec_start, line_idx, lines[sec_start..=line_idx].join("\n"))
+            } else {
+                (line_idx, line_idx, lines[line_idx].to_string())
+            };
+            out.push(DiscoveredIncludeIf {
+                id: format!("inc-{}-{}", *counter, start_line),
+                condition: cond,
+                path: path_val,
+                resolved_name: id_info.name,
+                resolved_email: id_info.email,
+                resolved_ssh_command: id_info.ssh_command,
+                resolved_signing_key: id_info.signing_key,
+                resolved_gpg_sign: id_info.gpg_sign,
+                resolved_gpg_format_ssh: id_info.gpg_format_ssh,
+                in_managed_block: in_m,
+                after_managed_block: after_managed,
+                line_range: LineRange {
+                    start: start_line,
+                    end: end_line,
+                },
+                raw_text,
+            });
+            *counter += 1;
+        }
+    };
+
     for (idx, line) in lines.iter().enumerate() {
         if Some(idx) == split.start_line || Some(idx) == split.end_line {
             flush_user_section(
@@ -662,8 +726,19 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
                 &mut cur_user_name_email_lines,
                 &mut result.external_global_user_line_ranges,
             );
+            flush_include_if_section(
+                cur_sec_start,
+                cur_sec_after_managed,
+                cur_inc_other_keys,
+                &mut cur_inc_entries,
+                &mut include_if_counter,
+                &lines,
+                home_dir,
+                &mut result.include_ifs,
+            );
             cur_section.clear();
             cur_sub = None;
+            cur_inc_other_keys = false;
             continue;
         }
 
@@ -677,12 +752,24 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
                 &mut cur_user_name_email_lines,
                 &mut result.external_global_user_line_ranges,
             );
+            flush_include_if_section(
+                cur_sec_start,
+                cur_sec_after_managed,
+                cur_inc_other_keys,
+                &mut cur_inc_entries,
+                &mut include_if_counter,
+                &lines,
+                home_dir,
+                &mut result.include_ifs,
+            );
             cur_section = sec;
             cur_sub = sub;
             cur_sec_start = idx;
             cur_user_end = idx;
             cur_sec_in_managed = is_in_managed(idx);
+            cur_sec_after_managed = is_after_managed(idx);
             cur_user_other_keys = false;
+            cur_inc_other_keys = false;
             if cur_section == "include" {
                 result.other_include_count += 1;
             }
@@ -715,35 +802,19 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
                         cur_user_other_keys = true;
                     }
                 }
-            } else if cur_section == "includeif" && k == "path" {
-                if let Some(cond) = cur_sub.clone() {
-                    let expanded = expand_tilde(&v, home_dir);
-                    let target_path = if expanded.is_relative() {
-                        home_dir.join(expanded)
-                    } else {
-                        expanded
-                    };
-                    let id_info = std::fs::read_to_string(&target_path)
-                        .ok()
-                        .map(|txt| parse_identity_file(&txt))
-                        .unwrap_or_default();
-                    let raw_text = lines[cur_sec_start..=idx].join("\n");
-                    result.include_ifs.push(DiscoveredIncludeIf {
-                        id: format!("inc-{}-{}", include_if_counter, cur_sec_start),
-                        condition: cond,
-                        path: v,
-                        resolved_name: id_info.name,
-                        resolved_email: id_info.email,
-                        resolved_ssh_command: id_info.ssh_command,
-                        in_managed_block: in_m,
-                        after_managed_block: is_after_managed(cur_sec_start),
-                        line_range: LineRange {
-                            start: cur_sec_start,
-                            end: idx,
-                        },
-                        raw_text,
-                    });
-                    include_if_counter += 1;
+            } else if cur_section == "includeif" {
+                if k == "path" {
+                    if let Some(cond) = cur_sub.clone() {
+                        cur_inc_entries.push((idx, cond, v, in_m));
+                    }
+                } else {
+                    cur_inc_other_keys = true;
+                }
+            } else if cur_section == "url" && in_m && k == "insteadof" {
+                if let Some(ref to_url) = cur_sub {
+                    if !v.is_empty() && !to_url.is_empty() {
+                        result.managed_instead_ofs.push((v, to_url.clone()));
+                    }
                 }
             }
         }
@@ -757,6 +828,16 @@ pub fn parse_gitconfig(content: &str, home_dir: &Path) -> ParsedGitConfig {
         cur_user_other_keys,
         &mut cur_user_name_email_lines,
         &mut result.external_global_user_line_ranges,
+    );
+    flush_include_if_section(
+        cur_sec_start,
+        cur_sec_after_managed,
+        cur_inc_other_keys,
+        &mut cur_inc_entries,
+        &mut include_if_counter,
+        &lines,
+        home_dir,
+        &mut result.include_ifs,
     );
 
     if has_any_global_user {
@@ -825,12 +906,323 @@ pub fn sanitize_profile_id(raw: &str) -> String {
     }
 }
 
+fn parse_managed_profile_comment(comment: &str) -> Option<(String, Option<String>)> {
+    let rest = comment.strip_prefix("# SSHift profile:")?.trim();
+    if let Some((id_part, name_part)) = rest.split_once(" (") {
+        let pid = sanitize_profile_id(id_part.trim());
+        let trimmed_name = name_part.trim();
+        let clean_name = trimmed_name
+            .strip_suffix(')')
+            .unwrap_or(trimmed_name)
+            .trim();
+        Some((
+            pid,
+            (!clean_name.is_empty()).then(|| clean_name.to_string()),
+        ))
+    } else if !rest.is_empty() {
+        Some((sanitize_profile_id(rest), None))
+    } else {
+        None
+    }
+}
+
+fn split_shell_words_simple(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                            chars.next();
+                            if next != '\n' {
+                                cur.push(next);
+                            }
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(next) = chars.next() {
+                    if next != '\n' {
+                        cur.push(next);
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+struct ParsedSshCmdFields {
+    key_path: String,
+    port: u16,
+    proxy_jump: Option<String>,
+    proxy_command: Option<String>,
+    add_keys_to_agent: bool,
+    use_keychain: bool,
+}
+
+fn parse_ssh_command_fields(cmd: &str) -> ParsedSshCmdFields {
+    let tokens = split_shell_words_simple(cmd);
+    let mut out = ParsedSshCmdFields {
+        key_path: String::new(),
+        port: 22,
+        proxy_jump: None,
+        proxy_command: None,
+        add_keys_to_agent: false,
+        use_keychain: false,
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "-i" {
+            if let Some(val) = tokens.get(i + 1) {
+                out.key_path = val.clone();
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("-i") {
+            if !rest.is_empty() {
+                out.key_path = rest.to_string();
+                i += 1;
+                continue;
+            }
+        } else if tok == "-p" {
+            if let Some(val) = tokens.get(i + 1) {
+                if let Ok(p) = val.parse::<u16>() {
+                    if p != 0 {
+                        out.port = p;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("-p") {
+            if let Ok(p) = rest.parse::<u16>() {
+                if p != 0 {
+                    out.port = p;
+                }
+                i += 1;
+                continue;
+            }
+        } else if tok == "-o" {
+            if let Some(opt) = tokens.get(i + 1) {
+                if let Some((k, v)) = opt.split_once('=') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "proxyjump" if !v.trim().is_empty() => {
+                            out.proxy_jump = Some(v.trim().to_string());
+                        }
+                        "proxycommand" if !v.trim().is_empty() => {
+                            out.proxy_command = Some(v.trim().to_string());
+                        }
+                        "addkeystoagent" => {
+                            out.add_keys_to_agent = v.trim().eq_ignore_ascii_case("yes");
+                        }
+                        "usekeychain" => {
+                            out.use_keychain = v.trim().eq_ignore_ascii_case("yes");
+                        }
+                        _ => {}
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+enum RecoveredRemotePat {
+    AllHost {
+        host: String,
+        port: Option<u16>,
+        proto: Protocol,
+    },
+    OwnerGroup {
+        host: String,
+        port: Option<u16>,
+        owner: String,
+        proto: Protocol,
+    },
+    SingleRepo {
+        host: String,
+        port: Option<u16>,
+        repo: String,
+        proto: Protocol,
+    },
+    Custom(String),
+}
+
+fn parse_managed_remote_url_pattern(pat: &str) -> RecoveredRemotePat {
+    let trimmed = pat.trim();
+    let (proto, host, port, path_part) = if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return RecoveredRemotePat::Custom(trimmed.to_string());
+        };
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let (h, p) = if host_port.starts_with('[') {
+            match host_port.find(']') {
+                Some(end) => (
+                    &host_port[1..end],
+                    host_port[end + 1..]
+                        .strip_prefix(':')
+                        .and_then(|s| s.parse::<u16>().ok()),
+                ),
+                None => return RecoveredRemotePat::Custom(trimmed.to_string()),
+            }
+        } else if let Some((h, ps)) = host_port.rsplit_once(':') {
+            (h, ps.parse::<u16>().ok())
+        } else {
+            (host_port, None)
+        };
+        (Protocol::Ssh, h.to_string(), p, path)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return RecoveredRemotePat::Custom(trimmed.to_string());
+        };
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let (h, p) = if let Some((h, ps)) = host_port.rsplit_once(':') {
+            (h, ps.parse::<u16>().ok())
+        } else {
+            (host_port, None)
+        };
+        (Protocol::Https, h.to_string(), p, path)
+    } else if let Some(at_pos) = trimmed.find('@') {
+        let after_at = &trimmed[at_pos + 1..];
+        let Some((h, path)) = after_at.split_once(':') else {
+            return RecoveredRemotePat::Custom(trimmed.to_string());
+        };
+        if h.contains('/') || h.contains('*') {
+            return RecoveredRemotePat::Custom(trimmed.to_string());
+        }
+        (Protocol::Scp, h.to_string(), None, path)
+    } else {
+        return RecoveredRemotePat::Custom(trimmed.to_string());
+    };
+
+    if host.is_empty() || host.contains('*') {
+        return RecoveredRemotePat::Custom(trimmed.to_string());
+    }
+
+    if path_part == "**" || path_part == "*/**" {
+        return RecoveredRemotePat::AllHost { host, port, proto };
+    }
+    if let Some(owner_raw) = path_part.strip_suffix("/**") {
+        let owner = owner_raw.trim_matches('/');
+        if !owner.is_empty() && !owner.contains(['*', '?', '[']) {
+            return RecoveredRemotePat::OwnerGroup {
+                host,
+                port,
+                owner: owner.to_string(),
+                proto,
+            };
+        }
+    }
+    if !path_part.is_empty() && !path_part.contains(['*', '?', '[']) {
+        let clean = path_part.trim_matches('/');
+        let repo = clean.strip_suffix(".git").unwrap_or(clean);
+        if !repo.is_empty() && repo.contains('/') {
+            return RecoveredRemotePat::SingleRepo {
+                host,
+                port,
+                repo: repo.to_string(),
+                proto,
+            };
+        }
+    }
+    RecoveredRemotePat::Custom(trimmed.to_string())
+}
+
+fn push_unique_protocol(list: &mut Vec<Protocol>, proto: Protocol) {
+    if !list.contains(&proto) {
+        list.push(proto);
+    }
+}
+
+fn has_matching_instead_of(
+    instead_ofs: &[(String, String)],
+    ep: &SshEndpoint,
+    kind: ScopeKind,
+    value: &str,
+) -> bool {
+    let hn = ep.hostname.trim().to_ascii_lowercase();
+    if hn.is_empty() || ep.aliases.is_empty() {
+        return false;
+    }
+    let val_low = value.trim().trim_matches('/').to_ascii_lowercase();
+    let suffix = match kind {
+        ScopeKind::OwnerGroup => format!("{val_low}/"),
+        ScopeKind::SingleRepo => format!("{val_low}.git"),
+        _ => return false,
+    };
+    instead_ofs.iter().any(|(from, to)| {
+        let from_low = from.to_ascii_lowercase();
+        let to_low = to.to_ascii_lowercase();
+        let from_has_host = from_low.contains(&format!("@{hn}:"))
+            || from_low.contains(&format!("@{hn}/"));
+        let to_has_alias = ep.aliases.iter().any(|a| {
+            let al = a.trim().to_ascii_lowercase();
+            !al.is_empty()
+                && (to_low.contains(&format!("@{al}:")) || to_low.contains(&format!("@{al}/")))
+        });
+        from_has_host && to_has_alias && from_low.ends_with(&suffix)
+    })
+}
+
 /// Reconstruct a best-effort ManagedConfig from existing SSHift managed blocks (Scenario D reinstall).
 pub fn recover_managed_config(
     ssh_hosts: &[DiscoveredSshHost],
     parsed_git: &ParsedGitConfig,
 ) -> ManagedConfig {
     let mut profiles_map: BTreeMap<String, Profile> = BTreeMap::new();
+    let mut profile_remote_pats: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut profile_ssh_cmds: BTreeMap<String, String> = BTreeMap::new();
     let mut color_idx = 0usize;
 
     for inc in parsed_git.include_ifs.iter().filter(|i| i.in_managed_block) {
@@ -848,6 +1240,7 @@ pub fn recover_managed_config(
             } else {
                 RouteStrategy::SshAlias
             };
+            let sign_commits = inc.resolved_gpg_sign && inc.resolved_gpg_format_ssh;
             Profile {
                 id: profile_id.clone(),
                 name: profile_id.replace('-', " "),
@@ -858,27 +1251,52 @@ pub fn recover_managed_config(
                 enabled: true,
                 endpoints: Vec::new(),
                 scopes: Vec::new(),
-                sign_commits: false,
-                signing_key_path: None,
+                sign_commits,
+                signing_key_path: if sign_commits {
+                    inc.resolved_signing_key.clone()
+                } else {
+                    None
+                },
                 notes: None,
             }
         });
+
+        if let Some(ref ssh_cmd) = inc.resolved_ssh_command {
+            profile_ssh_cmds
+                .entry(profile_id.clone())
+                .or_insert_with(|| ssh_cmd.clone());
+        }
 
         if let Some(dir) = inc
             .condition
             .strip_prefix("gitdir/i:")
             .or_else(|| inc.condition.strip_prefix("gitdir:"))
         {
-            entry.scopes.push(MatchScope {
-                id: format!("scope-dir-{}", entry.scopes.len() + 1),
-                endpoint_id: None,
-                kind: ScopeKind::Gitdir,
-                values: vec![dir.to_string()],
-                protocols: vec![],
-                case_insensitive_variants: false,
-                auto_rewrite_url: false,
-                enabled: true,
-            });
+            if let Some(existing_dir_scope) = entry
+                .scopes
+                .iter_mut()
+                .find(|s| s.kind == ScopeKind::Gitdir && s.endpoint_id.is_none())
+            {
+                if !existing_dir_scope.values.iter().any(|v| v == dir) {
+                    existing_dir_scope.values.push(dir.to_string());
+                }
+            } else {
+                entry.scopes.push(MatchScope {
+                    id: format!("scope-dir-{}", entry.scopes.len() + 1),
+                    endpoint_id: None,
+                    kind: ScopeKind::Gitdir,
+                    values: vec![dir.to_string()],
+                    protocols: vec![],
+                    case_insensitive_variants: false,
+                    auto_rewrite_url: false,
+                    enabled: true,
+                });
+            }
+        } else if let Some(pat) = inc.condition.strip_prefix("hasconfig:remote.*.url:") {
+            profile_remote_pats
+                .entry(profile_id.clone())
+                .or_default()
+                .push(pat.to_string());
         }
     }
 
@@ -980,7 +1398,40 @@ pub fn recover_managed_config(
             custom_key_settings_url: None,
         };
 
-        // Match profile by distinct alias first before falling back to shared hostname
+        // 1. Prefer authoritative `# SSHift profile: <id> (<name>)` comment
+        if let Some((comment_pid, comment_name)) = h
+            .managed_comment
+            .as_deref()
+            .and_then(parse_managed_profile_comment)
+        {
+            let entry = profiles_map.entry(comment_pid.clone()).or_insert_with(|| {
+                let color = PROFILE_PALETTE[color_idx % PROFILE_PALETTE.len()].to_string();
+                color_idx += 1;
+                Profile {
+                    id: comment_pid.clone(),
+                    name: comment_name
+                        .clone()
+                        .unwrap_or_else(|| comment_pid.replace('-', " ")),
+                    color,
+                    git_user_name: String::new(),
+                    git_user_email: String::new(),
+                    route_strategy: RouteStrategy::SshAlias,
+                    enabled: true,
+                    endpoints: Vec::new(),
+                    scopes: Vec::new(),
+                    sign_commits: false,
+                    signing_key_path: None,
+                    notes: None,
+                }
+            });
+            if let Some(ref nice_name) = comment_name {
+                entry.name = nice_name.clone();
+            }
+            entry.endpoints.push(endpoint);
+            continue;
+        }
+
+        // 2. Fallback: match profile by distinct alias first before shared hostname
         let match_by = |predicate: &dyn Fn(&str) -> bool| -> Option<String> {
             parsed_git
                 .include_ifs
@@ -1003,18 +1454,7 @@ pub fn recover_managed_config(
 
         if let Some(pid) = matched_pid {
             if let Some(prof) = profiles_map.get_mut(&pid) {
-                let ep_id = endpoint.id.clone();
                 prof.endpoints.push(endpoint);
-                prof.scopes.push(MatchScope {
-                    id: format!("scope-host-{}", prof.scopes.len() + 1),
-                    endpoint_id: Some(ep_id),
-                    kind: ScopeKind::AllHost,
-                    values: Vec::new(),
-                    protocols: vec![Protocol::Ssh, Protocol::Scp, Protocol::Https],
-                    case_insensitive_variants: false,
-                    auto_rewrite_url: false,
-                    enabled: true,
-                });
                 continue;
             }
         }
@@ -1038,18 +1478,289 @@ pub fn recover_managed_config(
                 notes: None,
             }
         });
-        let ep_id = endpoint.id.clone();
         entry.endpoints.push(endpoint);
-        entry.scopes.push(MatchScope {
-            id: format!("scope-host-{}", entry.scopes.len() + 1),
-            endpoint_id: Some(ep_id),
-            kind: ScopeKind::AllHost,
-            values: Vec::new(),
-            protocols: vec![Protocol::Ssh, Protocol::Scp, Protocol::Https],
-            case_insensitive_variants: false,
-            auto_rewrite_url: false,
-            enabled: true,
-        });
+    }
+
+    // 3. Synthesize endpoints for `core.sshCommand` profiles that emitted no `~/.ssh/config` block
+    let mut synth_ep_counter = 1usize;
+    for (pid, prof) in profiles_map.iter_mut() {
+        if prof.route_strategy == RouteStrategy::SshCommand && prof.endpoints.is_empty() {
+            if let Some(ssh_cmd) = profile_ssh_cmds.get(pid) {
+                let fields = parse_ssh_command_fields(ssh_cmd);
+                let inferred_host = profile_remote_pats
+                    .get(pid)
+                    .and_then(|pats| pats.iter().find_map(|p| extract_host_from_git_url(p)))
+                    .unwrap_or_default();
+                let key_id = Path::new(&fields.key_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                prof.endpoints.push(SshEndpoint {
+                    id: format!("ep-rec-cmd-{synth_ep_counter}"),
+                    key_id,
+                    key_path: fields.key_path,
+                    platform: guess_platform(&inferred_host, &[]),
+                    hostname: inferred_host,
+                    port: fields.port,
+                    user: "git".to_string(),
+                    aliases: Vec::new(),
+                    is_default_host: false,
+                    identities_only: true,
+                    use_keychain: fields.use_keychain,
+                    add_keys_to_agent: fields.add_keys_to_agent,
+                    proxy_jump: fields.proxy_jump,
+                    proxy_command: fields.proxy_command,
+                    custom_key_settings_url: None,
+                });
+                synth_ep_counter += 1;
+            }
+        }
+    }
+
+    // 4. Reconstruct `hasconfig:remote.*.url:` scopes (AllHost / AliasOnly / OwnerGroup / SingleRepo)
+    //    or preserve unmatched patterns as `custom_rules`.
+    let mut custom_rules: Vec<CustomRule> = Vec::new();
+    let mut custom_rule_counter = 1usize;
+
+    for (pid, prof) in profiles_map.iter_mut() {
+        let mut had_any_remote_pat = false;
+        if let Some(pats) = profile_remote_pats.get(pid) {
+            had_any_remote_pat = !pats.is_empty();
+            // Track reconstructed scopes keyed by endpoint index
+            struct EndpointScopeAcc {
+                all_host_protos: Vec<Protocol>,
+                all_host_matched_hostname: bool,
+                all_host_matched_alias: bool,
+                owners: BTreeMap<String, (String, bool)>,
+                owner_protos: Vec<Protocol>,
+                repos: BTreeMap<String, (String, bool)>,
+                repo_protos: Vec<Protocol>,
+            }
+            let mut per_ep: BTreeMap<usize, EndpointScopeAcc> = BTreeMap::new();
+
+            let find_ep_idx = |host: &str, port: Option<u16>, eps: &[SshEndpoint]| -> Option<usize> {
+                // Prefer exact alias match first, then hostname+port, then hostname
+                eps.iter()
+                    .position(|e| e.aliases.iter().any(|a| a.eq_ignore_ascii_case(host)))
+                    .or_else(|| {
+                        port.and_then(|p| {
+                            eps.iter()
+                                .position(|e| e.hostname.eq_ignore_ascii_case(host) && e.port == p)
+                        })
+                    })
+                    .or_else(|| {
+                        eps.iter()
+                            .position(|e| e.hostname.eq_ignore_ascii_case(host))
+                    })
+            };
+
+            let insert_case_folded =
+                |map: &mut BTreeMap<String, (String, bool)>, raw_val: &str| {
+                    let key = raw_val.to_lowercase();
+                    map.entry(key)
+                        .and_modify(|(canonical, ci)| {
+                            if canonical != raw_val {
+                                *ci = true;
+                                // Prefer the mixed-case variant as the primary value
+                                if canonical.chars().all(|c| !c.is_uppercase())
+                                    && raw_val.chars().any(|c| c.is_uppercase())
+                                {
+                                    *canonical = raw_val.to_string();
+                                }
+                            }
+                        })
+                        .or_insert_with(|| (raw_val.to_string(), false));
+                };
+
+            for raw_pat in pats {
+                match parse_managed_remote_url_pattern(raw_pat) {
+                    RecoveredRemotePat::AllHost { host, port, proto } => {
+                        if let Some(ep_idx) = find_ep_idx(&host, port, &prof.endpoints) {
+                            let ep = &prof.endpoints[ep_idx];
+                            let acc = per_ep.entry(ep_idx).or_insert_with(|| EndpointScopeAcc {
+                                all_host_protos: Vec::new(),
+                                all_host_matched_hostname: false,
+                                all_host_matched_alias: false,
+                                owners: BTreeMap::new(),
+                                owner_protos: Vec::new(),
+                                repos: BTreeMap::new(),
+                                repo_protos: Vec::new(),
+                            });
+                            push_unique_protocol(&mut acc.all_host_protos, proto);
+                            if ep.hostname.eq_ignore_ascii_case(&host) {
+                                acc.all_host_matched_hostname = true;
+                            }
+                            if ep.aliases.iter().any(|a| a.eq_ignore_ascii_case(&host)) {
+                                acc.all_host_matched_alias = true;
+                            }
+                        } else {
+                            custom_rules.push(CustomRule {
+                                id: format!("cr-rec-{custom_rule_counter}"),
+                                profile_id: prof.id.clone(),
+                                kind: RuleKind::RemoteUrl,
+                                pattern: raw_pat.clone(),
+                                enabled: true,
+                            });
+                            custom_rule_counter += 1;
+                        }
+                    }
+                    RecoveredRemotePat::OwnerGroup {
+                        host,
+                        port,
+                        owner,
+                        proto,
+                    } => {
+                        if let Some(ep_idx) = find_ep_idx(&host, port, &prof.endpoints) {
+                            let acc = per_ep.entry(ep_idx).or_insert_with(|| EndpointScopeAcc {
+                                all_host_protos: Vec::new(),
+                                all_host_matched_hostname: false,
+                                all_host_matched_alias: false,
+                                owners: BTreeMap::new(),
+                                owner_protos: Vec::new(),
+                                repos: BTreeMap::new(),
+                                repo_protos: Vec::new(),
+                            });
+                            insert_case_folded(&mut acc.owners, &owner);
+                            push_unique_protocol(&mut acc.owner_protos, proto);
+                        } else {
+                            custom_rules.push(CustomRule {
+                                id: format!("cr-rec-{custom_rule_counter}"),
+                                profile_id: prof.id.clone(),
+                                kind: RuleKind::RemoteUrl,
+                                pattern: raw_pat.clone(),
+                                enabled: true,
+                            });
+                            custom_rule_counter += 1;
+                        }
+                    }
+                    RecoveredRemotePat::SingleRepo {
+                        host,
+                        port,
+                        repo,
+                        proto,
+                    } => {
+                        if let Some(ep_idx) = find_ep_idx(&host, port, &prof.endpoints) {
+                            let acc = per_ep.entry(ep_idx).or_insert_with(|| EndpointScopeAcc {
+                                all_host_protos: Vec::new(),
+                                all_host_matched_hostname: false,
+                                all_host_matched_alias: false,
+                                owners: BTreeMap::new(),
+                                owner_protos: Vec::new(),
+                                repos: BTreeMap::new(),
+                                repo_protos: Vec::new(),
+                            });
+                            insert_case_folded(&mut acc.repos, &repo);
+                            push_unique_protocol(&mut acc.repo_protos, proto);
+                        } else {
+                            custom_rules.push(CustomRule {
+                                id: format!("cr-rec-{custom_rule_counter}"),
+                                profile_id: prof.id.clone(),
+                                kind: RuleKind::RemoteUrl,
+                                pattern: raw_pat.clone(),
+                                enabled: true,
+                            });
+                            custom_rule_counter += 1;
+                        }
+                    }
+                    RecoveredRemotePat::Custom(pat_str) => {
+                        custom_rules.push(CustomRule {
+                            id: format!("cr-rec-{custom_rule_counter}"),
+                            profile_id: prof.id.clone(),
+                            kind: RuleKind::RemoteUrl,
+                            pattern: pat_str,
+                            enabled: true,
+                        });
+                        custom_rule_counter += 1;
+                    }
+                }
+            }
+
+            for (ep_idx, acc) in per_ep {
+                let ep = &prof.endpoints[ep_idx];
+                let ep_id = ep.id.clone();
+                if !acc.all_host_protos.is_empty() {
+                    let kind = if acc.all_host_matched_alias
+                        && !acc.all_host_matched_hostname
+                        && ep.is_default_host
+                    {
+                        ScopeKind::AliasOnly
+                    } else {
+                        ScopeKind::AllHost
+                    };
+                    prof.scopes.push(MatchScope {
+                        id: format!("scope-host-{}", prof.scopes.len() + 1),
+                        endpoint_id: Some(ep_id.clone()),
+                        kind,
+                        values: Vec::new(),
+                        protocols: acc.all_host_protos,
+                        case_insensitive_variants: false,
+                        auto_rewrite_url: false,
+                        enabled: true,
+                    });
+                }
+                if !acc.owners.is_empty() {
+                    let values: Vec<String> = acc.owners.values().map(|(v, _)| v.clone()).collect();
+                    let ci = acc.owners.values().any(|(_, c)| *c);
+                    let auto_rewrite = values.iter().any(|v| {
+                        has_matching_instead_of(
+                            &parsed_git.managed_instead_ofs,
+                            ep,
+                            ScopeKind::OwnerGroup,
+                            v,
+                        )
+                    });
+                    prof.scopes.push(MatchScope {
+                        id: format!("scope-owner-{}", prof.scopes.len() + 1),
+                        endpoint_id: Some(ep_id.clone()),
+                        kind: ScopeKind::OwnerGroup,
+                        values,
+                        protocols: acc.owner_protos,
+                        case_insensitive_variants: ci,
+                        auto_rewrite_url: auto_rewrite,
+                        enabled: true,
+                    });
+                }
+                if !acc.repos.is_empty() {
+                    let values: Vec<String> = acc.repos.values().map(|(v, _)| v.clone()).collect();
+                    let ci = acc.repos.values().any(|(_, c)| *c);
+                    let auto_rewrite = values.iter().any(|v| {
+                        has_matching_instead_of(
+                            &parsed_git.managed_instead_ofs,
+                            ep,
+                            ScopeKind::SingleRepo,
+                            v,
+                        )
+                    });
+                    prof.scopes.push(MatchScope {
+                        id: format!("scope-repo-{}", prof.scopes.len() + 1),
+                        endpoint_id: Some(ep_id),
+                        kind: ScopeKind::SingleRepo,
+                        values,
+                        protocols: acc.repo_protos,
+                        case_insensitive_variants: ci,
+                        auto_rewrite_url: auto_rewrite,
+                        enabled: true,
+                    });
+                }
+            }
+        }
+
+        // Only synthesize fallback AllHost scopes when a recovered SSH-only profile has no rules at all
+        if !had_any_remote_pat && prof.scopes.is_empty() && !prof.endpoints.is_empty() {
+            let ep_ids: Vec<String> = prof.endpoints.iter().map(|e| e.id.clone()).collect();
+            for ep_id in ep_ids {
+                prof.scopes.push(MatchScope {
+                    id: format!("scope-host-{}", prof.scopes.len() + 1),
+                    endpoint_id: Some(ep_id),
+                    kind: ScopeKind::AllHost,
+                    values: Vec::new(),
+                    protocols: vec![Protocol::Ssh, Protocol::Scp, Protocol::Https],
+                    case_insensitive_variants: false,
+                    auto_rewrite_url: false,
+                    enabled: true,
+                });
+            }
+        }
     }
 
     let protection_mode = match &parsed_git.global_user {
@@ -1061,7 +1772,17 @@ pub fn recover_managed_config(
     let profiles: Vec<Profile> = profiles_map.into_values().collect();
     let managed_profile_ids = profiles.iter().map(|p| p.id.clone()).collect();
     let default_profile_id = if protection_mode == ProtectionMode::DefaultFallback {
-        profiles.first().map(|p| p.id.clone())
+        parsed_git
+            .global_user
+            .as_ref()
+            .and_then(|gu| gu.email.as_deref())
+            .and_then(|em| {
+                profiles
+                    .iter()
+                    .find(|p| p.git_user_email.eq_ignore_ascii_case(em))
+                    .map(|p| p.id.clone())
+            })
+            .or_else(|| profiles.first().map(|p| p.id.clone()))
     } else {
         None
     };
@@ -1070,7 +1791,7 @@ pub fn recover_managed_config(
         protection_mode,
         default_profile_id,
         profiles,
-        custom_rules: Vec::new(),
+        custom_rules,
         managed_profile_ids,
         disabled_rule_conditions: Vec::new(),
         rule_order: Vec::new(),
@@ -1230,5 +1951,427 @@ Host gitlab-corp
         assert_eq!(recovered.ssh_hosts[0].id, "host-db-1");
         assert_eq!(recovered.ssh_hosts[0].name, "Prod DB (Tokyo)");
         assert_eq!(recovered.ssh_hosts[0].alias, "prod-db");
+    }
+
+    #[test]
+    fn recovers_full_scenario_d_scopes_signing_insteadof_ssh_command_and_gitdir_profiles() {
+        use crate::core::generator::{
+            compile_rules_with_home, generate_gitconfig_managed_inner, generate_identity_file,
+            generate_ssh_managed_inner,
+        };
+        use crate::core::managed_block::upsert_managed_block;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let gd = home.join(".gitconfig.d");
+        std::fs::create_dir_all(&gd).unwrap();
+
+        let cfg = ManagedConfig {
+            protection_mode: ProtectionMode::DefaultFallback,
+            default_profile_id: Some("work".to_string()),
+            profiles: vec![
+                Profile {
+                    id: "personal".to_string(),
+                    name: "Personal (Home)".to_string(),
+                    color: "#3b82f6".to_string(),
+                    git_user_name: "Alice".to_string(),
+                    git_user_email: "alice@example.com".to_string(),
+                    route_strategy: RouteStrategy::SshAlias,
+                    enabled: true,
+                    endpoints: vec![SshEndpoint {
+                        id: "ep-p".to_string(),
+                        key_id: "id_ed25519_alice".to_string(),
+                        key_path: "~/.ssh/id_ed25519_alice".to_string(),
+                        platform: PlatformKind::Github,
+                        hostname: "github.com".to_string(),
+                        port: 22,
+                        user: "git".to_string(),
+                        aliases: vec![],
+                        is_default_host: true,
+                        identities_only: true,
+                        use_keychain: false,
+                        add_keys_to_agent: false,
+                        proxy_jump: None,
+                        proxy_command: None,
+                        custom_key_settings_url: None,
+                    }],
+                    scopes: vec![MatchScope {
+                        id: "sc-dir".to_string(),
+                        endpoint_id: None,
+                        kind: ScopeKind::Gitdir,
+                        values: vec!["~/personal/".to_string()],
+                        protocols: vec![],
+                        case_insensitive_variants: false,
+                        auto_rewrite_url: false,
+                        enabled: true,
+                    }],
+                    sign_commits: true,
+                    signing_key_path: Some("~/.ssh/id_ed25519_alice.pub".to_string()),
+                    notes: None,
+                },
+                Profile {
+                    id: "work".to_string(),
+                    name: "Work Org".to_string(),
+                    color: "#10b981".to_string(),
+                    git_user_name: "Alice Work".to_string(),
+                    git_user_email: "alice@corp.example.com".to_string(),
+                    route_strategy: RouteStrategy::SshAlias,
+                    enabled: true,
+                    endpoints: vec![SshEndpoint {
+                        id: "ep-w".to_string(),
+                        key_id: "id_ed25519_work".to_string(),
+                        key_path: "~/.ssh/id_ed25519_work".to_string(),
+                        platform: PlatformKind::Github,
+                        hostname: "github.com".to_string(),
+                        port: 22,
+                        user: "git".to_string(),
+                        aliases: vec!["github-work".to_string()],
+                        is_default_host: false,
+                        identities_only: true,
+                        use_keychain: false,
+                        add_keys_to_agent: false,
+                        proxy_jump: None,
+                        proxy_command: None,
+                        custom_key_settings_url: None,
+                    }],
+                    scopes: vec![MatchScope {
+                        id: "sc-org".to_string(),
+                        endpoint_id: Some("ep-w".to_string()),
+                        kind: ScopeKind::OwnerGroup,
+                        values: vec!["AcmeOrg".to_string()],
+                        protocols: vec![Protocol::Scp, Protocol::Ssh],
+                        case_insensitive_variants: true,
+                        auto_rewrite_url: true,
+                        enabled: true,
+                    }],
+                    sign_commits: false,
+                    signing_key_path: None,
+                    notes: None,
+                },
+                Profile {
+                    id: "cmd".to_string(),
+                    name: "Cmd Repo".to_string(),
+                    color: "#8b5cf6".to_string(),
+                    git_user_name: "Carol".to_string(),
+                    git_user_email: "carol@example.com".to_string(),
+                    route_strategy: RouteStrategy::SshCommand,
+                    enabled: true,
+                    endpoints: vec![SshEndpoint {
+                        id: "ep-c".to_string(),
+                        key_id: "id_ed25519_carol".to_string(),
+                        key_path: "~/.ssh/id_ed25519_carol".to_string(),
+                        platform: PlatformKind::Github,
+                        hostname: "github.com".to_string(),
+                        port: 22,
+                        user: "git".to_string(),
+                        aliases: vec![],
+                        is_default_host: false,
+                        identities_only: true,
+                        use_keychain: false,
+                        add_keys_to_agent: false,
+                        proxy_jump: Some("bastion".to_string()),
+                        proxy_command: None,
+                        custom_key_settings_url: None,
+                    }],
+                    scopes: vec![MatchScope {
+                        id: "sc-repo".to_string(),
+                        endpoint_id: Some("ep-c".to_string()),
+                        kind: ScopeKind::SingleRepo,
+                        values: vec!["carol/secret".to_string()],
+                        protocols: vec![Protocol::Scp],
+                        case_insensitive_variants: false,
+                        auto_rewrite_url: false,
+                        enabled: true,
+                    }],
+                    sign_commits: false,
+                    signing_key_path: None,
+                    notes: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        for p in &cfg.profiles {
+            std::fs::write(gd.join(&p.id), generate_identity_file(p)).unwrap();
+        }
+        let rules = compile_rules_with_home(&cfg, Some(home));
+        let ssh_full = upsert_managed_block("", &generate_ssh_managed_inner(&cfg)).unwrap();
+        let git_full = upsert_managed_block("", &generate_gitconfig_managed_inner(&cfg, &rules)).unwrap();
+
+        let report = discover_environment(Some(&ssh_full), Some(&git_full), home, 3);
+        let rec = report.recovered_config.expect("expected Scenario D recovery");
+
+        // Must have exact 3 profiles (no duplicate empty profile spawned for gitdir-only `personal`)
+        assert_eq!(rec.profiles.len(), 3);
+        assert_eq!(rec.protection_mode, ProtectionMode::DefaultFallback);
+        assert_eq!(rec.default_profile_id.as_deref(), Some("work"));
+
+        let rec_p = rec.profiles.iter().find(|p| p.id == "personal").unwrap();
+        assert_eq!(rec_p.name, "Personal (Home)");
+        assert_eq!(rec_p.endpoints.len(), 1);
+        assert!(rec_p.sign_commits);
+        assert_eq!(
+            rec_p.signing_key_path.as_deref(),
+            Some("~/.ssh/id_ed25519_alice.pub")
+        );
+        assert!(rec_p.scopes.iter().any(|s| s.kind == ScopeKind::Gitdir));
+        assert!(!rec_p.scopes.iter().any(|s| s.kind == ScopeKind::AllHost));
+
+        let rec_w = rec.profiles.iter().find(|p| p.id == "work").unwrap();
+        assert_eq!(rec_w.name, "Work Org");
+        let owner_sc = rec_w
+            .scopes
+            .iter()
+            .find(|s| s.kind == ScopeKind::OwnerGroup)
+            .expect("expected OwnerGroup recovered");
+        assert!(owner_sc.case_insensitive_variants);
+        assert!(owner_sc.auto_rewrite_url);
+        assert!(owner_sc.values.iter().any(|v| v == "AcmeOrg"));
+
+        let rec_c = rec.profiles.iter().find(|p| p.id == "cmd").unwrap();
+        assert_eq!(rec_c.route_strategy, RouteStrategy::SshCommand);
+        assert_eq!(rec_c.endpoints.len(), 1);
+        assert_eq!(rec_c.endpoints[0].key_path, "~/.ssh/id_ed25519_carol");
+        assert_eq!(rec_c.endpoints[0].proxy_jump.as_deref(), Some("bastion"));
+        assert!(rec_c.scopes.iter().any(|s| s.kind == ScopeKind::SingleRepo));
+    }
+
+    #[test]
+    fn handles_multi_path_include_if_without_overlapping_header_ranges() {
+        let git = "[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.gitconfig-a\n\tpath = ~/.gitconfig-b\n";
+        let parsed = parse_gitconfig(git, Path::new("/tmp/fake-home"));
+        assert_eq!(parsed.include_ifs.len(), 2);
+        // Each multi-path entry targets ONLY its own line, never the shared header or sibling
+        assert_eq!(parsed.include_ifs[0].line_range, LineRange { start: 1, end: 1 });
+        assert_eq!(parsed.include_ifs[1].line_range, LineRange { start: 2, end: 2 });
+    }
+
+    #[test]
+    fn parses_ssh_config_include_match_multi_pattern_quoted_identity_and_malformed_lines() {
+        let ssh = "\
+Include config.d/*\r\n\
+\r\n\
+Host github.com github-work \"work alias\"\r\n\
+    HostName=github.com # inline comment\r\n\
+    User \"git\"\r\n\
+    Port=2222\r\n\
+    IdentityFile \"~/.ssh/my work key\"\r\n\
+    IdentityFile ~/.ssh/id_backup\r\n\
+    IdentitiesOnly yes\r\n\
+    ProxyJump bastion-1\r\n\
+    Include extra.conf\r\n\
+\r\n\
+Match host *.corp.internal exec \"true\"\r\n\
+    User match-only-user\r\n\
+    IdentityFile ~/.ssh/should_not_bleed\r\n\
+\r\n\
+Host prod-box\r\n\
+    HostName 10.20.30.40\r\n\
+    Port not-a-number\r\n\
+    HostName\r\n\
+    User deploy\r\n\
+    ServerAliveInterval 45\r\n";
+
+        let hosts = parse_ssh_config(ssh, &HashSet::new());
+        assert_eq!(hosts.len(), 2);
+
+        let gh = &hosts[0];
+        assert_eq!(gh.patterns, vec!["github.com", "github-work", "work alias"]);
+        assert_eq!(gh.hostname.as_deref(), Some("github.com"));
+        assert_eq!(gh.user.as_deref(), Some("git"));
+        assert_eq!(gh.port, 2222);
+        assert_eq!(
+            gh.identity_files,
+            vec!["~/.ssh/my work key", "~/.ssh/id_backup"]
+        );
+        assert!(gh.identities_only);
+        assert_eq!(gh.proxy_jump.as_deref(), Some("bastion-1"));
+        assert_eq!(gh.category, SshHostCategory::GitHost);
+        // Must NOT have absorbed directives from the following Match block
+        assert!(!gh
+            .identity_files
+            .iter()
+            .any(|p| p.contains("should_not_bleed")));
+
+        let prod = &hosts[1];
+        assert_eq!(prod.patterns, vec!["prod-box"]);
+        assert_eq!(prod.hostname.as_deref(), Some("10.20.30.40"));
+        assert_eq!(prod.port, 22); // invalid port ignored, stays default 22
+        assert_eq!(prod.user.as_deref(), Some("deploy"));
+        assert_eq!(prod.server_alive_interval, Some(45));
+        assert_eq!(prod.category, SshHostCategory::NonGitHost);
+    }
+
+    #[test]
+    fn guards_external_include_if_against_symlinks_oversize_and_private_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // 1. Valid regular include file
+        let valid_inc = home.join(".gitconfig-valid");
+        std::fs::write(
+            &valid_inc,
+            "[user]\n\tname = Valid User\n\temail = valid@example.com\n\tsigningKey = ~/.ssh/id_ed25519.pub\n[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[core]\n\tsshCommand = ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes\n",
+        )
+        .unwrap();
+
+        // 2. Oversized (> 64 KB) include file
+        let big_inc = home.join(".gitconfig-big");
+        let mut big_content = "[user]\n\tname = Big User\n\temail = big@example.com\n".to_string();
+        big_content.push_str(&"#".repeat(70_000));
+        std::fs::write(&big_inc, big_content).unwrap();
+
+        // 3. Private-key-tainted include file
+        let key_inc = home.join(".gitconfig-key");
+        std::fs::write(
+            &key_inc,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n[user]\n\tname = Leak\n",
+        )
+        .unwrap();
+
+        // 4. Symlinked include file (Unix)
+        #[cfg(unix)]
+        {
+            let target = home.join("secret-target");
+            std::fs::write(&target, "[user]\n\tname = Symlinked\n\temail = sym@example.com\n")
+                .unwrap();
+            std::os::unix::fs::symlink(&target, home.join(".gitconfig-sym")).unwrap();
+        }
+
+        let mut gitconfig = String::from(
+            "[includeIf \"gitdir:~/valid/\"]\n\tpath = ~/.gitconfig-valid\n\
+             [includeIf \"gitdir:~/big/\"]\n\tpath = ~/.gitconfig-big\n\
+             [includeIf \"gitdir:~/key/\"]\n\tpath = ~/.gitconfig-key\n",
+        );
+        #[cfg(unix)]
+        gitconfig.push_str("[includeIf \"gitdir:~/sym/\"]\n\tpath = ~/.gitconfig-sym\n");
+
+        let parsed = parse_gitconfig(&gitconfig, home);
+        let find_cond = |c: &str| {
+            parsed
+                .include_ifs
+                .iter()
+                .find(|i| i.condition == c)
+                .unwrap_or_else(|| panic!("missing includeIf {c}"))
+        };
+
+        let inc_valid = find_cond("gitdir:~/valid/");
+        assert_eq!(inc_valid.resolved_name.as_deref(), Some("Valid User"));
+        assert_eq!(inc_valid.resolved_email.as_deref(), Some("valid@example.com"));
+        assert_eq!(
+            inc_valid.resolved_signing_key.as_deref(),
+            Some("~/.ssh/id_ed25519.pub")
+        );
+        assert!(inc_valid.resolved_gpg_sign);
+        assert!(inc_valid.resolved_gpg_format_ssh);
+        assert!(inc_valid
+            .resolved_ssh_command
+            .as_deref()
+            .is_some_and(|s| s.contains("id_ed25519")));
+
+        let inc_big = find_cond("gitdir:~/big/");
+        assert!(inc_big.resolved_name.is_none());
+        assert!(inc_big.resolved_email.is_none());
+
+        let inc_key = find_cond("gitdir:~/key/");
+        assert!(inc_key.resolved_name.is_none());
+
+        #[cfg(unix)]
+        {
+            let inc_sym = find_cond("gitdir:~/sym/");
+            assert!(inc_sym.resolved_name.is_none());
+            assert!(inc_sym.resolved_email.is_none());
+        }
+    }
+
+    #[test]
+    fn distinguishes_pre_and_post_managed_block_external_include_ifs() {
+        let git = "\
+[includeIf \"gitdir:~/before/\"]\r\n\
+\tpath = ~/.gitconfig-before\r\n\
+# >>> SSHift managed start (do not edit manually) >>>\r\n\
+[includeIf \"gitdir:~/managed/\"]\r\n\
+\tpath = ~/.gitconfig.d/work\r\n\
+# <<< SSHift managed end <<<\r\n\
+[includeIf \"hasconfig:remote.*.url:git@github.com:override/**\"]\r\n\
+\tpath = ~/.gitconfig-after\r\n";
+
+        let parsed = parse_gitconfig(git, Path::new("/tmp/fake-home"));
+        assert_eq!(parsed.include_ifs.len(), 3);
+        assert!(!parsed.include_ifs[0].in_managed_block);
+        assert!(!parsed.include_ifs[0].after_managed_block);
+        assert!(parsed.include_ifs[1].in_managed_block);
+        assert!(!parsed.include_ifs[1].after_managed_block);
+        assert!(!parsed.include_ifs[2].in_managed_block);
+        assert!(parsed.include_ifs[2].after_managed_block);
+    }
+
+    #[test]
+    fn recovers_gitdir_only_profile_without_endpoints_and_round_trips_stably() {
+        use crate::core::generator::{
+            compile_rules_with_home, generate_gitconfig_managed_inner, generate_identity_file,
+            generate_ssh_managed_inner,
+        };
+        use crate::core::managed_block::upsert_managed_block;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let gd = home.join(".gitconfig.d");
+        std::fs::create_dir_all(&gd).unwrap();
+
+        let cfg = ManagedConfig {
+            protection_mode: ProtectionMode::Strict,
+            default_profile_id: None,
+            profiles: vec![Profile {
+                id: "local-dir-only".to_string(),
+                name: "Local Only".to_string(),
+                color: "#06b6d4".to_string(),
+                git_user_name: "Dir User".to_string(),
+                git_user_email: "dir@example.com".to_string(),
+                route_strategy: RouteStrategy::SshAlias,
+                enabled: true,
+                endpoints: vec![],
+                scopes: vec![MatchScope {
+                    id: "sc-dir".to_string(),
+                    endpoint_id: None,
+                    kind: ScopeKind::Gitdir,
+                    values: vec!["~/sandbox/".to_string()],
+                    protocols: vec![],
+                    case_insensitive_variants: false,
+                    auto_rewrite_url: false,
+                    enabled: true,
+                }],
+                sign_commits: false,
+                signing_key_path: None,
+                notes: None,
+            }],
+            ..Default::default()
+        };
+
+        for p in &cfg.profiles {
+            std::fs::write(gd.join(&p.id), generate_identity_file(p)).unwrap();
+        }
+        let rules = compile_rules_with_home(&cfg, Some(home));
+        let ssh_full = upsert_managed_block("", &generate_ssh_managed_inner(&cfg)).unwrap();
+        let git_full =
+            upsert_managed_block("", &generate_gitconfig_managed_inner(&cfg, &rules)).unwrap();
+
+        let report = discover_environment(Some(&ssh_full), Some(&git_full), home, 0);
+        let rec = report.recovered_config.expect("expected recovered config");
+        assert_eq!(rec.protection_mode, ProtectionMode::Strict);
+        assert_eq!(rec.profiles.len(), 1);
+        assert_eq!(rec.profiles[0].id, "local-dir-only");
+        assert_eq!(rec.profiles[0].git_user_name, "Dir User");
+        assert_eq!(rec.profiles[0].git_user_email, "dir@example.com");
+        assert!(rec.profiles[0].endpoints.is_empty());
+        assert_eq!(rec.profiles[0].scopes.len(), 1);
+        assert_eq!(rec.profiles[0].scopes[0].kind, ScopeKind::Gitdir);
+        assert_eq!(rec.profiles[0].scopes[0].values, vec!["~/sandbox/"]);
+
+        // Re-generating from recovered config produces identical managed gitconfig block
+        let rules2 = compile_rules_with_home(&rec, Some(home));
+        let git_full2 =
+            upsert_managed_block("", &generate_gitconfig_managed_inner(&rec, &rules2)).unwrap();
+        assert_eq!(git_full, git_full2);
     }
 }

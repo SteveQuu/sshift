@@ -72,3 +72,79 @@ impl Serialize for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn serializes_all_ipc_error_codes_and_messages() {
+        let io_err: AppError =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        let json_err: AppError = serde_json::from_str::<Value>("{bad").unwrap_err().into();
+
+        let cases: Vec<(AppError, &str, &str)> = vec![
+            (AppError::ReadOnlyMode, "READ_ONLY_MODE", "Read-only mode"),
+            (
+                AppError::ExternalModification("~/.ssh/config".to_string()),
+                "EXTERNAL_MODIFICATION",
+                "~/.ssh/config",
+            ),
+            (
+                AppError::Validation("invalid port".to_string()),
+                "VALIDATION_ERROR",
+                "invalid port",
+            ),
+            (
+                AppError::KeyInUse("Work (github.com)".to_string()),
+                "KEY_IN_USE",
+                "Work (github.com)",
+            ),
+            (
+                AppError::PassphraseRequired,
+                "PASSPHRASE_REQUIRED",
+                "Passphrase is required",
+            ),
+            (
+                AppError::NotFound("~/.ssh/missing".to_string()),
+                "NOT_FOUND",
+                "~/.ssh/missing",
+            ),
+            (
+                AppError::CommandFailed {
+                    cmd: "git".to_string(),
+                    detail: "exit 128".to_string(),
+                },
+                "COMMAND_FAILED",
+                "exit 128",
+            ),
+            (io_err, "IO_ERROR", "denied"),
+            (json_err, "JSON_ERROR", "JSON error"),
+            (
+                AppError::Other("unexpected failure".to_string()),
+                "INTERNAL_ERROR",
+                "unexpected failure",
+            ),
+        ];
+
+        for (err, expected_code, expected_substr) in cases {
+            assert_eq!(err.code(), expected_code);
+            let val = serde_json::to_value(&err).expect("AppError must serialize to JSON");
+            let obj = val.as_object().expect("serialized AppError must be JSON object");
+            assert_eq!(obj.len(), 2);
+            assert_eq!(
+                obj.get("code").and_then(Value::as_str),
+                Some(expected_code)
+            );
+            let msg = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .expect("message field must be a string");
+            assert!(
+                msg.contains(expected_substr),
+                "expected '{msg}' to contain '{expected_substr}'"
+            );
+        }
+    }
+}

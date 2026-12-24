@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, CheckCircle2, FolderGit2, XCircle } from "lucide-react";
 import { Badge, Button, Input, Label, Modal, Select } from "@/components/ui";
 import { api } from "@/lib/ipc";
-import { cn, parseBackendError, uid } from "@/lib/utils";
+import { cn, normalizeGitdirPath, parseBackendError, uid } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { RewriteUrlPreview, ScannedRepo } from "@/types/models";
 
@@ -85,7 +85,8 @@ export function RepoSwitchModal({
     setProfileId(initialProf?.id ?? "");
     const ep = initialProf?.endpoints[0];
     setEndpointId(ep?.id ?? "");
-    setPreferredAlias(ep?.aliases[0] ?? ep?.hostname ?? "");
+    const firstAlias = ep?.aliases.map((a) => a.trim()).find(Boolean);
+    setPreferredAlias(firstAlias ?? ep?.hostname.trim() ?? "");
     setRemoteName("origin");
     setPreferSshScheme(false);
     setWriteSshCmdManual(false);
@@ -98,16 +99,15 @@ export function RepoSwitchModal({
       selectedProfile.endpoints.find((e) => e.id === endpointId) ??
       selectedProfile.endpoints[0];
     if (ep && ep.id !== endpointId) setEndpointId(ep.id);
-    if (ep) {
-      const candidate = ep.aliases[0] ?? ep.hostname;
-      if (!ep.aliases.includes(preferredAlias) && ep.hostname !== preferredAlias) {
-        setPreferredAlias(candidate);
-      }
+    if (aliasOptions.length > 0 && !aliasOptions.includes(preferredAlias)) {
+      setPreferredAlias(aliasOptions[0]);
+    } else if (aliasOptions.length === 0 && preferredAlias !== "") {
+      setPreferredAlias("");
     }
     if (!writeSshCmdManual) {
       setWriteSshCmd(selectedProfile.routeStrategy === "ssh_command");
     }
-  }, [selectedProfile?.id, endpointId, writeSshCmdManual]);
+  }, [selectedProfile?.id, endpointId, aliasOptions, preferredAlias, writeSshCmdManual]);
 
   useEffect(() => {
     if (!open || strategy !== "rewrite_remote" || !selectedProfile || !selectedEp || repos.length === 0) {
@@ -154,10 +154,9 @@ export function RepoSwitchModal({
       const next = structuredClone(draft);
       const prof = next.profiles.find((p) => p.id === selectedProfile.id);
       if (!prof) return;
-      const newDirs = repos.map((r) => {
-        const clean = r.displayPath.replace(/\\/g, "/");
-        return clean.endsWith("/") ? clean : `${clean}/`;
-      });
+      const newDirs = repos
+        .map((r) => normalizeGitdirPath(r.displayPath))
+        .filter(Boolean);
       let gitdirScope = prof.scopes.find((s) => s.kind === "gitdir" && s.enabled);
       if (!gitdirScope) {
         gitdirScope = {

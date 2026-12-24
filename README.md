@@ -32,10 +32,11 @@
 
 ## 核心功能
 
-### 总览
+### 总览与桌面快捷键
 - 集中展示全局状态、账号档案 / SSH 密钥 / 生效规则 / 本地仓库数量以及异常提醒折叠列表。
 - 单行列出各账号 SSH 连通性，支持一键复制公钥、单账号测试与快捷跳转到关联密钥。
-- 自动探测本机 Git 版本、OpenSSH 版本、`~/.ssh` 目录权限及跳过托管的非 Git 主机数量。
+- 自动探测本机 Git 版本、OpenSSH 版本、`~/.ssh` 目录权限及跳过托管的非 Git 主机数量（可一键直达 **SSH 主机** 抽屉）。
+- 内置桌面快捷键与命令面板：**`⌘/Ctrl+K`** 唤起全局命令面板（快速跳转页面、搜索账号 / SSH 主机 / 密钥、复制公钥或触发操作），**`⌘/Ctrl+1–7`** 快速切换主导航页，**`⌘/Ctrl+R`** 刷新本机配置。
 
 ### 账号档案与工作台视图
 - 支持 **GitHub、GitLab、Gitee、Bitbucket** 与自建 Git 服务，提供 **工作台（Master-Detail 分栏）/ 卡片 / 表格** 三种视图切换（宽屏默认工作台视图，条目较多时自动展开搜索与筛选）。
@@ -58,7 +59,7 @@
 - SSH 主机抽屉内置紧凑型内联测试终端，支持 `ssh -T` / `ssh -Tv` 实时握手验证与日志复制。
 
 ### 独立 SSH 主机管理
-- 面向 VPS、Linux 服务器与跳板机的独立 **SSH 主机** 抽屉管理，**严格隔离于 `~/.ssh/config` 托管区块**，绝不污染 Git 配置与路由规则。
+- 面向 VPS、Linux 服务器与跳板机的独立 **SSH 主机** 管理，直接常驻 **左侧主导航栏**（并同步支持 `⌘/Ctrl+K` 命令面板打开），**严格隔离于 `~/.ssh/config` 托管区块**，绝不污染 Git 配置与路由规则。
 - 支持托管主机增删改查、启停开关、密钥用途隔离绑定、心跳保活（`ServerAliveInterval`）、`ProxyJump` / `ProxyCommand` 以及一键迁入 `~/.ssh/config` 块外已有服务器。
 - 支持 **一键拉起终端直连**、复制 `ssh <alias>` 命令、实时测试连通性，以及 **系统托盘「SSH 主机快捷连接」子菜单** 直接打开终端连接。
 
@@ -77,7 +78,7 @@
 - **实时命中模拟 / 追踪**：支持输入远程 URL（仅填到账号/组织前缀时自动补 `/` 试跑）或本机 Git 仓库目录（自动只读提取 `.git/config` 里的 `remote.*.url` 联合判定），显示实际胜出规则、SSH 通道与最终私钥。
 
 ### 本地仓库
-- 支持配置多个扫描根目录，批量识别每个仓库实际生效的提交身份来源（自动规则 / 单独配置 / 全局配置 / 未命中）、多远程地址、实际 SSH 密钥与规则冲突。
+- 支持配置多个扫描根目录，批量识别每个仓库实际生效的提交身份来源（自动规则 / 局部 `.git/config` / 全局配置 / 未命中）、多远程地址、实际 SSH 密钥与规则冲突。
 - **一键切换账号**（批量或单个）：可选改写远程地址别名、写入项目本地 `.git/config` 或补充目录匹配规则。
 - **恢复自动匹配**：安全移除项目 `.git/config` 内手动写死的 `user.name`、`user.email` 及 `core.sshCommand`（不影响代码、提交历史与远程仓库地址）。
 - **智能 Clone**：粘贴原始仓库地址自动匹配账号与别名，实时显示克隆进度并在完成后自动核验命中身份。
@@ -87,14 +88,14 @@
 ### 配置与备份
 - **配置文件（IDE 分栏只读查看）**：固定侧栏区分核心配置（`~/.ssh/config`、`~/.gitconfig`）与 `~/.gitconfig.d/` 账号片段；代码区提供逐行行号、托管区高亮、「全部 / 仅托管区」筛选、复制以及自动探测本机已安装编辑器外部打开。
 - **历史快照与回滚**：宽屏 Master-Detail 分栏实时对比当前文件与历史快照 Diff，支持强制 Diff 确认回滚（回滚前先自动备份当前配置）、单条删除、批量清理缓存（保留最近 5 条或全部清空）及打开快照目录。
-- **待应用变更**：支持 Unified / Split 两种视图预览未落盘草稿。
+- **待应用变更**：支持统一视图 / 左右分栏两种模式预览未落盘草稿。
 
 ### 防串号保护、迁移与外观
 - **三种防串号模式**：
   - `严格模式`（写入 `useConfigOnly = true`，未命中规则时禁止自动署名提交）
   - `默认兜底模式`（未命中规则时回退到指定的默认账号）
   - `只读观察模式`（锁定所有配置、密钥与快照写入操作）
-- **写入策略**：支持「折中方案」（日常保存即自动备份写入，高风险操作强制 Diff）与「全草稿模式」（暂存全部改动后统一预览应用）。
+- **写入策略**：支持「即时写入（高危确认）」（日常保存即自动备份写入，高风险操作强制 Diff）与「全草稿模式」（暂存全部改动后统一预览应用）。
 - **JSON 规则包导入 / 导出**：仅包含脱敏后的账号模板与路由规则（绝不含私钥与本机路径），支持合并或替换模式，适合换机或团队分发。
 - **默认终端自动检测与切换**：自动探测 macOS / Windows / Linux 本机已安装终端（如 Terminal、iTerm2、Ghostty、Warp、Kitty、Alacritty、WezTerm、Windows Terminal 等），可在 **设置** 与 **SSH 主机抽屉** 中随时切换，统一应用于 SSH 主机直连、托盘快捷连接、本地仓库与智能 Clone。
 - **外观与语言**：支持浅色 / 暗黑 / 跟随系统主题，以及简体中文 / English 双语切换。
@@ -172,7 +173,7 @@ SSHift 仅在配置文件中维护带起止标记的托管区块，区块外内�
 </details>
 
 <details>
-<summary><strong>本地仓库显示「单独配置」，点「恢复自动匹配」会删代码吗？</strong></summary>
+<summary><strong>本地仓库显示「局部 .git/config」，点「恢复自动匹配」会删代码吗？</strong></summary>
 
 不会。它表示该项目自己的 `.git/config` 里手动写死了 `user.name` / `user.email`（或 `core.sshCommand`），优先级高于全局自动规则。点击「恢复自动匹配」只会移除这几项本地覆写，交回 SSHift 规则统一管理，不会影响代码、提交历史或远程仓库地址。
 </details>
@@ -212,6 +213,9 @@ pnpm build
 # 仅前端类型检查
 pnpm typecheck
 
+# 运行前端单元测试（基于 Node 内置测试运行器，零额外测试依赖）
+pnpm test
+
 # 运行 Rust 单元测试与集成测试
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -223,11 +227,13 @@ pnpm tauri build
 
 ```text
 sshift/
+├── scripts/
+│   └── run-fe-tests.mjs        # 零依赖前端单元测试运行器（esbuild + node:test）
 ├── src/                        # React 19 + TypeScript + Tailwind CSS v4 + Zustand 前端
-│   ├── components/             # 通用基础组件、应用壳层、SshTestTerminal 实时测试终端、DiffViewer 与弹窗
+│   ├── components/             # 通用基础组件、应用壳层、CommandPalette 命令面板、SshTestTerminal、DiffViewer 与弹窗
 │   ├── features/
 │   │   ├── dashboard/          # 总览页
-│   │   ├── profiles/           # 账号档案页、ProfileWorkbench 工作台视图与编辑抽屉
+│   │   ├── profiles/           # 账号档案页、ProfileWorkbench 工作台视图、预填推导与编辑抽屉
 │   │   ├── ssh-hosts/          # 独立 SSH 主机抽屉管理与内联连接测试
 │   │   ├── keys/               # SSH 密钥管理页（导入、重命名、无损恢复 .pub）与生成抽屉
 │   │   ├── rules/              # 路由规则列表、交互式链路图与双 GitHub 示例
@@ -235,15 +241,16 @@ sshift/
 │   │   ├── config-diff/        # 配置文件查看器与历史快照回滚
 │   │   ├── settings/           # 外观、语言、默认终端、关闭策略、防串号与规则包导入导出
 │   │   └── onboarding/         # 首次只读探测与导入向导
-│   ├── lib/                    # Tauri IPC 封装、双语词典与工具函数
-│   └── stores/                 # Zustand 全局状态
+│   ├── lib/                    # Tauri IPC 封装、双语词典、工具函数及单元测试（*.test.ts）
+│   └── stores/                 # Zustand 全局状态及单元测试
 │       ├── appStore.ts         # 配置、密钥、扫描与界面主状态
 │       └── updaterStore.ts     # 应用内更新检查与安装状态
 ├── src-tauri/                  # Tauri 2 + Rust 后端
 │   ├── src/core/               # 配置解析、托管区块、规则编译、路由匹配、Diff 与校验
-│   ├── src/infra/              # 原子落盘、快照管理、权限修复与外部 CLI 调用
-│   ├── src/scanner/            # 本地仓库扫描、改写、智能 Clone 与本地项目推送
-│   ├── src/commands/           # Tauri IPC 命令定义
+│   ├── src/infra/              # 原子落盘、快照管理、权限修复
+│   │   └── cli_runner/         # 按职责拆分的外部 CLI 执行（keys / ssh_probe / terminals / tests）
+│   ├── src/scanner/            # 本地仓库扫描、改写、智能 Clone 与推送（scan / clone / publish / tests）
+│   ├── src/commands/           # 按领域拆分的 Tauri IPC 命令（config / keys / ssh / repos / snapshots / tests）
 │   └── src/tray.rs             # 系统托盘与窗口重建
 └── .github/workflows/          # CI 校验（ci.yml）与多平台草稿发版（release.yml）
 ```

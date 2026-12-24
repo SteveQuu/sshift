@@ -43,10 +43,16 @@ import {
   uid,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
-import type { OpenTargetApp, ParentMergeSuggestion, ScannedRepo } from "@/types/models";
+import type {
+  InstalledEditor,
+  OpenTargetApp,
+  ParentMergeSuggestion,
+  ScannedRepo,
+} from "@/types/models";
 
 export function ReposPage() {
   const { zh, t } = useI18n();
+  const health = useAppStore((s) => s.health);
   const settings = useAppStore((s) => s.settings);
   const draft = useAppStore((s) => s.draftConfig);
   const keys = useAppStore((s) => s.keys);
@@ -59,8 +65,11 @@ export function ReposPage() {
   const saveSettings = useAppStore((s) => s.saveSettings);
   const setShowCloneModal = useAppStore((s) => s.setShowCloneModal);
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
+  const navigateToProfile = useAppStore((s) => s.navigateToProfile);
+  const navigateToKey = useAppStore((s) => s.navigateToKey);
   const addToast = useAppStore((s) => s.addToast);
 
+  const [installedEditors, setInstalledEditors] = useState<InstalledEditor[] | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [switchTargets, setSwitchTargets] = useState<ScannedRepo[]>([]);
@@ -79,6 +88,73 @@ export function ReposPage() {
   const closeOpenMenu = useCallback(() => setOpenMenu(null), []);
 
   useTopOverlayEscape(openMenu !== null, closeOpenMenu);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void api
+      .listInstalledEditors()
+      .then((list) => {
+        if (!cancelled) setInstalledEditors(list);
+      })
+      .catch(() => {
+        // Safe fallback to static editor list
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const fileManagerLabel =
+    health?.os === "macos" ? t.repos.openFinder : t.repos.openExplorer;
+
+  const repoOpenMenuItems = useMemo(() => {
+    const baseItems: Array<{
+      target: OpenTargetApp;
+      label: string;
+      icon: React.ReactNode;
+    }> = [
+      {
+        target: "file_manager",
+        label: fileManagerLabel,
+        icon: <FolderOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
+      },
+      {
+        target: "terminal",
+        label: t.repos.openTerminal,
+        icon: <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
+      },
+    ];
+    const editorIds = installedEditors
+      ? new Set(installedEditors.map((e) => e.id.toLowerCase()))
+      : null;
+    const hasVsCode = editorIds?.has("vscode") ?? false;
+    const hasIdea = editorIds?.has("idea") ?? false;
+    const showBothFallback = !editorIds || (!hasVsCode && !hasIdea);
+    if (showBothFallback || hasVsCode) {
+      baseItems.push({
+        target: "vs_code",
+        label:
+          installedEditors?.find((e) => e.id.toLowerCase() === "vscode")?.name ??
+          t.repos.openVscode,
+        icon: <Code2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
+      });
+    }
+    if (showBothFallback || hasIdea) {
+      baseItems.push({
+        target: "idea",
+        label:
+          installedEditors?.find((e) => e.id.toLowerCase() === "idea")?.name ??
+          t.repos.openIdea,
+        icon: (
+          <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center font-mono text-[9.5px] font-bold text-muted-foreground">
+            IJ
+          </span>
+        ),
+      });
+    }
+    return baseItems;
+  }, [installedEditors, fileManagerLabel, t.repos.openTerminal, t.repos.openVscode, t.repos.openIdea]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -121,7 +197,6 @@ export function ReposPage() {
     });
   };
 
-  const health = useAppStore((s) => s.health);
   const committed = useAppStore((s) => s.committedConfig);
   const isReadOnly = committed.protectionMode === "read_only";
   const repos = scanResult?.repos ?? [];
@@ -378,12 +453,16 @@ export function ReposPage() {
           </Button>
           <Button
             variant="outline"
-            disabled={draft.profiles.length === 0}
+            disabled={committed.profiles.length === 0}
             title={
-              draft.profiles.length === 0
-                ? zh
-                  ? "请先新建至少一个账号档案"
-                  : "Create a profile first"
+              committed.profiles.length === 0
+                ? draft.profiles.length > 0
+                  ? zh
+                    ? "你有暂存中的草稿账号尚未写入磁盘，请先点击顶部「待应用」后再推送项目"
+                    : "Apply your staged draft profile(s) first before publishing"
+                  : zh
+                    ? "请先新建并应用至少一个账号档案"
+                    : "Create and apply a profile first"
                 : undefined
             }
             onClick={() => setPublishOpen(true)}
@@ -640,7 +719,7 @@ export function ReposPage() {
 
           {/* Batch Action Bar */}
           {selectedRepos.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-foreground/20 bg-card px-3.5 py-2 text-[12px] surface-control">
+            <div className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-foreground/20 bg-card/95 backdrop-blur-sm px-3.5 py-2 text-[12px] surface-control shadow-sm">
               <span className="font-medium text-foreground tabular-nums">
                 {t.repos.selectedCount}:{" "}
                 <strong className="font-mono">{selectedRepos.length}</strong>
@@ -704,8 +783,17 @@ export function ReposPage() {
               </Button>
             </Card>
           ) : filtered.length === 0 ? (
-            <Card className="px-6 py-12 text-center text-[12.5px] text-muted-foreground">
-              {t.repos.emptyFiltered}
+            <Card className="px-6 py-12 text-center space-y-3">
+              <p className="text-[12.5px] text-muted-foreground">{t.repos.emptyFiltered}</p>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() =>
+                  setFilter({ mode: "all", profileId: "", keyId: "", rootDir: "", query: "" })
+                }
+              >
+                {zh ? "清除筛选" : "Reset Filters"}
+              </Button>
             </Card>
           ) : (
             <div className="space-y-2">
@@ -790,17 +878,36 @@ export function ReposPage() {
                             <span className="text-[13.5px] font-semibold leading-tight">
                               {repo.name}
                             </span>
-                            {repo.matchedProfileName && (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-[1px] text-[10.5px] font-medium">
-                                <span
-                                  className="h-2 w-2 rounded-full"
-                                  style={{
-                                    backgroundColor: repo.matchedProfileColor || "#64748b",
-                                  }}
-                                />
-                                {repo.matchedProfileName}
-                              </span>
-                            )}
+                            {repo.matchedProfileName &&
+                              (repo.matchedProfileId &&
+                              draft.profiles.some((p) => p.id === repo.matchedProfileId) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => navigateToProfile(repo.matchedProfileId!)}
+                                  title={
+                                    zh ? "前往账号档案查看此账号" : "View profile in Profiles"
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-[1px] text-[10.5px] font-medium hover:border-foreground/35 hover:bg-accent cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                >
+                                  <span
+                                    className="h-2 w-2 rounded-full"
+                                    style={{
+                                      backgroundColor: repo.matchedProfileColor || "#64748b",
+                                    }}
+                                  />
+                                  {repo.matchedProfileName}
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-[1px] text-[10.5px] font-medium">
+                                  <span
+                                    className="h-2 w-2 rounded-full"
+                                    style={{
+                                      backgroundColor: repo.matchedProfileColor || "#64748b",
+                                    }}
+                                  />
+                                  {repo.matchedProfileName}
+                                </span>
+                              ))}
                             {sourceBadge}
                             {repo.isWorktree && (
                               <Badge variant="outline">{t.repos.worktreeBadge}</Badge>
@@ -875,12 +982,25 @@ export function ReposPage() {
                                     +{repo.remotes.length - 1} {t.repos.remotesCount}
                                   </button>
                                 )}
-                                {primary.resolvedKeyId && (
-                                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
-                                    <KeyRound className="h-3 w-3" />
-                                    {primary.resolvedKeyId}
-                                  </span>
-                                )}
+                                {primary.resolvedKeyId &&
+                                  (keys.some((k) => k.id === primary.resolvedKeyId) ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => navigateToKey(primary.resolvedKeyId!)}
+                                      title={
+                                        zh ? "前往 SSH 密钥页查看此密钥" : "Inspect key in SSH Keys"
+                                      }
+                                      className="inline-flex items-center gap-1 rounded px-1 py-[0.5px] font-mono text-[10.5px] hover:bg-accent hover:text-foreground hover:underline underline-offset-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    >
+                                      <KeyRound className="h-3 w-3" />
+                                      {primary.resolvedKeyId}
+                                    </button>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                                      <KeyRound className="h-3 w-3" />
+                                      {primary.resolvedKeyId}
+                                    </span>
+                                  ))}
                               </>
                             ) : (
                               <span className="italic opacity-80">{t.repos.noRemotes}</span>
@@ -1069,7 +1189,7 @@ export function ReposPage() {
                     onClick={() =>
                       setFilter({ mode: "all", profileId: "", keyId: "", rootDir: "", query: "" })
                     }
-                    className="font-medium text-primary hover:underline underline-offset-2 cursor-pointer"
+                    className="font-medium text-link hover:underline underline-offset-2 cursor-pointer"
                   >
                     {zh ? "查看全部" : "Show all"}
                   </button>
@@ -1156,34 +1276,7 @@ export function ReposPage() {
             }}
             className="fixed z-[90] min-w-[172px] rounded-[9px] border border-border bg-popover p-1 text-[12px] text-popover-foreground surface-overlay"
           >
-            {(
-              [
-                {
-                  target: "file_manager" as OpenTargetApp,
-                  label: t.repos.openFinder,
-                  icon: <FolderOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
-                },
-                {
-                  target: "terminal" as OpenTargetApp,
-                  label: t.repos.openTerminal,
-                  icon: <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
-                },
-                {
-                  target: "vs_code" as OpenTargetApp,
-                  label: t.repos.openVscode,
-                  icon: <Code2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />,
-                },
-                {
-                  target: "idea" as OpenTargetApp,
-                  label: t.repos.openIdea,
-                  icon: (
-                    <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center font-mono text-[9.5px] font-bold text-muted-foreground">
-                      IJ
-                    </span>
-                  ),
-                },
-              ] as const
-            ).map((item) => (
+            {repoOpenMenuItems.map((item) => (
               <button
                 key={item.target}
                 type="button"

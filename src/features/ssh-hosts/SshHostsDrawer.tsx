@@ -37,9 +37,13 @@ import {
   cn,
   copyToClipboard,
   isGitPreferredKey,
+  keyRefMatchesKey,
+  matchSshKeyMeta,
   parseBackendError,
   uid,
 } from "@/lib/utils";
+
+const CUSTOM_HOST_KEY_VALUE = "__sshift_custom_host_key__";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { DiscoveredSshHost, SshHost } from "@/types/models";
 
@@ -86,7 +90,7 @@ function makeBlankHostForm(prefill?: {
     user: "root",
     keyId: prefill?.keyId ?? "",
     keyPath: prefill?.keyPath ?? "",
-    identitiesOnly: true,
+    identitiesOnly: Boolean(prefill?.keyPath?.trim()),
     useKeychain: false,
     addKeysToAgent: false,
     serverAliveInterval: "60",
@@ -147,7 +151,7 @@ export function SshHostsDrawer({
 }: {
   onOpenNewHostKey: (onCreated: (keyId: string, displayPath: string) => void) => void;
 }) {
-  const { zh } = useI18n();
+  const { zh, t } = useI18n();
   const open = useAppStore((s) => s.showSshHostsDrawer);
   const closeDrawer = useAppStore((s) => s.closeSshHostsDrawer);
   const consumePendingAction = useAppStore((s) => s.consumePendingSshHostAction);
@@ -189,8 +193,9 @@ export function SshHostsDrawer({
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [terminalHostId, setTerminalHostId] = useState<string | null>(null);
   const [terminalVerbose, setTerminalVerbose] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<SshHost | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const initialFormSnapshotRef = useRef<string>("");
 
   const highlightTimerRef = useRef<number | null>(null);
 
@@ -201,7 +206,9 @@ export function SshHostsDrawer({
     if (!open) {
       setMode("list");
       setEditingHostId(null);
-      setDeleteTarget(null);
+      setConfirmDiscardOpen(false);
+      setTerminalHostId(null);
+      setTerminalVerbose(false);
       setShowAllKeys(false);
       setManualKeyMode(false);
       setShowAdvanced(false);
@@ -210,8 +217,11 @@ export function SshHostsDrawer({
     void loadInstalledTerminals();
     const pending = consumePendingAction();
     if (pending.createWithKey) {
+      const nextForm = makeBlankHostForm(pending.createWithKey);
+      initialFormSnapshotRef.current = JSON.stringify(nextForm);
+      setConfirmDiscardOpen(false);
       setEditingHostId(null);
-      setForm(makeBlankHostForm(pending.createWithKey));
+      setForm(nextForm);
       setAliasTouched(false);
       setManualKeyMode(false);
       setShowAllKeys(false);
@@ -283,9 +293,15 @@ export function SshHostsDrawer({
     for (const p of draft.profiles) {
       if (!p.enabled) continue;
       for (const ep of p.endpoints) {
-        const claimed = [...(ep.isDefaultHost ? [ep.hostname] : []), ...ep.aliases].map((s) =>
-          s.trim().toLowerCase(),
-        );
+        const cleanAliases = ep.aliases.map((s) => s.trim()).filter(Boolean);
+        const implicitHost =
+          !ep.isDefaultHost && cleanAliases.length === 0 && p.routeStrategy !== "ssh_command";
+        const claimed = [
+          ...(ep.isDefaultHost || implicitHost ? [ep.hostname.trim()] : []),
+          ...cleanAliases,
+        ]
+          .filter(Boolean)
+          .map((s) => s.toLowerCase());
         if (claimed.includes(low)) {
           return {
             severity: "error" as const,
@@ -325,18 +341,18 @@ export function SshHostsDrawer({
 
   const matchedKey = useMemo(
     () =>
-      keys.find(
-        (k) =>
-          (form.keyId && k.id === form.keyId) ||
-          (form.keyPath && (k.displayPath === form.keyPath || k.path === form.keyPath)),
-      ) ?? null,
-    [keys, form.keyId, form.keyPath],
+      matchSshKeyMeta(keys, form.keyId, form.keyPath, {
+        os: health?.os,
+        homeDir: health?.homeDir,
+      }) ?? null,
+    [keys, form.keyId, form.keyPath, health?.os, health?.homeDir],
   );
 
-  const { visibleKeys, hiddenGitCount } = useMemo(() => {
+  const { visibleKeys, hiddenGitCount, unboundSshHostKeys } = useMemo(() => {
     let hidden = 0;
     const list = keys.filter((k) => {
       const isSelected = matchedKey?.id === k.id;
+      if (!k.hasPrivateKey && !isSelected) return false;
       if (showAllKeys || isSelected) return true;
       if (isGitPreferredKey(k)) {
         hidden++;
@@ -344,12 +360,39 @@ export function SshHostsDrawer({
       }
       return true;
     });
-    return { visibleKeys: list, hiddenGitCount: hidden };
+    const priorityOf = (k: (typeof keys)[number]) => {
+      const unboundHost =
+        k.hasPrivateKey &&
+        k.declaredPurpose === "ssh_host" &&
+        k.hostReferences.length === 0 &&
+        k.referencedBy.length === 0;
+      if (unboundHost) return 0;
+      if (k.declaredPurpose === "ssh_host" || k.hostReferences.length > 0) return 1;
+      if (!k.declaredPurpose && k.referencedBy.length === 0) return 2;
+      return 3;
+    };
+    const sorted = [...list].sort((a, b) => {
+      const pa = priorityOf(a);
+      const pb = priorityOf(b);
+      if (pa !== pb) return pa - pb;
+      return a.filename.localeCompare(b.filename);
+    });
+    const unbound = sorted.filter(
+      (k) =>
+        k.hasPrivateKey &&
+        k.declaredPurpose === "ssh_host" &&
+        k.hostReferences.length === 0 &&
+        k.referencedBy.length === 0,
+    );
+    return { visibleKeys: sorted, hiddenGitCount: hidden, unboundSshHostKeys: unbound };
   }, [keys, matchedKey, showAllKeys]);
 
   const openCreateForm = () => {
+    const nextForm = makeBlankHostForm();
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setConfirmDiscardOpen(false);
     setEditingHostId(null);
-    setForm(makeBlankHostForm());
+    setForm(nextForm);
     setAliasTouched(false);
     setManualKeyMode(false);
     setShowAllKeys(false);
@@ -358,13 +401,17 @@ export function SshHostsDrawer({
   };
 
   const openEditForm = (host: SshHost) => {
+    const nextForm = hostToForm(host);
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setConfirmDiscardOpen(false);
     setEditingHostId(host.id);
-    setForm(hostToForm(host));
+    setForm(nextForm);
     setAliasTouched(true);
-    const hasMatch = keys.some(
-      (k) =>
-        (host.keyId && k.id === host.keyId) ||
-        (host.keyPath && (k.displayPath === host.keyPath || k.path === host.keyPath)),
+    const hasMatch = Boolean(
+      matchSshKeyMeta(keys, host.keyId, host.keyPath, {
+        os: health?.os,
+        homeDir: health?.homeDir,
+      }),
     );
     setManualKeyMode(Boolean(host.keyPath.trim()) && !hasMatch);
     setShowAllKeys(false);
@@ -378,6 +425,21 @@ export function SshHostsDrawer({
       ),
     );
     setMode("form");
+  };
+
+  const isFormDirty = useMemo(
+    () => mode === "form" && JSON.stringify(form) !== initialFormSnapshotRef.current,
+    [mode, form],
+  );
+
+  const requestExitForm = () => {
+    if (saving) return;
+    if (isFormDirty) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    setMode("list");
+    setEditingHostId(null);
   };
 
   const formValidation = useMemo(() => {
@@ -407,10 +469,30 @@ export function SshHostsDrawer({
     }
 
     let keyPathError: string | null = null;
-    if (form.keyPath.includes('"')) {
+    const trimmedKeyPath = form.keyPath.trim().replace(/^["']+|["']+$/g, "");
+    if (form.keyPath.includes('"') || /[\r\n\0]/.test(form.keyPath)) {
       keyPathError = zh
-        ? '密钥路径不能包含双引号 (")'
-        : 'Key path cannot contain double quotes (")';
+        ? '密钥路径不能包含双引号 (") 或换行符'
+        : 'Key path cannot contain double quotes (") or control characters';
+    } else if (trimmedKeyPath.toLowerCase().endsWith(".pub")) {
+      keyPathError = zh
+        ? "不能将 .pub 公钥文件作为私钥路径，请选择对应的私钥"
+        : "Cannot use a .pub public key file as IdentityFile; select the private key instead";
+    } else if (matchedKey && !matchedKey.hasPrivateKey) {
+      keyPathError = zh
+        ? "该密钥仅含 .pub 公钥，缺少私钥文件，无法用于 SSH 登录"
+        : "This key is public-key only (.pub) and cannot be used for SSH login";
+    }
+
+    let serverAliveError: string | null = null;
+    const aliveStr = form.serverAliveInterval.trim();
+    if (aliveStr !== "") {
+      const aliveNum = Number(aliveStr);
+      if (!/^\d+$/.test(aliveStr) || !Number.isInteger(aliveNum) || aliveNum < 0 || aliveNum > 3600) {
+        serverAliveError = zh
+          ? "心跳保活间隔需为 0–3600 的整数（留空或 0 表示禁用）"
+          : "ServerAliveInterval must be an integer between 0 and 3600";
+      }
     }
 
     let reason: string | null = null;
@@ -430,6 +512,8 @@ export function SshHostsDrawer({
       reason = portError;
     } else if (keyPathError) {
       reason = keyPathError;
+    } else if (serverAliveError) {
+      reason = serverAliveError;
     }
 
     return {
@@ -439,8 +523,9 @@ export function SshHostsDrawer({
       userError,
       portError,
       keyPathError,
+      serverAliveError,
     };
-  }, [form, aliasConflict, zh]);
+  }, [form, aliasConflict, matchedKey, zh]);
   const formValid = formValidation.valid;
 
   const handleSaveHost = async () => {
@@ -448,9 +533,12 @@ export function SshHostsDrawer({
     setSaving(true);
     try {
       const portNum = Math.min(65535, Math.max(1, Number(form.port || "22") || 22));
-      const aliveNum = form.serverAliveInterval.trim()
-        ? Math.max(0, Number(form.serverAliveInterval.trim()) || 0)
-        : 0;
+      const aliveStr = form.serverAliveInterval.trim();
+      const parsedAlive = aliveStr ? Math.floor(Number(aliveStr)) : 0;
+      const aliveNum =
+        Number.isFinite(parsedAlive) && parsedAlive > 0
+          ? Math.min(3600, parsedAlive)
+          : 0;
       const cleanAlias = form.alias.trim();
       const nextHost: SshHost = {
         id: editingHostId ?? form.id,
@@ -482,12 +570,20 @@ export function SshHostsDrawer({
         nextConfig.sshHosts.push(nextHost);
       }
       // If a previously untagged key is bound to an SSH host, remember its ssh_host purpose
-      if (nextHost.keyId && !nextConfig.keyPurposes[nextHost.keyId]) {
+      const boundKeyMeta = nextHost.keyId
+        ? keys.find((k) => k.id === nextHost.keyId)
+        : undefined;
+      if (boundKeyMeta && !nextConfig.keyPurposes[boundKeyMeta.id]) {
         const boundToGit = nextConfig.profiles.some((p) =>
-          p.endpoints.some((e) => e.keyId === nextHost.keyId),
+          p.endpoints.some((e) =>
+            keyRefMatchesKey(boundKeyMeta, e.keyId, e.keyPath, {
+              caseInsensitive: health?.os !== "linux",
+              homeDir: health?.homeDir,
+            }),
+          ),
         );
         if (!boundToGit) {
-          nextConfig.keyPurposes[nextHost.keyId] = "ssh_host";
+          nextConfig.keyPurposes[boundKeyMeta.id] = "ssh_host";
         }
       }
 
@@ -528,10 +624,8 @@ export function SshHostsDrawer({
     });
   };
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget || actionBlocked) return;
-    const target = deleteTarget;
-    setDeleteTarget(null);
+  const handleDeleteHost = async (target: SshHost) => {
+    if (actionBlocked) return;
     const nextConfig = structuredClone(draft);
     nextConfig.sshHosts = (nextConfig.sshHosts ?? []).filter((h) => h.id !== target.id);
     await commitOrStage({
@@ -546,9 +640,12 @@ export function SshHostsDrawer({
     const primaryAlias = eh.patterns.find((p) => isSafeAliasFormat(p)) ?? "";
     if (!primaryAlias) return;
     const keyPath = eh.identityFiles[0] ?? "";
-    const matched = keys.find(
-      (k) => keyPath && (k.displayPath === keyPath || k.path === keyPath || k.filename === keyPath.split(/[\\/]/).pop()),
-    );
+    const matched = keyPath
+      ? matchSshKeyMeta(keys, "", keyPath, {
+          os: health?.os,
+          homeDir: health?.homeDir,
+        })
+      : undefined;
     const imported: SshHost = {
       id: uid("host"),
       name: primaryAlias,
@@ -665,20 +762,17 @@ export function SshHostsDrawer({
       ? hosts.find((h) => h.id === terminalHostId) ?? null
       : null;
   const activeTerminalKeyMeta = activeTerminalHost
-    ? keys.find(
-        (k) =>
-          (activeTerminalHost.keyId && k.id === activeTerminalHost.keyId) ||
-          (activeTerminalHost.keyPath &&
-            (k.displayPath === activeTerminalHost.keyPath ||
-              k.path === activeTerminalHost.keyPath)),
-      ) ?? null
+    ? matchSshKeyMeta(keys, activeTerminalHost.keyId, activeTerminalHost.keyPath, {
+        os: health?.os,
+        homeDir: health?.homeDir,
+      }) ?? null
     : null;
 
   return (
     <>
       <Drawer
         open={open}
-        onClose={saving ? undefined : closeDrawer}
+        onClose={saving ? undefined : mode === "form" ? requestExitForm : closeDrawer}
         title={drawerTitle}
         subtitle={drawerSubtitle}
         widthClass="max-w-[640px]"
@@ -711,24 +805,14 @@ export function SshHostsDrawer({
               <Button
                 variant="outline"
                 size="sm"
+                data-cancel-action="true"
                 disabled={saving}
-                onClick={() => {
-                  setMode("list");
-                  setEditingHostId(null);
-                }}
+                onClick={requestExitForm}
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 {zh ? "返回列表" : "Back"}
               </Button>
-              <div className="flex items-center gap-2.5 min-w-0">
-                {!formValid && !isReadOnly && formValidation.reason && (
-                  <span
-                    className="truncate text-[11px] text-amber-700 dark:text-amber-400 max-w-[260px]"
-                    title={formValidation.reason}
-                  >
-                    {formValidation.reason}
-                  </span>
-                )}
+              <div className="flex items-center gap-2">
                 <Button
                   size="sm"
                   disabled={!formValid || actionBlocked || saving}
@@ -737,9 +821,7 @@ export function SshHostsDrawer({
                 >
                   {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   {settings.writeMode === "draft"
-                    ? zh
-                      ? "暂存到草稿"
-                      : "Stage to Draft"
+                    ? t.common.saveDraft
                     : zh
                       ? "保存并写入 ~/.ssh/config"
                       : "Save & Apply"}
@@ -799,8 +881,16 @@ export function SshHostsDrawer({
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   className="pl-8 pr-7 text-[12px]"
+                  data-escape-handled={searchQuery ? "true" : undefined}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && searchQuery) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSearchQuery("");
+                    }
+                  }}
                   placeholder={
                     zh
                       ? "搜索主机名、别名、IP、用户或密钥..."
@@ -904,12 +994,10 @@ export function SshHostsDrawer({
                   const synced = isHostCommittedAndSynced(host, committedHosts);
                   const testRes = lastTests[`ssh_host:${host.id}`];
                   const isTesting = Boolean(testingHosts[host.id]);
-                  const matchedKeyMeta = keys.find(
-                    (k) =>
-                      (host.keyId && k.id === host.keyId) ||
-                      (host.keyPath &&
-                        (k.displayPath === host.keyPath || k.path === host.keyPath)),
-                  );
+                  const matchedKeyMeta = matchSshKeyMeta(keys, host.keyId, host.keyPath, {
+                    os: health?.os,
+                    homeDir: health?.homeDir,
+                  });
                   const targetAddr = `${host.user || "root"}@${host.hostname}${host.port !== 22 ? `:${host.port}` : ""}`;
 
                   return (
@@ -984,9 +1072,14 @@ export function SshHostsDrawer({
                                 </span>
                               </button>
                             ) : host.keyPath ? (
-                              <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                                <KeyRound className="h-3 w-3" />
-                                {host.keyPath}
+                              <span
+                                className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono text-[11px]"
+                                title={host.keyPath}
+                              >
+                                <KeyRound className="h-3 w-3 shrink-0" />
+                                <span className="truncate max-w-[220px] break-all">
+                                  {host.keyPath}
+                                </span>
                               </span>
                             ) : (
                               <span className="text-[11px] text-muted-foreground/75">
@@ -1143,7 +1236,7 @@ export function SshHostsDrawer({
                             }
                             title={isReadOnly ? readOnlyTip : zh ? "删除" : "Delete"}
                             className="text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400"
-                            onClick={() => setDeleteTarget(host)}
+                            onClick={() => void handleDeleteHost(host)}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
@@ -1304,7 +1397,22 @@ export function SshHostsDrawer({
                   <button
                     type="button"
                     className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                    onClick={() => setManualKeyMode((v) => !v)}
+                    onClick={() => {
+                      if (manualKeyMode) {
+                        const found = matchSshKeyMeta(keys, "", form.keyPath, {
+                          os: health?.os,
+                          homeDir: health?.homeDir,
+                        });
+                        if (found) {
+                          setForm((prev) => ({
+                            ...prev,
+                            keyId: found.id,
+                            keyPath: found.displayPath,
+                          }));
+                        }
+                      }
+                      setManualKeyMode((v) => !v);
+                    }}
                   >
                     {manualKeyMode
                       ? zh
@@ -1321,7 +1429,12 @@ export function SshHostsDrawer({
                     onClick={() =>
                       onOpenNewHostKey((keyId, displayPath) => {
                         setManualKeyMode(false);
-                        setForm((prev) => ({ ...prev, keyId, keyPath: displayPath }));
+                        setForm((prev) => ({
+                          ...prev,
+                          keyId,
+                          keyPath: displayPath,
+                          identitiesOnly: true,
+                        }));
                       })
                     }
                   >
@@ -1337,9 +1450,23 @@ export function SshHostsDrawer({
                     className="font-mono text-[12px]"
                     value={form.keyPath}
                     placeholder="~/.ssh/id_ed25519_dmit"
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, keyId: "", keyPath: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const nextPath = e.target.value;
+                      setForm((prev) => {
+                        const wasEmpty = !prev.keyPath.trim();
+                        const nowEmpty = !nextPath.trim();
+                        return {
+                          ...prev,
+                          keyId: "",
+                          keyPath: nextPath,
+                          identitiesOnly: nowEmpty
+                            ? false
+                            : wasEmpty
+                              ? true
+                              : prev.identitiesOnly,
+                        };
+                      });
+                    }}
                   />
                   {formValidation.keyPathError && (
                     <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
@@ -1348,53 +1475,118 @@ export function SshHostsDrawer({
                   )}
                 </div>
               ) : (
-                <Select
-                  className="font-mono text-[12px]"
-                  value={matchedKey ? matchedKey.id : ""}
-                  onChange={(e) => {
-                    if (!e.target.value) {
-                      setForm((prev) => ({ ...prev, keyId: "", keyPath: "" }));
-                      return;
+                <div className="space-y-1.5">
+                  <Select
+                    className="font-mono text-[12px]"
+                    value={
+                      matchedKey
+                        ? matchedKey.id
+                        : form.keyPath.trim()
+                          ? CUSTOM_HOST_KEY_VALUE
+                          : ""
                     }
-                    const found = keys.find((k) => k.id === e.target.value);
-                    if (found) {
-                      setForm((prev) => ({
-                        ...prev,
-                        keyId: found.id,
-                        keyPath: found.displayPath,
-                      }));
-                    }
-                  }}
-                >
-                  <option value="">
-                    {zh
-                      ? "不指定私钥（使用 ssh-agent 或密码登录）"
-                      : "None (use ssh-agent or password login)"}
-                  </option>
-                  {visibleKeys.map((k) => {
-                    const tags: string[] = [];
-                    if (k.hostReferences.length > 0) {
-                      tags.push(
-                        zh
-                          ? `主机: ${k.hostReferences.map((r) => r.alias).join(", ")}`
-                          : `Host: ${k.hostReferences.map((r) => r.alias).join(", ")}`,
-                      );
-                    } else if (k.declaredPurpose === "ssh_host") {
-                      tags.push(zh ? "SSH 主机" : "SSH Host");
-                    }
-                    if (k.referencedBy.length > 0) {
-                      tags.push(zh ? "Git 已用" : "Git in use");
-                    } else if (k.declaredPurpose === "git") {
-                      tags.push("Git");
-                    }
-                    return (
-                      <option key={k.id} value={k.id}>
-                        {k.filename}
-                        {tags.length > 0 ? ` (${tags.join(" · ")})` : ""}
+                    onChange={(e) => {
+                      if (e.target.value === CUSTOM_HOST_KEY_VALUE) return;
+                      if (!e.target.value) {
+                        setForm((prev) => ({
+                          ...prev,
+                          keyId: "",
+                          keyPath: "",
+                          identitiesOnly: false,
+                        }));
+                        return;
+                      }
+                      const found = keys.find((k) => k.id === e.target.value);
+                      if (found) {
+                        setForm((prev) => ({
+                          ...prev,
+                          keyId: found.id,
+                          keyPath: found.displayPath,
+                          identitiesOnly: true,
+                        }));
+                      }
+                    }}
+                  >
+                    <option value="">
+                      {zh
+                        ? "不指定私钥（使用 ssh-agent 或密码登录）"
+                        : "None (use ssh-agent or password login)"}
+                    </option>
+                    {!matchedKey && form.keyPath.trim() && (
+                      <option value={CUSTOM_HOST_KEY_VALUE}>
+                        {form.keyPath} ({zh ? "自定义路径" : "custom path"})
                       </option>
-                    );
-                  })}
-                </Select>
+                    )}
+                    {visibleKeys.map((k) => {
+                      const tags: string[] = [];
+                      if (!k.hasPrivateKey) {
+                        tags.push(zh ? "仅公钥，缺少私钥" : "public key only");
+                      }
+                      if (k.hostReferences.length > 0) {
+                        tags.push(
+                          zh
+                            ? `主机: ${k.hostReferences.map((r) => r.alias).join(", ")}`
+                            : `Host: ${k.hostReferences.map((r) => r.alias).join(", ")}`,
+                        );
+                      } else if (k.declaredPurpose === "ssh_host") {
+                        tags.push(
+                          k.referencedBy.length === 0
+                            ? zh
+                              ? "SSH 主机 · 待绑定"
+                              : "SSH Host · Unbound"
+                            : zh
+                              ? "SSH 主机"
+                              : "SSH Host",
+                        );
+                      }
+                      if (k.referencedBy.length > 0) {
+                        tags.push(zh ? "Git 已用" : "Git in use");
+                      } else if (k.declaredPurpose === "git") {
+                        tags.push("Git");
+                      }
+                      return (
+                        <option key={k.id} value={k.id}>
+                          {k.filename}
+                          {tags.length > 0 ? ` (${tags.join(" · ")})` : ""}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                  {!form.keyPath.trim() && unboundSshHostKeys.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
+                      <span>
+                        {zh
+                          ? `检测到 ${unboundSshHostKeys.length} 把待绑定的 SSH 主机密钥：`
+                          : `${unboundSshHostKeys.length} unbound SSH host key(s) ready:`}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {unboundSshHostKeys.slice(0, 2).map((k) => (
+                          <button
+                            key={k.id}
+                            type="button"
+                            onClick={() =>
+                              setForm((prev) => ({
+                                ...prev,
+                                keyId: k.id,
+                                keyPath: k.displayPath,
+                                identitiesOnly: true,
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 rounded-[5px] border border-sky-500/35 bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-sky-800 hover:bg-sky-500/10 dark:text-sky-200 cursor-pointer transition-colors"
+                          >
+                            <KeyRound className="h-2.5 w-2.5 shrink-0" />
+                            <span>{k.filename}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {formValidation.keyPathError && (
+                    <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                      {formValidation.keyPathError}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1431,6 +1623,11 @@ export function SshHostsDrawer({
                           setForm((prev) => ({ ...prev, serverAliveInterval: e.target.value }))
                         }
                       />
+                      {formValidation.serverAliveError && (
+                        <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                          {formValidation.serverAliveError}
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="mb-1 block text-[11.5px] font-medium text-foreground/80">
@@ -1507,31 +1704,53 @@ export function SshHostsDrawer({
                 </div>
               )}
             </div>
+
+            {!formValid && !isReadOnly && formValidation.reason && (
+              <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{formValidation.reason}</span>
+              </div>
+            )}
           </div>
         )}
       </Drawer>
 
-      {/* Delete confirmation modal */}
+      {/* Unsaved form discard confirmation modal */}
       <Modal
-        open={Boolean(deleteTarget)}
-        onClose={() => setDeleteTarget(null)}
-        title={zh ? "删除 SSH 主机" : "Delete SSH Host"}
-        widthClass="max-w-md"
+        open={confirmDiscardOpen}
+        onClose={() => setConfirmDiscardOpen(false)}
+        title={zh ? "放弃未保存的主机修改？" : "Discard unsaved host changes?"}
+        widthClass="max-w-sm"
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setDeleteTarget(null)}>
-              {zh ? "取消" : "Cancel"}
-            </Button>
-            <Button variant="destructive" size="sm" onClick={() => void handleConfirmDelete()}>
-              {zh ? "预览 Diff 并删除" : "Preview Diff & Delete"}
-            </Button>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setConfirmDiscardOpen(false)}
+              >
+                {zh ? "继续编辑" : "Keep Editing"}
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={() => {
+                  setConfirmDiscardOpen(false);
+                  setMode("list");
+                  setEditingHostId(null);
+                }}
+              >
+                {zh ? "放弃并返回" : "Discard"}
+              </Button>
+            </div>
           </>
         }
       >
-        <p className="text-[12.5px] text-foreground/90 leading-relaxed">
+        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
           {zh
-            ? `确认移除 SSH 主机「${deleteTarget?.name || deleteTarget?.alias}」（ssh ${deleteTarget?.alias}）吗？这只会移除 ~/.ssh/config 托管块中的对应段，不会删除你的 SSH 密钥文件。`
-            : `Remove SSH host "${deleteTarget?.name || deleteTarget?.alias}" (ssh ${deleteTarget?.alias})? This only removes its block from ~/.ssh/config and keeps your SSH key files untouched.`}
+            ? "当前主机表单包含尚未保存的改动，返回列表将丢失这些编辑内容。"
+            : "This host form has unsaved edits. Returning to the list will discard them."}
         </p>
       </Modal>
     </>

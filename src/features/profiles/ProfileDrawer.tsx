@@ -27,10 +27,15 @@ import {
   InfoTip,
   Input,
   Label,
+  Modal,
   SegmentedControl,
   Select,
   Switch,
 } from "@/components/ui";
+import {
+  buildPrefillFromKey,
+  type ProfilePrefill,
+} from "@/features/profiles/profilePrefill";
 import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
@@ -39,8 +44,10 @@ import {
   countMergeableEndpoints,
   countMergeableScopes,
   isSshHostPreferredKey,
+  matchSshKeyMeta,
   mergeCompatibleScopes,
   mergeDuplicateEndpoints,
+  normalizeGitdirPath,
   parseBackendError,
   pickDirectory,
   slugifyId,
@@ -59,93 +66,7 @@ import type {
 
 type DrawerTab = "identity" | "ssh" | "scopes" | "advanced";
 
-export interface ProfilePrefill {
-  keyId: string;
-  keyPath: string;
-  platform?: PlatformKind;
-  hostname?: string;
-  email?: string;
-  accountTag?: string;
-  scene?: string;
-  numericSuffix?: string;
-}
-
-const KNOWN_SCENES = new Set(["personal", "work", "company", "client", "oss"]);
-const KNOWN_ALGOS = new Set(["ed25519", "rsa", "ecdsa", "dsa"]);
-
-/** Extract scene / platform / accountTag hints from an SSH key filename (e.g. `id_ed25519_personal_github_alice`). */
-export function buildPrefillFromKey(key: {
-  id: string;
-  filename: string;
-  displayPath: string;
-  comment?: string;
-}): ProfilePrefill {
-  const rawTokens = key.filename
-    .trim()
-    .split(/[_-]+/)
-    .filter(Boolean);
-
-  let idx = 0;
-  if (rawTokens[idx]?.toLowerCase() === "id") idx++;
-  if (rawTokens[idx] && KNOWN_ALGOS.has(rawTokens[idx].toLowerCase())) idx++;
-
-  const rest = rawTokens.slice(idx);
-  if (rest.length > 1 && /^20\d{6}$/.test(rest[rest.length - 1])) {
-    rest.pop();
-  }
-
-  let scene: string | undefined;
-  let platform: PlatformKind = "custom";
-  let hostname: string | undefined;
-  const remaining: string[] = [];
-
-  for (const tok of rest) {
-    const low = tok.toLowerCase();
-    if (!scene && KNOWN_SCENES.has(low)) {
-      scene = low;
-      continue;
-    }
-    if (platform === "custom" && !hostname) {
-      if (low === "github" || low === "gitlab" || low === "gitee" || low === "bitbucket") {
-        platform = low;
-        continue;
-      }
-      if (low === "codeup") {
-        hostname = "codeup.aliyun.com";
-        continue;
-      }
-    }
-    remaining.push(tok);
-  }
-
-  if (platform === "custom" && !hostname) {
-    const lowAll = key.filename.toLowerCase();
-    if (lowAll.includes("github")) platform = "github";
-    else if (lowAll.includes("gitlab")) platform = "gitlab";
-    else if (lowAll.includes("gitee")) platform = "gitee";
-    else if (lowAll.includes("bitbucket")) platform = "bitbucket";
-    else if (lowAll.includes("codeup")) hostname = "codeup.aliyun.com";
-  }
-
-  let accountTag: string | undefined;
-  let numericSuffix: string | undefined;
-  if (remaining.length === 1 && /^\d+$/.test(remaining[0])) {
-    numericSuffix = remaining[0];
-  } else if (remaining.length > 0) {
-    accountTag = remaining.join("-");
-  }
-
-  return {
-    keyId: key.id,
-    keyPath: key.displayPath,
-    platform,
-    hostname,
-    email: key.comment?.includes("@") ? key.comment.trim() : undefined,
-    accountTag,
-    scene,
-    numericSuffix,
-  };
-}
+export { buildPrefillFromKey, type ProfilePrefill };
 
 function makeBlankEndpoint(defaultKeyId = "", defaultKeyPath = ""): SshEndpoint {
   return {
@@ -167,11 +88,101 @@ function makeBlankEndpoint(defaultKeyId = "", defaultKeyPath = ""): SshEndpoint 
   };
 }
 
+const CUSTOM_KEY_OPTION_VALUE = "__sshift_custom_key__";
+
+type HostConflict = {
+  severity: "error" | "warning";
+  message: string;
+};
+
+function hasControlChars(s: string): boolean {
+  return /[\r\n\0]/.test(s);
+}
+
+function validateSshHostname(raw: string, zh: boolean): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (hasControlChars(s) || /\s/.test(s)) {
+    return zh
+      ? "服务器地址不能包含空格或换行符"
+      : "HostName cannot contain whitespace or control characters";
+  }
+  if (s.startsWith("-")) {
+    return zh ? '服务器地址不能以 "-" 开头' : 'HostName cannot start with "-"';
+  }
+  if (/[*?!#"']/.test(s)) {
+    return zh
+      ? '服务器地址不能包含通配符、# 或引号 (* ? ! # " \')'
+      : 'HostName cannot contain wildcards, #, or quotes (* ? ! # " \')';
+  }
+  return null;
+}
+
+function validateSshUser(raw: string, zh: boolean): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (hasControlChars(s) || /\s/.test(s)) {
+    return zh
+      ? "SSH 用户名不能包含空格或换行符"
+      : "SSH User cannot contain whitespace or control characters";
+  }
+  if (s.startsWith("-")) {
+    return zh ? 'SSH 用户名不能以 "-" 开头' : 'SSH User cannot start with "-"';
+  }
+  if (/[#"']/.test(s)) {
+    return zh
+      ? 'SSH 用户名不能包含 # 或引号 (# " \')'
+      : 'SSH User cannot contain # or quotes (# " \')';
+  }
+  return null;
+}
+
+function validateSshAlias(raw: string, zh: boolean): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (hasControlChars(s) || s.startsWith("-") || !/^[A-Za-z0-9._-]+$/.test(s)) {
+    return zh
+      ? `别名 "${s}" 无效：仅支持英文字母、数字、点、下划线和短横线，且不能以 "-" 开头`
+      : `Alias "${s}" is invalid: only ASCII letters, digits, ".", "_", "-", and cannot start with "-"`;
+  }
+  return null;
+}
+
+function endsWithPubSuffix(rawPath: string): boolean {
+  const trimmed = rawPath.trim().replace(/^["']+|["']+$/g, "");
+  return trimmed.toLowerCase().endsWith(".pub");
+}
+
+function claimedEndpointTokens(
+  routeStrategy: Profile["routeStrategy"],
+  ep: SshEndpoint,
+): string[] {
+  const hn = ep.hostname.trim();
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  if (ep.isDefaultHost && hn) {
+    seen.add(hn.toLowerCase());
+    tokens.push(hn);
+  }
+  for (const rawAlias of ep.aliases) {
+    const a = rawAlias.trim();
+    if (a && !seen.has(a.toLowerCase())) {
+      seen.add(a.toLowerCase());
+      tokens.push(a);
+    }
+  }
+  if (tokens.length === 0 && routeStrategy !== "ssh_command" && hn) {
+    tokens.push(hn);
+  }
+  return tokens;
+}
+
 function buildInitialDrawerState(
   initialProfile: Profile | null,
   prefill: ProfilePrefill | null,
   existingProfiles: Profile[],
   keys: SshKeyMeta[],
+  health?: { os?: string | null; homeDir?: string | null } | null,
 ): {
   form: Profile;
   idTouched: boolean;
@@ -185,9 +196,10 @@ function buildInitialDrawerState(
     for (const ep of cloned.endpoints) {
       if (
         ep.keyPath.trim() &&
-        !keys.some(
-          (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-        )
+        !matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+          os: health?.os,
+          homeDir: health?.homeDir,
+        })
       ) {
         manualKeyMode[ep.id] = true;
       }
@@ -448,7 +460,7 @@ export function ProfileDrawer({
       : undefined;
 
   const [initialState] = useState(() =>
-    buildInitialDrawerState(initialProfile, prefill, draftConfig.profiles, keys),
+    buildInitialDrawerState(initialProfile, prefill, draftConfig.profiles, keys, health),
   );
   const [activeTab, setActiveTab] = useState<DrawerTab>("identity");
   const [form, setForm] = useState<Profile>(initialState.form);
@@ -468,6 +480,8 @@ export function ProfileDrawer({
   const [expandedScopeMore, setExpandedScopeMore] = useState<Record<string, boolean>>({});
   const [portDrafts, setPortDrafts] = useState<Record<string, string>>({});
   const [detectingScopeId, setDetectingScopeId] = useState<string | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const initialFormSnapshotRef = useRef<string>(JSON.stringify(initialState.form));
   const drawerSessionRef = useRef(0);
   const detectSeqRef = useRef(0);
   const syncedInputRef = useRef({ open, initialProfile, prefill });
@@ -502,9 +516,18 @@ export function ProfileDrawer({
     }
     if (!open) {
       setDetectingScopeId(null);
+      setConfirmDiscardOpen(false);
       return;
     }
-    const next = buildInitialDrawerState(initialProfile, prefill, draftConfig.profiles, keys);
+    const next = buildInitialDrawerState(
+      initialProfile,
+      prefill,
+      draftConfig.profiles,
+      keys,
+      health,
+    );
+    initialFormSnapshotRef.current = JSON.stringify(next.form);
+    setConfirmDiscardOpen(false);
     setActiveTab("identity");
     setExpandedHostFields({});
     setExpandedEpAdv({});
@@ -523,36 +546,71 @@ export function ProfileDrawer({
     };
   }, [open, initialProfile, prefill]);
 
+  const isDirty = useMemo(
+    () => JSON.stringify(form) !== initialFormSnapshotRef.current,
+    [form],
+  );
+
+  const requestClose = () => {
+    if (applying) return;
+    if (isDirty) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose();
+  };
+
   const mergeableCount = useMemo(() => countMergeableEndpoints(form), [form]);
   const mergeableScopeCount = useMemo(() => countMergeableScopes(form), [form]);
 
-  const checkHostConflict = (token: string, currentEpId: string): string | null => {
+  const checkHostConflict = (token: string, currentEpId: string): HostConflict | null => {
     const low = token.trim().toLowerCase();
     if (!low) return null;
     for (const p of draftConfig.profiles) {
       if (!p.enabled) continue;
       if (isEdit && initialProfile && p.id === initialProfile.id) continue;
       for (const e of p.endpoints) {
-        const claims = [...(e.isDefaultHost ? [e.hostname] : []), ...e.aliases].map((s) =>
-          s.toLowerCase(),
-        );
+        const claims = claimedEndpointTokens(p.routeStrategy, e).map((s) => s.toLowerCase());
         if (claims.includes(low)) {
-          return zh ? `与「${p.name}」冲突` : `Collides with "${p.name}"`;
+          return {
+            severity: "error",
+            message: zh ? `与「${p.name}」冲突` : `Collides with "${p.name}"`,
+          };
         }
+      }
+    }
+    for (const h of draftConfig.sshHosts ?? []) {
+      if (!h.enabled) continue;
+      if (h.alias.trim().toLowerCase() === low) {
+        return {
+          severity: "error",
+          message: zh
+            ? `与 SSH 主机「${h.name || h.alias}」冲突`
+            : `Collides with SSH host "${h.name || h.alias}"`,
+        };
       }
     }
     for (const e of form.endpoints) {
       if (e.id === currentEpId) continue;
-      const claims = [...(e.isDefaultHost ? [e.hostname] : []), ...e.aliases].map((s) =>
-        s.toLowerCase(),
-      );
+      const claims = claimedEndpointTokens(form.routeStrategy, e).map((s) => s.toLowerCase());
       if (claims.includes(low)) {
-        return zh ? "与当前账号其他服务器重复" : "Duplicate in this profile";
+        return {
+          severity: "error",
+          message: zh ? "与当前账号其他服务器重复" : "Duplicate in this profile",
+        };
       }
     }
     for (const eh of externalHosts) {
-      if (eh.patterns.some((pt) => pt !== "*" && pt.toLowerCase() === low)) {
-        return zh ? "与外部 SSH Host 重名" : "Collides with unmanaged SSH Host";
+      if (
+        !eh.inManagedBlock &&
+        eh.patterns.some((pt) => pt !== "*" && !pt.startsWith("!") && pt.toLowerCase() === low)
+      ) {
+        return {
+          severity: "warning",
+          message: zh
+            ? "与外部 SSH Host 重名（OpenSSH 优先命中靠前定义）"
+            : "Matches unmanaged SSH Host (first match wins in OpenSSH)",
+        };
       }
     }
     return null;
@@ -561,18 +619,26 @@ export function ProfileDrawer({
   const isHostnameClaimedByOther = (hostname: string, currentEpId: string): boolean => {
     const low = hostname.trim().toLowerCase();
     if (!low) return false;
-    return Boolean(checkHostConflict(low, currentEpId));
+    return checkHostConflict(low, currentEpId)?.severity === "error";
   };
 
-  const anySshConflict = useMemo(
-    () =>
-      form.endpoints.some(
-        (ep) =>
-          (ep.isDefaultHost && Boolean(checkHostConflict(ep.hostname, ep.id))) ||
-          ep.aliases.some((a) => Boolean(checkHostConflict(a, ep.id))),
+  const anySshConflict = useMemo(() => {
+    if (!form.enabled) return false;
+    return form.endpoints.some((ep) =>
+      claimedEndpointTokens(form.routeStrategy, ep).some(
+        (tok) => checkHostConflict(tok, ep.id)?.severity === "error",
       ),
-    [form.endpoints, draftConfig.profiles, externalHosts, isEdit, initialProfile],
-  );
+    );
+  }, [
+    form.enabled,
+    form.routeStrategy,
+    form.endpoints,
+    draftConfig.profiles,
+    draftConfig.sshHosts,
+    externalHosts,
+    isEdit,
+    initialProfile,
+  ]);
 
   const handleMergeDuplicateEndpoints = () => {
     const { profile: merged, mergedCount } = mergeDuplicateEndpoints(form);
@@ -773,9 +839,10 @@ export function ProfileDrawer({
     const cleaned: Profile = {
       ...form,
       id: resolvedId,
-      name: form.name.trim() || form.id.trim() || "Profile",
+      name: form.name.trim() || form.id.trim() || (zh ? "新建账号" : "Profile"),
       gitUserName: form.gitUserName.trim(),
       gitUserEmail: form.gitUserEmail.trim(),
+      notes: form.notes?.trim() || null,
       endpoints: form.endpoints.map((e) => ({
         ...e,
         hostname: e.hostname.trim(),
@@ -818,8 +885,145 @@ export function ProfileDrawer({
   const identityReady =
     Boolean(form.name.trim()) &&
     Boolean(form.gitUserName.trim()) &&
-    form.gitUserEmail.includes("@");
-  const canSubmit = identityReady;
+    form.gitUserEmail.includes("@") &&
+    !hasControlChars(form.name) &&
+    !hasControlChars(form.gitUserName) &&
+    !hasControlChars(form.gitUserEmail);
+
+  const profileValidation = useMemo(() => {
+    const resolvedId =
+      isEdit || idTouched
+        ? slugifyId(form.id || form.name || form.gitUserName)
+        : form.id.trim()
+          ? deduplicateProfileId(form.id)
+          : deduplicateProfileId(form.name || form.gitUserName);
+    let profileIdError: string | null = null;
+    if (!resolvedId) {
+      profileIdError = zh ? "账号 ID 不能为空" : "Profile ID cannot be empty";
+    } else {
+      const collides = draftConfig.profiles.some(
+        (p) =>
+          p.id.toLowerCase() === resolvedId.toLowerCase() &&
+          (!isEdit || !initialProfile || p.id !== initialProfile.id),
+      );
+      if (collides) {
+        profileIdError = zh
+          ? `账号 ID「${resolvedId}」与已有账号重复，请修改`
+          : `Profile ID "${resolvedId}" already exists; choose a distinct ID`;
+      }
+    }
+
+    const endpointErrors: Record<
+      string,
+      {
+        hostname?: string;
+        port?: string;
+        user?: string;
+        aliases?: string;
+        keyPath?: string;
+        proxy?: string;
+      }
+    > = {};
+    let hasEndpointError = false;
+
+    for (const ep of form.endpoints) {
+      const err: {
+        hostname?: string;
+        port?: string;
+        user?: string;
+        aliases?: string;
+        keyPath?: string;
+        proxy?: string;
+      } = {};
+      const hn = ep.hostname.trim();
+      if (!hn) {
+        err.hostname = zh ? "请填写服务器地址" : "HostName is required";
+      } else {
+        const hnErr = validateSshHostname(hn, zh);
+        if (hnErr) err.hostname = hnErr;
+      }
+
+      const rawPort = portDrafts[ep.id];
+      const portStr = rawPort !== undefined ? rawPort.trim() : String(ep.port);
+      if (portStr !== "") {
+        const portNum = Number(portStr);
+        if (!/^\d+$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          err.port = zh ? "端口需为 1–65535 的整数" : "Port must be an integer between 1 and 65535";
+        }
+      }
+
+      if (ep.user.trim()) {
+        const userErr = validateSshUser(ep.user, zh);
+        if (userErr) err.user = userErr;
+      }
+
+      for (const alias of ep.aliases) {
+        const aErr = validateSshAlias(alias, zh);
+        if (aErr) {
+          err.aliases = aErr;
+          break;
+        }
+      }
+
+      if (ep.keyPath.includes('"') || hasControlChars(ep.keyPath)) {
+        err.keyPath = zh
+          ? '密钥路径不能包含双引号 (") 或换行符'
+          : 'Key path cannot contain double quotes (") or control characters';
+      } else if (endsWithPubSuffix(ep.keyPath)) {
+        err.keyPath = zh
+          ? "不能将 .pub 公钥文件作为私钥路径，请选择对应的私钥"
+          : "Cannot use a .pub public key file as IdentityFile; select the private key instead";
+      } else {
+        const matched = matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+          os: health?.os,
+          homeDir: health?.homeDir,
+        });
+        if (matched && !matched.hasPrivateKey) {
+          err.keyPath = zh
+            ? "该密钥仅含 .pub 公钥，缺少私钥文件，无法用于 SSH 认证"
+            : "This key is public-key only (.pub) and cannot be used for SSH authentication";
+        }
+      }
+
+      if (
+        (ep.proxyJump && hasControlChars(ep.proxyJump)) ||
+        (ep.proxyCommand && hasControlChars(ep.proxyCommand))
+      ) {
+        err.proxy = zh
+          ? "代理配置不能包含换行符或控制字符"
+          : "Proxy settings cannot contain control characters";
+      }
+
+      if (Object.keys(err).length > 0) {
+        endpointErrors[ep.id] = err;
+        hasEndpointError = true;
+      }
+    }
+
+    return {
+      profileIdError,
+      endpointErrors,
+      hasEndpointError,
+    };
+  }, [
+    form.id,
+    form.name,
+    form.gitUserName,
+    form.endpoints,
+    portDrafts,
+    draftConfig.profiles,
+    keys,
+    health?.os,
+    health?.homeDir,
+    isEdit,
+    initialProfile,
+    idTouched,
+    zh,
+  ]);
+
+  const hasSshTabError = anySshConflict || profileValidation.hasEndpointError;
+  const hasAdvancedTabError = Boolean(profileValidation.profileIdError);
+  const canSubmit = identityReady && !hasSshTabError && !hasAdvancedTabError;
 
   const handleSave = async () => {
     if (actionBlocked || !canSubmit) return;
@@ -845,17 +1049,30 @@ export function ProfileDrawer({
   };
 
   const renderEndpointEditor = (ep: SshEndpoint) => {
-    const hostConflict = ep.isDefaultHost ? checkHostConflict(ep.hostname, ep.id) : null;
-    const aliasConflicts = ep.aliases
-      .map((a) => ({ alias: a, msg: checkHostConflict(a, ep.id) }))
-      .filter((x) => x.msg);
+    const epErr = profileValidation.endpointErrors[ep.id];
+    const hasNonEmptyAlias = ep.aliases.some((a) => a.trim().length > 0);
+    const implicitHostnameClaim =
+      !ep.isDefaultHost && !hasNonEmptyAlias && form.routeStrategy !== "ssh_command";
+    const hostConflict =
+      form.enabled && (ep.isDefaultHost || implicitHostnameClaim)
+        ? checkHostConflict(ep.hostname, ep.id)
+        : null;
+    const aliasConflicts = form.enabled
+      ? ep.aliases
+          .map((a) => ({ alias: a, conflict: checkHostConflict(a, ep.id) }))
+          .filter((x): x is { alias: string; conflict: HostConflict } => Boolean(x.conflict))
+      : [];
     const showHostInputs =
-      ep.platform === "custom" || Boolean(expandedHostFields[ep.id]) || !isStandardPresetMatch(ep);
+      ep.platform === "custom" ||
+      Boolean(expandedHostFields[ep.id]) ||
+      !isStandardPresetMatch(ep) ||
+      Boolean(epErr?.hostname || epErr?.port || epErr?.user);
     const isManualKey = Boolean(manualKeyMode[ep.id]);
-    const matchedKey = keys.find(
-      (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-    );
-    const advOpen = Boolean(expandedEpAdv[ep.id]);
+    const matchedKey = matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+      os: health?.os,
+      homeDir: health?.homeDir,
+    });
+    const advOpen = Boolean(expandedEpAdv[ep.id]) || Boolean(epErr?.proxy);
     const hostTakenByOther =
       !ep.isDefaultHost &&
       Boolean(ep.hostname.trim()) &&
@@ -913,6 +1130,11 @@ export function ProfileDrawer({
                   placeholder="git.company.com / 10.x.x.x"
                   onChange={(e) => updateEndpoint(ep.id, { hostname: e.target.value })}
                 />
+                {epErr?.hostname && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {epErr.hostname}
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-3">
                 <Label>{t.profiles.port}</Label>
@@ -926,23 +1148,40 @@ export function ProfileDrawer({
                     const raw = e.target.value;
                     setPortDrafts((prev) => ({ ...prev, [ep.id]: raw }));
                     if (raw.trim() !== "") {
-                      const n = Math.floor(Number(raw));
-                      if (Number.isFinite(n) && n >= 1 && n <= 65535) {
+                      const n = Number(raw);
+                      if (/^\d+$/.test(raw.trim()) && Number.isInteger(n) && n >= 1 && n <= 65535) {
                         updateEndpoint(ep.id, { port: n });
                       }
                     }
                   }}
                   onBlur={() => {
                     if (portDrafts[ep.id] === undefined) return;
-                    const clamped = resolveClampedPort(ep.id, ep.port);
-                    updateEndpoint(ep.id, { port: clamped });
-                    setPortDrafts((prev) => {
-                      const next = { ...prev };
-                      delete next[ep.id];
-                      return next;
-                    });
+                    const raw = portDrafts[ep.id].trim();
+                    if (!raw) {
+                      updateEndpoint(ep.id, { port: 22 });
+                      setPortDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[ep.id];
+                        return next;
+                      });
+                      return;
+                    }
+                    const parsed = Number(raw);
+                    if (/^\d+$/.test(raw) && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+                      updateEndpoint(ep.id, { port: parsed });
+                      setPortDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[ep.id];
+                        return next;
+                      });
+                    }
                   }}
                 />
+                {epErr?.port && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {epErr.port}
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-3">
                 <Label>{t.profiles.sshUser}</Label>
@@ -952,6 +1191,11 @@ export function ProfileDrawer({
                   placeholder="git"
                   onChange={(e) => updateEndpoint(ep.id, { user: e.target.value })}
                 />
+                {epErr?.user && (
+                  <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                    {epErr.user}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -965,9 +1209,18 @@ export function ProfileDrawer({
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() =>
-                    setManualKeyMode((prev) => ({ ...prev, [ep.id]: !prev[ep.id] }))
-                  }
+                  onClick={() => {
+                    if (isManualKey) {
+                      const found = matchSshKeyMeta(keys, "", ep.keyPath, {
+                        os: health?.os,
+                        homeDir: health?.homeDir,
+                      });
+                      if (found) {
+                        updateEndpoint(ep.id, { keyId: found.id, keyPath: found.displayPath });
+                      }
+                    }
+                    setManualKeyMode((prev) => ({ ...prev, [ep.id]: !prev[ep.id] }));
+                  }}
                   className="text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-2 cursor-pointer"
                 >
                   {isManualKey
@@ -1005,9 +1258,7 @@ export function ProfileDrawer({
               value={ep.keyPath}
               placeholder="~/.ssh/id_ed25519_..."
               onChange={(e) => {
-                const val = e.target.value;
-                const fileName = val.split(/[\\/]/).pop() ?? "";
-                updateEndpoint(ep.id, { keyPath: val, keyId: fileName });
+                updateEndpoint(ep.id, { keyPath: e.target.value, keyId: "" });
               }}
             />
           ) : (
@@ -1015,19 +1266,29 @@ export function ProfileDrawer({
               const showAllForEp = Boolean(showAllKeysByEp[ep.id]);
               let hiddenHostKeyCount = 0;
               const selectableKeys = keys.filter((k) => {
-                if (showAllForEp || matchedKey?.id === k.id) return true;
+                const isSelected = matchedKey?.id === k.id;
+                if (!k.hasPrivateKey && !isSelected) return false;
+                if (showAllForEp || isSelected) return true;
                 if (isSshHostPreferredKey(k)) {
                   hiddenHostKeyCount++;
                   return false;
                 }
                 return true;
               });
+              const hasUnmatchedCustomPath = !matchedKey && Boolean(ep.keyPath.trim());
               return (
                 <>
                   <Select
                     className="font-mono text-[12px]"
-                    value={matchedKey ? matchedKey.id : ""}
+                    value={
+                      matchedKey
+                        ? matchedKey.id
+                        : hasUnmatchedCustomPath
+                          ? CUSTOM_KEY_OPTION_VALUE
+                          : ""
+                    }
                     onChange={(e) => {
+                      if (e.target.value === CUSTOM_KEY_OPTION_VALUE) return;
                       if (!e.target.value) {
                         updateEndpoint(ep.id, { keyId: "", keyPath: "" });
                         return;
@@ -1039,10 +1300,18 @@ export function ProfileDrawer({
                     }}
                   >
                     <option value="">{t.profiles.selectKey}</option>
+                    {hasUnmatchedCustomPath && (
+                      <option value={CUSTOM_KEY_OPTION_VALUE}>
+                        {ep.keyPath} ({zh ? "自定义路径" : "custom path"})
+                      </option>
+                    )}
                     {selectableKeys.map((k) => {
                       const isHostKey = isSshHostPreferredKey(k);
-                      const tag =
-                        k.referencedBy.length > 0
+                      const tag = !k.hasPrivateKey
+                        ? zh
+                          ? "（仅公钥，缺少私钥）"
+                          : " (public key only)"
+                        : k.referencedBy.length > 0
                           ? zh
                             ? "（已绑定）"
                             : " (in use)"
@@ -1087,6 +1356,11 @@ export function ProfileDrawer({
               );
             })()
           )}
+          {epErr?.keyPath && (
+            <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+              {epErr.keyPath}
+            </p>
+          )}
         </div>
 
         {/* SSH Aliases */}
@@ -1108,18 +1382,37 @@ export function ProfileDrawer({
             onChange={(aliases) => updateEndpoint(ep.id, { aliases })}
             placeholder={t.profiles.aliasesPh}
           />
-          {hostTakenByOther && ep.aliases.length === 0 && (
-            <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-400">
-              {zh
-                ? `${ep.hostname} 的默认账号已被其他账号占用，建议添加一个别名（如 ${PLATFORM_PRESETS[ep.platform].aliasPrefix || "git"}-work）。`
-                : `${ep.hostname} is already claimed by another profile — add an SSH alias to avoid collision.`}
+          {hostTakenByOther && !hasNonEmptyAlias && (
+            <p
+              className={cn(
+                "mt-1.5 text-[11px]",
+                implicitHostnameClaim && form.enabled
+                  ? "text-red-600 dark:text-red-400"
+                  : "text-amber-700 dark:text-amber-400",
+              )}
+            >
+              {implicitHostnameClaim && form.enabled
+                ? zh
+                  ? `${ep.hostname} 已被其他账号/主机占用，当前策略下未填写别名会产生冲突，请添加一个别名（如 ${PLATFORM_PRESETS[ep.platform].aliasPrefix || "git"}-work）。`
+                  : `${ep.hostname} is already claimed — add an SSH alias (e.g. ${PLATFORM_PRESETS[ep.platform].aliasPrefix || "git"}-work) to resolve the conflict.`
+                : zh
+                  ? `${ep.hostname} 的默认账号已被其他账号占用，建议添加一个别名（如 ${PLATFORM_PRESETS[ep.platform].aliasPrefix || "git"}-work）。`
+                  : `${ep.hostname} is already claimed by another profile — add an SSH alias to avoid collision.`}
+            </p>
+          )}
+          {epErr?.aliases && (
+            <p className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">
+              {epErr.aliases}
             </p>
           )}
           {aliasConflicts.length > 0 && (
             <div className="mt-1.5 flex flex-wrap gap-1.5">
               {aliasConflicts.map((c) => (
-                <Badge key={c.alias} variant="destructive">
-                  {c.alias}: {c.msg}
+                <Badge
+                  key={c.alias}
+                  variant={c.conflict.severity === "error" ? "destructive" : "warning"}
+                >
+                  {c.alias}: {c.conflict.message}
                 </Badge>
               ))}
             </div>
@@ -1137,7 +1430,11 @@ export function ProfileDrawer({
                 : t.profiles.defaultHostToggle}
             </span>
             <InfoTip content={t.profiles.defaultHostHelp} />
-            {hostConflict && <Badge variant="destructive">{hostConflict}</Badge>}
+            {hostConflict && (
+              <Badge variant={hostConflict.severity === "error" ? "destructive" : "warning"}>
+                {hostConflict.message}
+              </Badge>
+            )}
           </div>
           <Switch
             checked={ep.isDefaultHost}
@@ -1227,6 +1524,9 @@ export function ProfileDrawer({
                   />
                 </div>
               </div>
+              {epErr?.proxy && (
+                <p className="text-[11px] text-red-600 dark:text-red-400">{epErr.proxy}</p>
+              )}
             </div>
           )}
         </div>
@@ -1448,8 +1748,8 @@ export function ProfileDrawer({
                       try {
                         const picked = await pickDirectory(t.profiles.pickDir);
                         if (!picked || session !== drawerSessionRef.current) return;
-                        const clean = picked.replace(/\\/g, "/");
-                        const norm = clean.endsWith("/") ? clean : `${clean}/`;
+                        const norm = normalizeGitdirPath(picked);
+                        if (!norm) return;
                         setForm((prev) => ({
                           ...prev,
                           scopes: prev.scopes.map((s) => {
@@ -1620,7 +1920,7 @@ export function ProfileDrawer({
     {
       value: "ssh",
       label: zh ? (isEdit ? "SSH 连接" : "2. SSH") : isEdit ? "SSH" : "2. SSH",
-      badge: anySshConflict ? "!" : form.endpoints.length > 1 ? form.endpoints.length : undefined,
+      badge: hasSshTabError ? "!" : form.endpoints.length > 1 ? form.endpoints.length : undefined,
     },
     {
       value: "scopes",
@@ -1630,10 +1930,34 @@ export function ProfileDrawer({
     {
       value: "advanced",
       label: zh ? "高级" : "Advanced",
+      badge: hasAdvancedTabError ? "!" : undefined,
     },
   ];
 
   const renderFooter = () => {
+    const validationHint = !identityReady
+      ? {
+          tab: "identity" as DrawerTab,
+          label: zh ? "请先补全身份" : "Complete identity",
+        }
+      : hasSshTabError
+        ? {
+            tab: "ssh" as DrawerTab,
+            label: anySshConflict
+              ? zh
+                ? "请先解决 SSH Host 冲突"
+                : "Resolve SSH conflict"
+              : zh
+                ? "请修正 SSH 配置错误"
+                : "Fix SSH errors",
+          }
+        : hasAdvancedTabError
+          ? {
+              tab: "advanced" as DrawerTab,
+              label: zh ? "请修正账号 ID 冲突" : "Fix Profile ID",
+            }
+          : null;
+
     if (isEdit || activeTab === "scopes" || activeTab === "advanced") {
       return (
         <>
@@ -1652,7 +1976,7 @@ export function ProfileDrawer({
               variant="outline"
               size="sm"
               disabled={!canSubmit || actionBlocked}
-              title={blockedTip}
+              title={blockedTip ?? validationHint?.label}
               onClick={() => void handlePreview()}
             >
               <FileDiff className="h-3.5 w-3.5" />
@@ -1660,23 +1984,27 @@ export function ProfileDrawer({
             </Button>
           </div>
           <div className="flex items-center gap-2">
-            {!identityReady ? (
+            {validationHint && (
               <button
                 type="button"
-                onClick={() => setActiveTab("identity")}
+                onClick={() => setActiveTab(validationHint.tab)}
                 className="text-[11px] text-amber-700 dark:text-amber-400 underline underline-offset-2 cursor-pointer"
               >
-                {zh ? "请先补全身份" : "Complete identity"}
+                {validationHint.label}
               </button>
-            ) : (
-              <Button variant="ghost" size="sm" onClick={onClose}>
-                {t.common.cancel}
-              </Button>
             )}
+            <Button
+              variant="ghost"
+              size="sm"
+              data-cancel-action="true"
+              onClick={requestClose}
+            >
+              {t.common.cancel}
+            </Button>
             <Button
               size="sm"
               disabled={!canSubmit || actionBlocked}
-              title={blockedTip}
+              title={blockedTip ?? validationHint?.label}
               onClick={() => void handleSave()}
             >
               {settings.writeMode === "draft" ? t.common.saveDraft : t.common.saveAndApply}
@@ -1689,17 +2017,32 @@ export function ProfileDrawer({
     // Create mode step 1 & 2
     return (
       <>
-        {activeTab === "ssh" ? (
-          <Button variant="ghost" size="sm" onClick={() => setActiveTab("identity")}>
-            <ArrowLeft className="h-3.5 w-3.5" />
-            {zh ? "上一步" : "Back"}
-          </Button>
-        ) : (
-          <Button variant="ghost" size="sm" onClick={onClose}>
+        <div className="flex items-center gap-1.5">
+          {activeTab === "ssh" && (
+            <Button variant="ghost" size="sm" onClick={() => setActiveTab("identity")}>
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {zh ? "上一步" : "Back"}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            data-cancel-action="true"
+            onClick={requestClose}
+          >
             {t.common.cancel}
           </Button>
-        )}
+        </div>
         <div className="flex items-center gap-2">
+          {validationHint && activeTab !== validationHint.tab && (
+            <button
+              type="button"
+              onClick={() => setActiveTab(validationHint.tab)}
+              className="text-[11px] text-amber-700 dark:text-amber-400 underline underline-offset-2 cursor-pointer"
+            >
+              {validationHint.label}
+            </button>
+          )}
           {canSubmit && (
             <Button
               variant="outline"
@@ -1708,7 +2051,11 @@ export function ProfileDrawer({
               title={blockedTip}
               onClick={() => void handleSave()}
             >
-              {zh ? "直接保存" : "Save now"}
+              {settings.writeMode === "draft"
+                ? t.common.saveDraft
+                : zh
+                  ? "直接保存"
+                  : "Save now"}
             </Button>
           )}
           <Button
@@ -1730,9 +2077,10 @@ export function ProfileDrawer({
   };
 
   return (
+    <>
     <Drawer
       open={open}
-      onClose={onClose}
+      onClose={requestClose}
       title={isEdit ? t.profiles.drawerEdit : t.profiles.drawerCreate}
       subtitle={`~/.gitconfig.d/${slugifyId(form.id || form.name || "profile")}`}
       widthClass="max-w-[500px]"
@@ -1798,7 +2146,7 @@ export function ProfileDrawer({
                     aria-pressed={form.color === c}
                     onClick={() => setForm((prev) => ({ ...prev, color: c }))}
                     className={cn(
-                      "h-5 w-5 rounded-full transition-transform cursor-pointer",
+                      "h-5 w-5 rounded-full transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
                       form.color === c
                         ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-card"
                         : "opacity-75 hover:opacity-100",
@@ -1848,13 +2196,16 @@ export function ProfileDrawer({
             ) : (
               <div className="space-y-2">
                 {form.endpoints.map((ep, idx) => {
-                  const hostConflict = ep.isDefaultHost
-                    ? checkHostConflict(ep.hostname, ep.id)
-                    : null;
-                  const aliasConflicts = ep.aliases.filter((a) =>
-                    Boolean(checkHostConflict(a, ep.id)),
-                  );
-                  const hasConflict = Boolean(hostConflict) || aliasConflicts.length > 0;
+                  const epConflicts = form.enabled
+                    ? claimedEndpointTokens(form.routeStrategy, ep)
+                        .map((tok) => checkHostConflict(tok, ep.id))
+                        .filter((c): c is HostConflict => Boolean(c))
+                    : [];
+                  const hasConflictError =
+                    epConflicts.some((c) => c.severity === "error") ||
+                    Boolean(profileValidation.endpointErrors[ep.id]);
+                  const hasConflictWarning =
+                    !hasConflictError && epConflicts.some((c) => c.severity === "warning");
                   const isOpen = Boolean(expandedEndpoints[ep.id]);
                   const hostDisplay = ep.hostname.trim()
                     ? ep.port !== 22
@@ -1873,7 +2224,11 @@ export function ProfileDrawer({
                       key={ep.id}
                       className={cn(
                         "overflow-hidden rounded-[9px] border bg-muted/20 transition-colors",
-                        hasConflict ? "border-destructive/50" : "border-border",
+                        hasConflictError
+                          ? "border-destructive/50"
+                          : hasConflictWarning
+                            ? "border-amber-500/45"
+                            : "border-border",
                       )}
                     >
                       <div className="flex items-center justify-between gap-2 px-3 py-2.5">
@@ -1914,9 +2269,14 @@ export function ProfileDrawer({
                               · {keyLabel}
                             </span>
                           )}
-                          {hasConflict && (
+                          {hasConflictError && (
                             <Badge variant="destructive" className="shrink-0">
                               {t.profiles.conflictBadge}
+                            </Badge>
+                          )}
+                          {hasConflictWarning && (
+                            <Badge variant="warning" className="shrink-0">
+                              {zh ? "外部重名" : "External"}
                             </Badge>
                           )}
                         </button>
@@ -2146,6 +2506,11 @@ export function ProfileDrawer({
                   className="h-full min-w-0 flex-1 bg-transparent px-2.5 font-mono text-[12px] text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
                 />
               </div>
+              {profileValidation.profileIdError && (
+                <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                  {profileValidation.profileIdError}
+                </p>
+              )}
             </div>
 
             <div className="h-px bg-border/80" />
@@ -2224,9 +2589,68 @@ export function ProfileDrawer({
                 </div>
               )}
             </div>
+
+            <div className="h-px bg-border/80" />
+
+            {/* Profile Notes */}
+            <div>
+              <FieldLabel label={zh ? "备注" : "Notes"} />
+              <Input
+                value={form.notes ?? ""}
+                placeholder={
+                  zh
+                    ? "团队归属、用途说明或账号备忘（可选）"
+                    : "Team, purpose, or account note (optional)"
+                }
+                onChange={(e) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    notes: e.target.value || null,
+                  }))
+                }
+              />
+            </div>
           </div>
         )}
       </div>
     </Drawer>
+
+    <Modal
+      open={confirmDiscardOpen}
+      onClose={() => setConfirmDiscardOpen(false)}
+      title={zh ? "放弃未保存的账号修改？" : "Discard unsaved profile changes?"}
+      widthClass="max-w-sm"
+      footer={
+        <>
+          <span />
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmDiscardOpen(false)}
+            >
+              {zh ? "继续编辑" : "Keep Editing"}
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                setConfirmDiscardOpen(false);
+                onClose();
+              }}
+            >
+              {zh ? "放弃修改" : "Discard"}
+            </Button>
+          </div>
+        </>
+      }
+    >
+      <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+        {zh
+          ? "当前表单包含尚未保存的改动，关闭抽屉将丢失这些编辑内容。"
+          : "This form has unsaved edits. Closing the drawer will discard your changes."}
+      </p>
+    </Modal>
+    </>
   );
 }

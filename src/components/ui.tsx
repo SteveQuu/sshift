@@ -7,6 +7,47 @@ import { ChevronDown, HelpCircle, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const overlayEscapeStack: symbol[] = [];
+const dialogFocusStack: Array<{
+  id: symbol;
+  contentRef: React.RefObject<HTMLDivElement | null>;
+}> = [];
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]',
+].join(",");
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  return nodes.filter((el) => {
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (el.tabIndex < 0) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
+function getCloseAriaLabel(): string {
+  if (typeof document !== "undefined" && document.documentElement.lang.toLowerCase().startsWith("zh")) {
+    return "关闭";
+  }
+  return "Close";
+}
+
+function getInfoAriaLabel(): string {
+  if (typeof document !== "undefined" && document.documentElement.lang.toLowerCase().startsWith("zh")) {
+    return "说明";
+  }
+  return "Info";
+}
 
 /** Registers an active overlay so pressing Escape only reacts on the topmost one. */
 export function useTopOverlayEscape(open: boolean, onClose?: () => void) {
@@ -20,6 +61,9 @@ export function useTopOverlayEscape(open: boolean, onClose?: () => void) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (overlayEscapeStack[overlayEscapeStack.length - 1] !== id) return;
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.dataset.escapeHandled === "true") return;
       e.preventDefault();
       e.stopImmediatePropagation();
       onCloseRef.current?.();
@@ -31,6 +75,115 @@ export function useTopOverlayEscape(open: boolean, onClose?: () => void) {
       if (idx !== -1) overlayEscapeStack.splice(idx, 1);
     };
   }, [open]);
+}
+
+/** Traps keyboard Tab/focus inside the topmost open Drawer/Modal and restores focus on close. */
+function useDialogFocusTrap(
+  open: boolean,
+  contentRef: React.RefObject<HTMLDivElement | null>,
+) {
+  React.useEffect(() => {
+    if (!open) return;
+    const id = Symbol("dialog-focus");
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogFocusStack.push({ id, contentRef });
+
+    const isTopDialog = () =>
+      dialogFocusStack[dialogFocusStack.length - 1]?.id === id;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || !isTopDialog()) return;
+      const container = contentRef.current;
+      if (!container) return;
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        container.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const inside = Boolean(active && container.contains(active));
+
+      if (e.shiftKey) {
+        if (!inside || active === first || active === container) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else {
+        if (!inside || active === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isTopDialog()) return;
+      const container = contentRef.current;
+      if (!container) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || container.contains(target)) return;
+      // Allow interacting with portaled floating menus/tooltips/toasts above the dialog
+      if (target.closest("[data-sshift-floating], [role='menu'], [role='tooltip']")) return;
+      const focusables = getFocusableElements(container);
+      (focusables[0] ?? container).focus({ preventScroll: true });
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      const idx = dialogFocusStack.findIndex((entry) => entry.id === id);
+      if (idx !== -1) dialogFocusStack.splice(idx, 1);
+      window.requestAnimationFrame(() => {
+        const liveTopEl =
+          dialogFocusStack[dialogFocusStack.length - 1]?.contentRef.current ?? null;
+        if (
+          liveTopEl &&
+          document.activeElement instanceof HTMLElement &&
+          liveTopEl.contains(document.activeElement)
+        ) {
+          return;
+        }
+        if (previouslyFocused && previouslyFocused.isConnected) {
+          if (!liveTopEl || liveTopEl.contains(previouslyFocused)) {
+            previouslyFocused.focus({ preventScroll: true });
+            return;
+          }
+        }
+        if (liveTopEl && liveTopEl.isConnected) {
+          const focusables = getFocusableElements(liveTopEl);
+          (focusables[0] ?? liveTopEl).focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [open, contentRef]);
+}
+
+function handleDialogOpenAutoFocus(
+  e: Event,
+  contentEl: HTMLDivElement | null,
+) {
+  if (!contentEl) return;
+  const active = document.activeElement;
+  // Preserve React autoFocus (which already focused an input inside contentEl during mount)
+  if (active instanceof HTMLElement && active !== contentEl && contentEl.contains(active)) {
+    e.preventDefault();
+    return;
+  }
+  // Honor explicit [autofocus] / [data-autofocus] descendants if present
+  const autoTarget = contentEl.querySelector<HTMLElement>("[autofocus], [data-autofocus]");
+  if (autoTarget) {
+    e.preventDefault();
+    autoTarget.focus({ preventScroll: true });
+    return;
+  }
+  e.preventDefault();
+  contentEl.focus({ preventScroll: true });
 }
 
 const buttonVariants = cva(
@@ -93,7 +246,7 @@ const badgeVariants = cva(
           "border-amber-600/22 bg-amber-500/[0.1] text-amber-800 dark:border-amber-400/22 dark:bg-amber-400/[0.11] dark:text-amber-300",
         destructive:
           "border-red-600/22 bg-red-500/[0.09] text-red-700 dark:border-red-400/22 dark:bg-red-400/[0.11] dark:text-red-300",
-        info: "border-border bg-secondary text-foreground",
+        info: "border-sky-600/20 bg-sky-500/[0.09] text-sky-700 dark:border-sky-400/22 dark:bg-sky-400/[0.11] dark:text-sky-300",
       },
     },
     defaultVariants: {
@@ -431,6 +584,7 @@ export function InfoTip({
       <button
         ref={btnRef}
         type="button"
+        data-infotip="true"
         onMouseEnter={updatePos}
         onMouseLeave={() => {
           if (!pinnedRef.current) setPos(null);
@@ -447,7 +601,7 @@ export function InfoTip({
             updatePos();
           }
         }}
-        aria-label={ariaLabel ?? (typeof content === "string" ? content : "Info")}
+        aria-label={ariaLabel ?? (typeof content === "string" ? content : getInfoAriaLabel())}
         className={cn(
           "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground/65 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:text-foreground cursor-help",
           className,
@@ -557,6 +711,7 @@ export function Drawer({
 }) {
   const contentRef = React.useRef<HTMLDivElement>(null);
   useTopOverlayEscape(open, onClose);
+  useDialogFocusTrap(open, contentRef);
 
   return (
     <Dialog.Root open={open} modal={false}>
@@ -572,10 +727,7 @@ export function Drawer({
           ref={contentRef}
           aria-modal="true"
           tabIndex={-1}
-          onOpenAutoFocus={(e) => {
-            e.preventDefault();
-            contentRef.current?.focus({ preventScroll: true });
-          }}
+          onOpenAutoFocus={(e) => handleDialogOpenAutoFocus(e, contentRef.current)}
           onEscapeKeyDown={(e) => e.preventDefault()}
           onPointerDownOutside={(e) => e.preventDefault()}
           onFocusOutside={(e) => e.preventDefault()}
@@ -602,9 +754,10 @@ export function Drawer({
               <Button
                 variant="ghost"
                 size="icon-sm"
+                data-cancel-action="true"
                 className="shrink-0"
                 onClick={onClose}
-                aria-label="Close"
+                aria-label={getCloseAriaLabel()}
               >
                 <X className="h-4 w-4" />
               </Button>
@@ -613,7 +766,10 @@ export function Drawer({
           <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
           {bottomSlot}
           {footer && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
+            <div
+              data-overlay-footer="true"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3"
+            >
               {footer}
             </div>
           )}
@@ -644,6 +800,7 @@ export function Modal({
 }) {
   const contentRef = React.useRef<HTMLDivElement>(null);
   useTopOverlayEscape(open, onClose);
+  useDialogFocusTrap(open, contentRef);
 
   return (
     <Dialog.Root open={open} modal={false}>
@@ -660,10 +817,7 @@ export function Modal({
             ref={contentRef}
             aria-modal="true"
             tabIndex={-1}
-            onOpenAutoFocus={(e) => {
-              e.preventDefault();
-              contentRef.current?.focus({ preventScroll: true });
-            }}
+            onOpenAutoFocus={(e) => handleDialogOpenAutoFocus(e, contentRef.current)}
             onEscapeKeyDown={(e) => e.preventDefault()}
             onPointerDownOutside={(e) => e.preventDefault()}
             onFocusOutside={(e) => e.preventDefault()}
@@ -693,9 +847,10 @@ export function Modal({
                 <Button
                   variant="ghost"
                   size="icon-sm"
+                  data-cancel-action="true"
                   className="shrink-0"
                   onClick={onClose}
-                  aria-label="Close"
+                  aria-label={getCloseAriaLabel()}
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -703,7 +858,10 @@ export function Modal({
             </div>
             <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
             {footer && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3">
+              <div
+                data-overlay-footer="true"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/60 px-5 py-3"
+              >
                 {footer}
               </div>
             )}

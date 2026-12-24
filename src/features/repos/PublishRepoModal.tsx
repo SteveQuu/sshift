@@ -18,12 +18,13 @@ import {
   buildSshCommandPreview,
   cn,
   copyToClipboard,
+  matchesEndpointInsteadOf,
   openExternalUrl,
   parseBackendError,
   pickDirectory,
   quotePosixShellArg,
 } from "@/lib/utils";
-import { useAppStore, useI18n } from "@/stores/appStore";
+import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import type {
   CloneUrlPreview,
   LocalDirStatus,
@@ -62,17 +63,12 @@ function newRepoUrlForPlatform(platform: PlatformKind | undefined, hostname: str
 function computeDefaultKeepOriginalUrl(
   profile: Profile | undefined,
   ep: SshEndpoint | undefined,
+  rawUrl = "",
 ): boolean {
   return Boolean(
     profile?.routeStrategy === "ssh_command" ||
       ep?.isDefaultHost ||
-      (ep &&
-        profile?.scopes.some(
-          (s) =>
-            s.enabled &&
-            s.autoRewriteUrl &&
-            (s.endpointId === null || s.endpointId === ep.id),
-        )),
+      matchesEndpointInsteadOf(rawUrl, profile, ep),
   );
 }
 
@@ -85,6 +81,7 @@ function keyBasename(path: string): string {
 export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const { zh, t } = useI18n();
   const committed = useAppStore((s) => s.committedConfig);
+  const draft = useAppStore((s) => s.draftConfig);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
   const saveSettings = useAppStore((s) => s.saveSettings);
@@ -92,6 +89,10 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const addToast = useAppStore((s) => s.addToast);
 
   const isReadOnly = committed.protectionMode === "read_only";
+  const hasPendingDraft = useMemo(
+    () => countDraftChanges(committed, draft) > 0,
+    [committed, draft],
+  );
   const profiles = useMemo(() => {
     const enabled = committed.profiles.filter((p) => p.enabled);
     return enabled.length > 0 ? enabled : committed.profiles;
@@ -106,6 +107,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const [profileManual, setProfileManual] = useState(false);
   const [endpointId, setEndpointId] = useState("");
   const [preferredAlias, setPreferredAlias] = useState("");
+  const [aliasManual, setAliasManual] = useState(false);
   const [keepOriginalUrl, setKeepOriginalUrl] = useState(false);
   const [preview, setPreview] = useState<CloneUrlPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -129,6 +131,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
   const dirSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
   const branchManualRef = useRef(branchManual);
   branchManualRef.current = branchManual;
   const rawUrlRef = useRef(rawUrl);
@@ -138,6 +141,14 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const logRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const selectedProfile = profiles.find((p) => p.id === profileId) ?? profiles[0];
   const selectedEp =
@@ -166,18 +177,19 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     );
   }, [selectedEp]);
 
-  const hasAutoRewriteForEp = useMemo(() => {
-    if (!selectedProfile || !selectedEp || !distinctAlias) return false;
-    return selectedProfile.scopes.some(
-      (s) =>
-        s.enabled &&
-        s.autoRewriteUrl &&
-        (s.endpointId === null || s.endpointId === selectedEp.id),
-    );
-  }, [selectedProfile, selectedEp, distinctAlias]);
+  const matchesAutoRewriteForUrl = useMemo(
+    () => matchesEndpointInsteadOf(rawUrl, selectedProfile, selectedEp),
+    [rawUrl, selectedProfile, selectedEp],
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      return;
+    }
     dirSeqRef.current++;
     previewSeqRef.current++;
     setDirPath("");
@@ -185,6 +197,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     setInspectingDir(false);
     setRawUrl("");
     setProfileManual(false);
+    setAliasManual(false);
     setKeepOriginalUrl(false);
     setPreview(null);
     setPreviewing(false);
@@ -206,7 +219,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
     setProfileId(first?.id ?? "");
     const ep = first?.endpoints[0];
     setEndpointId(ep?.id ?? "");
-    const preferOrig = computeDefaultKeepOriginalUrl(first, ep);
+    const preferOrig = computeDefaultKeepOriginalUrl(first, ep, "");
     setKeepOriginalUrl(preferOrig);
     setPreferredAlias(
       preferOrig
@@ -214,6 +227,18 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
         : ep?.aliases.find((a) => a.trim())?.trim() || ep?.hostname.trim() || "",
     );
   }, [open]);
+
+  // Keep SSH entry choice aligned with whether the current URL actually matches an insteadOf rewrite
+  useEffect(() => {
+    if (!open || aliasManual || !selectedProfile || !selectedEp) return;
+    const preferOrig = computeDefaultKeepOriginalUrl(selectedProfile, selectedEp, rawUrl);
+    setKeepOriginalUrl(preferOrig);
+    setPreferredAlias(
+      preferOrig
+        ? selectedEp.hostname.trim() || ""
+        : selectedEp.aliases.find((a) => a.trim())?.trim() || selectedEp.hostname.trim() || "",
+    );
+  }, [open, aliasManual, selectedProfile, selectedEp, rawUrl]);
 
   // Listen to backend `publish-progress` events
   useEffect(() => {
@@ -326,7 +351,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 }) ?? matched.endpoints[0];
               if (matchedEp) {
                 setEndpointId(matchedEp.id);
-                const autoKeep = computeDefaultKeepOriginalUrl(matched, matchedEp);
+                const autoKeep = computeDefaultKeepOriginalUrl(matched, matchedEp, trimmed);
                 const autoAlias = autoKeep
                   ? matchedEp.hostname.trim()
                   : matchedEp.aliases.find((a) => a.trim())?.trim() || matchedEp.hostname.trim();
@@ -386,9 +411,9 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
   const useSshCommand = useMemo(() => {
     if (isHttpRemote || !selectedProfile || !selectedEp?.keyPath.trim()) return false;
     if (selectedProfile.routeStrategy === "ssh_command") return true;
-    if (!usingDistinctAlias && !selectedEp.isDefaultHost && !hasAutoRewriteForEp) return true;
+    if (!usingDistinctAlias && !selectedEp.isDefaultHost && !matchesAutoRewriteForUrl) return true;
     return false;
-  }, [isHttpRemote, selectedProfile, selectedEp, usingDistinctAlias, hasAutoRewriteForEp]);
+  }, [isHttpRemote, selectedProfile, selectedEp, usingDistinctAlias, matchesAutoRewriteForUrl]);
 
   const sshCommandPreview = useMemo(() => {
     if (!useSshCommand || !selectedEp?.keyPath.trim()) return null;
@@ -452,6 +477,46 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
       (!originDiffers || replaceOrigin) &&
       (!willCommit || commitMessage.trim()),
   );
+
+  const publishDisabledReason = isReadOnly
+    ? zh
+      ? "只读模式 · 仅可预览与复制命令"
+      : "Read-only · preview & copy only"
+    : !dirPath.trim()
+      ? zh
+        ? "请先选择本地项目文件夹"
+        : "Choose a local project folder first"
+      : inspectingDir
+        ? zh
+          ? "正在检查本地目录..."
+          : "Inspecting local directory..."
+        : !dirStatus?.isDir
+          ? zh
+            ? "请选择有效的本地文件夹"
+            : "Select an existing folder"
+          : !rawUrl.trim()
+            ? zh
+              ? "请填写空仓库远程地址"
+              : "Enter the empty remote URL"
+            : previewing
+              ? zh
+                ? "正在解析远程地址..."
+                : "Validating remote URL..."
+              : !previewFresh || !preview?.valid
+                ? t.clone.invalidUrl
+                : originDiffers && !replaceOrigin
+                  ? zh
+                    ? "请先勾选「替换已有 origin」"
+                    : "Check 'Replace existing origin' to continue"
+                  : !branch.trim()
+                    ? zh
+                      ? "请填写分支名"
+                      : "Enter a branch name"
+                    : willCommit && !commitMessage.trim()
+                      ? zh
+                        ? "请填写提交说明"
+                        : "Enter a commit message"
+                      : undefined;
 
   const newRepoLink = newRepoUrlForPlatform(selectedEp?.platform, selectedEp?.hostname);
 
@@ -573,11 +638,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
       widthClass="max-w-xl"
       footer={
         <>
-          <span className="text-[11px] text-muted-foreground">
-            {isReadOnly
-              ? zh
-                ? "只读模式 · 仅可预览与复制命令"
-                : "Read-only · preview & copy only"
+          <span
+            className="text-[11px] text-muted-foreground truncate max-w-[260px]"
+            title={!result && !canSubmit ? publishDisabledReason : undefined}
+          >
+            {!result && !canSubmit && publishDisabledReason
+              ? publishDisabledReason
               : zh
                 ? "提交前自动核对署名邮箱"
                 : "Author email verified before commit"}
@@ -587,7 +653,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
               {result ? t.common.close : t.common.cancel}
             </Button>
             {!result && (
-              <Button size="sm" disabled={!canSubmit} onClick={() => void handleSubmit()}>
+              <Button
+                size="sm"
+                disabled={!canSubmit}
+                title={publishDisabledReason}
+                onClick={() => void handleSubmit()}
+              >
                 <Upload className="h-3.5 w-3.5" />
                 {running
                   ? zh
@@ -619,6 +690,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 setDirPath(e.target.value);
                 setResult(null);
                 setErrorMsg(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canSubmit && !result) {
+                  e.preventDefault();
+                  void handleSubmit();
+                }
               }}
               placeholder={zh ? "/Users/you/Projects/my-project" : "~/Projects/my-project"}
             />
@@ -686,8 +763,18 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
 
         {/* 2. Target Account */}
         <div className="space-y-1.5">
+          {hasPendingDraft && (
+            <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                {zh
+                  ? "推送使用已应用到磁盘的账号与 SSH 配置；你有未应用的草稿变更，如需使用新草稿账号请先点击顶部「待应用」写入。"
+                  : "Publish uses applied profiles & SSH config on disk. Apply your pending draft changes first if you need newly staged profiles."}
+              </span>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
-            <Label>{zh ? "2. 选择推送账号" : "2. Target account"}</Label>
+            <Label>{zh ? "2. 选择目标账号档案" : "2. Target profile"}</Label>
             {preview?.suggestedProfileId === selectedProfile?.id && !profileManual && (
               <Badge variant="success" className="text-[9.5px]">
                 {zh ? "已自动匹配" : "Auto-matched"}
@@ -700,10 +787,11 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
             onChange={(e) => {
               const next = profiles.find((p) => p.id === e.target.value);
               setProfileManual(true);
+              setAliasManual(false);
               setProfileId(e.target.value);
               const ep = next?.endpoints[0];
               setEndpointId(ep?.id ?? "");
-              const preferOrig = computeDefaultKeepOriginalUrl(next, ep);
+              const preferOrig = computeDefaultKeepOriginalUrl(next, ep, rawUrl);
               setKeepOriginalUrl(preferOrig);
               setPreferredAlias(
                 preferOrig
@@ -728,8 +816,9 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 onChange={(e) => {
                   const ep = selectedProfile.endpoints.find((x) => x.id === e.target.value);
                   setProfileManual(true);
+                  setAliasManual(false);
                   setEndpointId(e.target.value);
-                  const preferOrig = computeDefaultKeepOriginalUrl(selectedProfile, ep);
+                  const preferOrig = computeDefaultKeepOriginalUrl(selectedProfile, ep, rawUrl);
                   setKeepOriginalUrl(preferOrig);
                   setPreferredAlias(
                     preferOrig
@@ -779,7 +868,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                     addToast("error", parseBackendError(err).message),
                   )
                 }
-                className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline underline-offset-2 cursor-pointer"
+                className="inline-flex items-center gap-1 text-[11px] text-link hover:underline underline-offset-2 cursor-pointer"
               >
                 <span>{zh ? `去 ${newRepoLink.label} 新建` : `New on ${newRepoLink.label}`}</span>
                 <ExternalLink className="h-3 w-3" />
@@ -794,6 +883,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
               setRawUrl(e.target.value);
               setResult(null);
               setErrorMsg(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canSubmit && !result) {
+                e.preventDefault();
+                void handleSubmit();
+              }
             }}
             placeholder="git@github.com:alice/my-project.git"
           />
@@ -843,6 +938,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 setBranchManual(true);
                 setBranch(e.target.value);
               }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canSubmit && !result) {
+                  e.preventDefault();
+                  void handleSubmit();
+                }
+              }}
               placeholder="main"
             />
           </div>
@@ -854,6 +955,12 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                 value={commitMessage}
                 disabled={running}
                 onChange={(e) => setCommitMessage(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit && !result) {
+                    e.preventDefault();
+                    void handleSubmit();
+                  }
+                }}
                 placeholder="feat: initial commit"
               />
             </div>
@@ -899,7 +1006,13 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                     return;
                   }
                   setCopiedCmd(true);
-                  window.setTimeout(() => setCopiedCmd(false), 1500);
+                  if (copyTimerRef.current !== null) {
+                    window.clearTimeout(copyTimerRef.current);
+                  }
+                  copyTimerRef.current = window.setTimeout(() => {
+                    copyTimerRef.current = null;
+                    setCopiedCmd(false);
+                  }, 1500);
                 }}
                 className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer transition-colors"
               >
@@ -938,6 +1051,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                       onChange={(e) => {
                         const val = e.target.value;
                         setProfileManual(true);
+                        setAliasManual(true);
                         setPreferredAlias(val);
                         setKeepOriginalUrl(
                           Boolean(
@@ -953,7 +1067,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
                             opt.toLowerCase() === selectedEp.hostname.trim().toLowerCase(),
                         );
                         const recommendedHost =
-                          selectedEp?.isDefaultHost || hasAutoRewriteForEp
+                          selectedEp?.isDefaultHost || matchesAutoRewriteForUrl
                             ? selectedEp?.hostname.trim().toLowerCase()
                             : distinctAlias?.toLowerCase();
                         const isRec = opt.toLowerCase() === recommendedHost;
@@ -1053,7 +1167,7 @@ export function PublishRepoModal({ open, onClose }: PublishRepoModalProps) {
             </div>
             <pre
               ref={logRef}
-              className="max-h-36 overflow-auto rounded-[8px] border border-border bg-zinc-950 px-3 py-2 font-mono text-[10.5px] leading-relaxed text-zinc-200"
+              className="max-h-36 overflow-auto rounded-[8px] border border-border bg-terminal-bg px-3 py-2 font-mono text-[10.5px] leading-relaxed text-terminal-fg"
             >
               {logs.join("\n")}
             </pre>

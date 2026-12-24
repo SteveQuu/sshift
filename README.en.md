@@ -32,10 +32,11 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 
 ## Features
 
-### Dashboard
+### Dashboard & Desktop Shortcuts
 - Single-column overview with global status, counts for profiles / SSH keys / active rules / local repositories, and a collapsible attention list shown only when issues exist.
 - Per-account SSH connectivity rows with one-click `.pub` copy, single-account connection checks, and jump links to referenced keys.
-- Environment diagnostics showing Git version, OpenSSH version, `~/.ssh` directory permissions, and skipped non-Git host count.
+- Environment diagnostics showing Git version, OpenSSH version, `~/.ssh` directory permissions, and skipped non-Git host count (clickable to jump straight into **SSH Hosts**).
+- Desktop keyboard shortcuts and Command Palette: **`⌘/Ctrl+K`** opens the global Command Palette (jump to pages, search profiles / SSH hosts / keys, copy public keys, or trigger actions), **`⌘/Ctrl+1–7`** switches main navigation pages, and **`⌘/Ctrl+R`** refreshes local state.
 
 ### Profiles & Master-Detail Workbench
 - Supports **GitHub, GitLab, Gitee, Bitbucket**, and self-hosted Git servers, with enable/disable toggles and **Split (Workbench) / Cards / Table** views (defaulting to the Master-Detail Workbench on wide screens, with search & filters).
@@ -58,7 +59,7 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - Compact **inline SSH Host terminal** built into the SSH Hosts drawer for `ssh -T` / `ssh -Tv` handshake debugging.
 
 ### Standalone SSH Hosts
-- Dedicated **SSH Hosts** drawer for VPS, Linux servers, and bastion hosts — **strictly isolated to `~/.ssh/config`** without touching `~/.gitconfig` or Git routing rules.
+- Dedicated **SSH Hosts** manager for VPS, Linux servers, and bastion hosts, directly accessible from the **primary sidebar navigation** (as well as the `⌘/Ctrl+K` Command Palette) — **strictly isolated to `~/.ssh/config`** without touching `~/.gitconfig` or Git routing rules.
 - Full host CRUD, enable/disable toggles, purpose-isolated key binding, `ServerAliveInterval`, `ProxyJump` / `ProxyCommand`, and one-click adoption of unmanaged non-Git hosts outside the managed block.
 - **1-click Terminal connect**, copy `ssh <alias>`, live handshake test, and a **system tray Quick-Connect submenu** to launch SSH sessions straight from the menu bar / tray.
 
@@ -77,7 +78,7 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
 - **Live route simulator / tracer**: Accepts either a remote URL (auto-appending a trailing `/` when only the host and owner prefix are entered) or a local Git repository directory (automatically reading `remote.*.url` from `.git/config` read-only) to show the winning rule, overridden hits, effective SSH channel, and final private key.
 
 ### Repositories
-- Scans multiple root directories and identifies each repo's effective identity source (auto rule, repo-only config, global config, or missing), remotes, resolved SSH key, and rule/key conflicts.
+- Scans multiple root directories and identifies each repo's effective identity source (auto rule, local `.git/config`, global config, or missing), remotes, resolved SSH key, and rule/key conflicts.
 - **Switch Account** (single or batch): Rewrite the remote host alias, write a repo-local override, or add a folder rule.
 - **Use Auto Rules**: Safely strips repo-local `user.name`, `user.email`, and `core.sshCommand` overrides from `.git/config` without touching code, commit history, or remote URLs.
 - **Smart Clone**: Matches the right profile and alias from a pasted URL, streams clone progress, and verifies effective identity right after cloning.
@@ -94,7 +95,7 @@ Juggling a work GitLab instance alongside personal and secondary GitHub accounts
   - `Strict` (sets `useConfigOnly = true` and blocks commits when no rule matches)
   - `Default Fallback` (falls back to a chosen default profile when unmatched)
   - `Read-Only` (locks all config, key, and snapshot mutations)
-- **Write strategy**: Balanced mode (routine saves snapshot and apply immediately; high-risk edits force Diff review) or Full Draft mode (stage edits and apply together).
+- **Write strategy**: **Auto-Apply (Confirm High-Risk)** mode (routine saves snapshot and apply immediately; high-risk edits force Diff review) or **Full Draft** mode (stage edits and apply together).
 - **JSON Rule Pack Import / Export**: Sanitized profile templates and routing rules (no private keys or local paths) supporting merge and replace workflows for new machines or teams.
 - **Preferred Terminal Auto-Detection**: Auto-detects installed terminals across macOS, Windows, and Linux (e.g. Terminal, iTerm2, Ghostty, Warp, Kitty, Alacritty, WezTerm, Windows Terminal), switchable in **Settings** and the **SSH Hosts drawer**, and used consistently for SSH Host connect, tray quick-connect, Local Repos, and Smart Clone.
 - **Appearance & Language**: Light, Dark, and System themes, plus English and Simplified Chinese UI.
@@ -172,7 +173,7 @@ When multiple profiles share the same domain (such as `github.com`), enabling **
 </details>
 
 <details>
-<summary><strong>A repo is marked "Repo-only Config". Does "Use Auto Rules" delete code?</strong></summary>
+<summary><strong>A repo is marked "Local .git/config". Does "Use Auto Rules" delete code?</strong></summary>
 
 No. It means that repository defines `user.name` / `user.email` (or `core.sshCommand`) directly inside its own `.git/config`, which overrides global rules. Clicking **Use Auto Rules** only removes those local override entries and never touches source files, commit history, or remote URLs.
 </details>
@@ -212,6 +213,9 @@ pnpm build
 # Type-check only
 pnpm typecheck
 
+# Run frontend unit tests (Node built-in test runner, zero extra test deps)
+pnpm test
+
 # Run Rust tests
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -223,11 +227,13 @@ pnpm tauri build
 
 ```text
 sshift/
+├── scripts/
+│   └── run-fe-tests.mjs        # Zero-dep frontend test runner (esbuild + node:test)
 ├── src/                        # React 19 + TypeScript + Tailwind CSS v4 + Zustand frontend
-│   ├── components/             # Base UI primitives, app shell, SshTestTerminal, DiffViewer & modals
+│   ├── components/             # Base UI primitives, app shell, CommandPalette, SshTestTerminal, DiffViewer & modals
 │   ├── features/
 │   │   ├── dashboard/          # Overview & SSH connectivity checks
-│   │   ├── profiles/           # Account profiles, ProfileWorkbench & editor drawer
+│   │   ├── profiles/           # Account profiles, ProfileWorkbench, key prefill & editor drawer
 │   │   ├── ssh-hosts/          # Standalone SSH Hosts drawer & inline handshake terminal
 │   │   ├── keys/               # SSH key inventory (import, rename, .pub restore) & generator drawer
 │   │   ├── rules/              # Routing rules list, interactive Flow Map & Dual-GitHub demo
@@ -235,15 +241,16 @@ sshift/
 │   │   ├── config-diff/        # Config viewer & snapshot rollback center
 │   │   ├── settings/           # Theme, language, preferred terminal, lifecycle, guard & rule packs
 │   │   └── onboarding/         # Initial read-only discovery wizard
-│   ├── lib/                    # Tauri IPC wrappers, i18n dictionary & utilities
-│   └── stores/                 # Zustand global state
+│   ├── lib/                    # Tauri IPC wrappers, i18n dictionary, utilities & unit tests (*.test.ts)
+│   └── stores/                 # Zustand global state & unit tests
 │       ├── appStore.ts         # Core config, keys, scan, and UI state
 │       └── updaterStore.ts     # In-app update check and install state
 ├── src-tauri/                  # Tauri 2 + Rust backend
 │   ├── src/core/               # Parsing, managed blocks, compilation, matching, diff & validation
-│   ├── src/infra/              # Atomic writes, snapshots, permission fixer & CLI runner
-│   ├── src/scanner/            # Repo scanning, rewrites, Smart Clone & local publishing
-│   ├── src/commands/           # Tauri IPC command handlers
+│   ├── src/infra/              # Atomic writes, snapshots & permission fixer
+│   │   └── cli_runner/         # Modular CLI helpers (keys / ssh_probe / terminals / tests)
+│   ├── src/scanner/            # Repo scanning, rewrites, Smart Clone & publishing (scan / clone / publish / tests)
+│   ├── src/commands/           # Domain-split Tauri IPC command handlers (config / keys / ssh / repos / snapshots / tests)
 │   └── src/tray.rs             # System tray & window recreation
 └── .github/workflows/          # CI checks (ci.yml) & multi-platform draft releases (release.yml)
 ```

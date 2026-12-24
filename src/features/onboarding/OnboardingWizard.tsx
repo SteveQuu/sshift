@@ -20,6 +20,8 @@ import {
   cn,
   copyToClipboard,
   deduplicateKeyFilename,
+  matchSshKeyMeta,
+  normalizeGitdirPath,
   openExternalUrl,
   parseBackendError,
   slugifyId,
@@ -43,6 +45,7 @@ export function OnboardingWizard() {
   const keys = useAppStore((s) => s.keys);
   const health = useAppStore((s) => s.health);
   const committed = useAppStore((s) => s.committedConfig);
+  const draft = useAppStore((s) => s.draftConfig);
   const settings = useAppStore((s) => s.settings);
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
   const enterReadOnly = useAppStore((s) => s.enterReadOnly);
@@ -93,6 +96,9 @@ export function OnboardingWizard() {
   const [incDecisions, setIncDecisions] = useState<Record<string, "import" | "keep">>({});
   const [cMode, setCMode] = useState<ProtectionMode>("strict");
   const initializedForOpenRef = useRef(false);
+  const userTouchedGitNameRef = useRef(false);
+  const userTouchedGitEmailRef = useRef(false);
+  const userTouchedKeyRef = useRef(false);
 
   const privateKeys = useMemo(() => keys.filter((k) => k.hasPrivateKey), [keys]);
 
@@ -118,39 +124,73 @@ export function OnboardingWizard() {
   useEffect(() => {
     if (!open) {
       initializedForOpenRef.current = false;
+      userTouchedGitNameRef.current = false;
+      userTouchedGitEmailRef.current = false;
+      userTouchedKeyRef.current = false;
       return;
     }
-    if (!discovery || initializedForOpenRef.current) return;
-    initializedForOpenRef.current = true;
-    setStep(0);
-    setName("");
-    setPlatform("github");
-    setHostname("github.com");
-    setPortDraft("22");
-    setOwnerOrOrg("");
-    setGeneratedPub(null);
-    setNewKeyTouched(false);
-    setGitName(discovery.globalUser?.name ?? "");
-    setGitEmail(discovery.globalUser?.email ?? "");
-    if (discovery.scenario === "blank" && privateKeys[0]) {
+    if (!discovery) return;
+
+    if (!initializedForOpenRef.current) {
+      initializedForOpenRef.current = true;
+      setStep(0);
+      setName(zh ? "个人 GitHub" : "Personal GitHub");
+      setPlatform("github");
+      setHostname("github.com");
+      setPortDraft("22");
+      setOwnerOrOrg("");
+      setGeneratedPub(null);
+      setNewKeyTouched(false);
+      setGitName(discovery.globalUser?.name ?? "");
+      setGitEmail(discovery.globalUser?.email ?? "");
+      if (discovery.scenario === "blank" && privateKeys[0]) {
+        setSelectedKeyId(privateKeys[0].id);
+        setSelectedKeyPath(privateKeys[0].displayPath);
+      } else {
+        setSelectedKeyId("");
+        setSelectedKeyPath("");
+      }
+
+      const hDec: Record<string, "import" | "keep"> = {};
+      for (const h of externalGitHosts) {
+        hDec[h.id] = "import";
+      }
+      setHostDecisions(hDec);
+
+      const iDec: Record<string, "import" | "keep"> = {};
+      for (const inc of externalIncludeIfs) {
+        iDec[inc.id] = "import";
+      }
+      setIncDecisions(iDec);
+      return;
+    }
+
+    // Fresh discovery arrived while wizard is open: sync untouched fields & new items cleanly
+    if (!userTouchedGitNameRef.current) {
+      setGitName(discovery.globalUser?.name ?? "");
+    }
+    if (!userTouchedGitEmailRef.current) {
+      setGitEmail(discovery.globalUser?.email ?? "");
+    }
+    if (!userTouchedKeyRef.current && discovery.scenario === "blank" && !selectedKeyId && privateKeys[0]) {
       setSelectedKeyId(privateKeys[0].id);
       setSelectedKeyPath(privateKeys[0].displayPath);
-    } else {
-      setSelectedKeyId("");
-      setSelectedKeyPath("");
     }
 
-    const hDec: Record<string, "import" | "keep"> = {};
-    for (const h of externalGitHosts) {
-      hDec[h.id] = "import";
-    }
-    setHostDecisions(hDec);
-
-    const iDec: Record<string, "import" | "keep"> = {};
-    for (const inc of externalIncludeIfs) {
-      iDec[inc.id] = "import";
-    }
-    setIncDecisions(iDec);
+    setHostDecisions((prev) => {
+      const next: Record<string, "import" | "keep"> = {};
+      for (const h of externalGitHosts) {
+        next[h.id] = prev[h.id] ?? "import";
+      }
+      return next;
+    });
+    setIncDecisions((prev) => {
+      const next: Record<string, "import" | "keep"> = {};
+      for (const inc of externalIncludeIfs) {
+        next[inc.id] = prev[inc.id] ?? "import";
+      }
+      return next;
+    });
   }, [open, discovery, privateKeys, externalGitHosts, externalIncludeIfs]);
 
   useEffect(() => {
@@ -193,9 +233,9 @@ export function OnboardingWizard() {
         }
       }
     }
-    for (const r of committed.customRules) {
+    for (const r of draft.customRules) {
       if (r.kind !== "remote_url") continue;
-      const prof = committed.profiles.find((p) => p.id === r.profileId);
+      const prof = draft.profiles.find((p) => p.id === r.profileId);
       if (!prof?.gitUserName.trim() || !isValidEmail(prof.gitUserEmail)) continue;
       const m = r.pattern.trim().match(/^(?:https?:\/\/|ssh:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/i);
       if (m?.[1]) matchedIncHosts.add(m[1].toLowerCase());
@@ -211,8 +251,8 @@ export function OnboardingWizard() {
     hostDecisions,
     incDecisions,
     discovery,
-    committed.customRules,
-    committed.profiles,
+    draft.customRules,
+    draft.profiles,
   ]);
 
   if (!open || !discovery) return null;
@@ -244,10 +284,10 @@ export function OnboardingWizard() {
 
   const finishScenarioAorB = async (mode: ProtectionMode, stripGlobal: boolean) => {
     const basePid = slugifyId(name || platform || "default");
-    const existingIds = new Set(committed.profiles.map((p) => p.id));
+    const existingIds = new Set(draft.profiles.map((p) => p.id.toLowerCase()));
     let pid = basePid;
     let suffix = 2;
-    while (existingIds.has(pid)) {
+    while (existingIds.has(pid.toLowerCase())) {
       pid = `${basePid}-${suffix++}`;
     }
     const parsedPort = portDraft.trim() === "" ? 22 : Math.floor(Number(portDraft));
@@ -261,8 +301,8 @@ export function OnboardingWizard() {
       .filter(Boolean);
     const profile: Profile = {
       id: pid,
-      name: name.trim() || "Default Profile",
-      color: PROFILE_COLORS[committed.profiles.length % PROFILE_COLORS.length],
+      name: name.trim() || (zh ? "默认账号" : "Default Profile"),
+      color: PROFILE_COLORS[draft.profiles.length % PROFILE_COLORS.length],
       gitUserName: gitName.trim(),
       gitUserEmail: gitEmail.trim(),
       routeStrategy: "ssh_alias",
@@ -302,10 +342,10 @@ export function OnboardingWizard() {
     };
 
     const nextConfig: ManagedConfig = {
-      ...structuredClone(committed),
+      ...structuredClone(draft),
       protectionMode: mode,
       defaultProfileId: mode === "default_fallback" ? pid : null,
-      profiles: [...committed.profiles, profile],
+      profiles: [...structuredClone(draft.profiles), profile],
     };
 
     const strip: StripInstructions | null = stripGlobal
@@ -338,7 +378,7 @@ export function OnboardingWizard() {
       return;
     }
 
-    const next = structuredClone(committed);
+    const next = structuredClone(draft);
     next.protectionMode = cMode;
     const strip: StripInstructions = {
       sshConfigRanges: selectedHosts.map((h) => h.lineRange),
@@ -405,8 +445,8 @@ export function OnboardingWizard() {
       }
 
       if (inc.condition.startsWith("gitdir")) {
-        const rawDir = inc.condition.replace(/^gitdir(\/i)?:/, "").trim().replace(/\\/g, "/");
-        const dir = rawDir && !rawDir.endsWith("/") ? `${rawDir}/` : rawDir;
+        const rawDir = inc.condition.replace(/^gitdir(\/i)?:/, "");
+        const dir = normalizeGitdirPath(rawDir);
         if (dir) {
           let gitdirScope = prof.scopes.find((s) => s.kind === "gitdir" && s.enabled);
           if (!gitdirScope) {
@@ -478,7 +518,13 @@ export function OnboardingWizard() {
       const isDefault = h.patterns.some((p) => p.toLowerCase() === hn.toLowerCase());
       const aliases = h.patterns.filter((p) => p.toLowerCase() !== hn.toLowerCase());
       const keyPath = h.identityFiles[0] || "";
-      const keyId = keyPath.split(/[\\/]/).pop() || "";
+      const matchedKey = keyPath
+        ? matchSshKeyMeta(keys, "", keyPath, {
+            os: health?.os,
+            homeDir: health?.homeDir,
+          })
+        : undefined;
+      const keyId = matchedKey?.id ?? "";
 
       const epId = uid("ep");
       const endpoint = {
@@ -638,6 +684,13 @@ export function OnboardingWizard() {
                   <Button
                     size="sm"
                     disabled={step === 0 && (!gitName.trim() || !gitEmail.includes("@"))}
+                    title={
+                      step === 0 && (!gitName.trim() || !gitEmail.includes("@"))
+                        ? zh
+                          ? "请先填写 Git 提交姓名与有效邮箱"
+                          : "Enter a Git name and valid email first"
+                        : undefined
+                    }
                     onClick={() => setStep(step + 1)}
                   >
                     {t.common.next}
@@ -646,6 +699,17 @@ export function OnboardingWizard() {
                   <Button
                     size="sm"
                     disabled={!gitName.trim() || !gitEmail.includes("@") || !hostname.trim()}
+                    title={
+                      !gitName.trim() || !gitEmail.includes("@")
+                        ? zh
+                          ? "请先在第 1 步填写 Git 提交姓名与有效邮箱"
+                          : "Complete Git name and email in Step 1"
+                        : !hostname.trim()
+                          ? zh
+                            ? "请填写服务器地址"
+                            : "Enter a hostname"
+                          : undefined
+                    }
                     onClick={() => void finishScenarioAorB("strict", false)}
                   >
                     {t.wizard.previewAndFinish}
@@ -693,63 +757,99 @@ export function OnboardingWizard() {
         {/* Scenario A: 3-Step Clean Setup */}
         {scenario === "blank" && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              {[t.wizard.stepIdentity, t.wizard.stepKey, t.wizard.stepPlatform].map((lbl, i) => (
-                <button
-                  key={lbl}
-                  type="button"
-                  onClick={() => setStep(i)}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium cursor-pointer transition-colors",
-                    step === i
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : step > i
-                        ? "border-emerald-500/35 bg-emerald-500/[0.09] text-emerald-700 dark:text-emerald-300"
-                        : "border-border text-muted-foreground",
-                  )}
-                >
-                  <span className="font-mono">{i + 1}</span>
-                  {lbl}
-                </button>
-              ))}
-            </div>
+            {(() => {
+              const step0Valid = Boolean(gitName.trim() && gitEmail.includes("@"));
+              return (
+                <div className="flex flex-wrap items-center gap-2">
+                  {[t.wizard.stepIdentity, t.wizard.stepKey, t.wizard.stepPlatform].map((lbl, i) => {
+                    const locked = i > 0 && !step0Valid;
+                    return (
+                      <button
+                        key={lbl}
+                        type="button"
+                        disabled={locked}
+                        title={
+                          locked
+                            ? zh
+                              ? "请先在第 1 步填写 Git 姓名与有效邮箱"
+                              : "Complete Git name and valid email in Step 1 first"
+                            : undefined
+                        }
+                        onClick={() => setStep(i)}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          locked ? "opacity-45 cursor-not-allowed" : "cursor-pointer",
+                          step === i
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : step > i
+                              ? "border-emerald-500/35 bg-emerald-500/[0.09] text-emerald-700 dark:text-emerald-300"
+                              : "border-border text-muted-foreground",
+                        )}
+                      >
+                        <span className="font-mono">{i + 1}</span>
+                        {lbl}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
             {step === 0 && (
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="sm:col-span-2">
                   <Label>{t.profiles.displayName}</Label>
-                  <Input value={name} onChange={(e) => setName(e.target.value)} />
+                  <Input
+                    value={name}
+                    placeholder={t.profiles.displayNamePh}
+                    onChange={(e) => setName(e.target.value)}
+                  />
                 </div>
                 <div>
                   <Label>{t.profiles.gitUserName}</Label>
                   <Input
                     value={gitName}
                     placeholder="Alice"
-                    onChange={(e) => setGitName(e.target.value)}
+                    onChange={(e) => {
+                      userTouchedGitNameRef.current = true;
+                      setGitName(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
                   <Label>{t.profiles.gitUserEmail}</Label>
                   <Input
                     className="font-mono"
+                    type="email"
                     value={gitEmail}
                     placeholder="alice@example.com"
-                    onChange={(e) => setGitEmail(e.target.value)}
+                    onChange={(e) => {
+                      userTouchedGitEmailRef.current = true;
+                      setGitEmail(e.target.value);
+                    }}
                   />
                 </div>
+                {(!gitName.trim() || !gitEmail.includes("@")) && (
+                  <p className="sm:col-span-2 text-[11px] text-muted-foreground">
+                    {zh
+                      ? "请填写 Git 提交姓名和包含 @ 的有效邮箱以进入下一步。"
+                      : "Enter your Git commit name and a valid email address to continue."}
+                  </p>
+                )}
               </div>
             )}
 
             {step === 1 && (
               <div className="space-y-3">
-                {keys.length > 0 && (
+                {privateKeys.length > 0 && (
                   <div>
                     <Label>{t.wizard.useExistingKey}</Label>
                     <Select
                       className="font-mono"
                       value={selectedKeyId}
                       onChange={(e) => {
-                        const found = keys.find((k) => k.id === e.target.value);
+                        userTouchedKeyRef.current = true;
+                        const found = privateKeys.find((k) => k.id === e.target.value);
                         if (found) {
                           setSelectedKeyId(found.id);
                           setSelectedKeyPath(found.displayPath);
@@ -762,7 +862,7 @@ export function OnboardingWizard() {
                       }}
                     >
                       <option value="">{t.profiles.selectKey}</option>
-                      {keys.map((k) => (
+                      {privateKeys.map((k) => (
                         <option key={k.id} value={k.id}>
                           {k.filename} ({k.algorithm.toUpperCase()})
                         </option>
@@ -795,10 +895,10 @@ export function OnboardingWizard() {
                         generatingKey ||
                         Boolean(wizardKeyFormatError) ||
                         wizardKeyDuplicate ||
-                        (settings.onboardingCompleted && committed.protectionMode === "read_only")
+                        committed.protectionMode === "read_only"
                       }
                       title={
-                        settings.onboardingCompleted && committed.protectionMode === "read_only"
+                        committed.protectionMode === "read_only"
                           ? zh
                             ? "当前处于只读模式，请先切换防串号模式再生成密钥"
                             : "Switch out of read-only mode to generate a key"
@@ -972,7 +1072,7 @@ export function OnboardingWizard() {
                 type="button"
                 onClick={() => setBMode("strict")}
                 className={cn(
-                  "rounded-lg border p-3 text-left cursor-pointer",
+                  "rounded-lg border p-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   bMode === "strict"
                     ? "border-emerald-500/60 bg-emerald-500/8"
                     : "border-border hover:bg-accent/50",
@@ -985,7 +1085,7 @@ export function OnboardingWizard() {
                 type="button"
                 onClick={() => setBMode("default_fallback")}
                 className={cn(
-                  "rounded-lg border p-3 text-left cursor-pointer",
+                  "rounded-lg border p-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   bMode === "default_fallback"
                     ? "border-amber-500/60 bg-amber-500/8"
                     : "border-border hover:bg-accent/50",
@@ -999,7 +1099,11 @@ export function OnboardingWizard() {
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <Label>{t.profiles.displayName}</Label>
-                <Input value={name} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  value={name}
+                  placeholder={t.profiles.displayNamePh}
+                  onChange={(e) => setName(e.target.value)}
+                />
               </div>
               <div>
                 <Label>{t.profiles.hostname}</Label>
@@ -1011,14 +1115,23 @@ export function OnboardingWizard() {
               </div>
               <div>
                 <Label>{t.profiles.gitUserName}</Label>
-                <Input value={gitName} onChange={(e) => setGitName(e.target.value)} />
+                <Input
+                  value={gitName}
+                  onChange={(e) => {
+                    userTouchedGitNameRef.current = true;
+                    setGitName(e.target.value);
+                  }}
+                />
               </div>
               <div>
                 <Label>{t.profiles.gitUserEmail}</Label>
                 <Input
                   className="font-mono"
                   value={gitEmail}
-                  onChange={(e) => setGitEmail(e.target.value)}
+                  onChange={(e) => {
+                    userTouchedGitEmailRef.current = true;
+                    setGitEmail(e.target.value);
+                  }}
                 />
               </div>
               {privateKeys.length > 0 && (
@@ -1030,6 +1143,7 @@ export function OnboardingWizard() {
                     className="font-mono"
                     value={selectedKeyId}
                     onChange={(e) => {
+                      userTouchedKeyRef.current = true;
                       const found = privateKeys.find((k) => k.id === e.target.value);
                       if (found) {
                         setSelectedKeyId(found.id);
@@ -1091,7 +1205,10 @@ export function OnboardingWizard() {
                     <Input
                       value={gitName}
                       placeholder="Alice"
-                      onChange={(e) => setGitName(e.target.value)}
+                      onChange={(e) => {
+                        userTouchedGitNameRef.current = true;
+                        setGitName(e.target.value);
+                      }}
                     />
                   </div>
                   <div>
@@ -1101,7 +1218,10 @@ export function OnboardingWizard() {
                       type="email"
                       value={gitEmail}
                       placeholder="alice@example.com"
-                      onChange={(e) => setGitEmail(e.target.value)}
+                      onChange={(e) => {
+                        userTouchedGitEmailRef.current = true;
+                        setGitEmail(e.target.value);
+                      }}
                     />
                   </div>
                 </div>
@@ -1190,6 +1310,11 @@ export function OnboardingWizard() {
                   <ShieldCheck className="h-4 w-4" />
                   {t.wizard.nonGitHostsSection} ({externalNonGitHosts.length})
                 </div>
+                <p className="text-[11px] leading-relaxed text-emerald-800/85 dark:text-emerald-300/85">
+                  {zh
+                    ? "这些服务器配置将保持原样不被改动；完成引导后，你可随时在左侧栏「SSH 主机」中按需迁入托管与一键直连。"
+                    : "These server blocks stay untouched; after setup you can optionally adopt and manage them anytime under SSH Hosts in the sidebar."}
+                </p>
                 <div className="flex flex-wrap gap-1.5 pt-1">
                   {externalNonGitHosts.map((h) => (
                     <Badge key={h.id} variant="outline" className="font-mono text-[10.5px]">

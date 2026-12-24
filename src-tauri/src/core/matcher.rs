@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::generator::{
-    build_endpoint_ssh_command, case_variants, effective_default_fallback_profile,
+    build_endpoint_ssh_command_for_endpoint, case_variants, effective_default_fallback_profile,
     normalize_gitdir_path, resolve_scope_endpoints,
 };
 use crate::core::parser::{expand_tilde, extract_host_from_git_url};
@@ -12,7 +12,94 @@ use crate::models::{
     RouteStrategy, RouteTestResult, RuleKind, ScopeKind, SshEndpoint, SshResolvedConfig,
 };
 
-/// Minimal Git wildmatch-compatible glob matcher (`**` crosses `/`, `*` does not cross `/`, `?` matches one non-`/` char).
+#[derive(Debug, Clone)]
+enum GlobToken {
+    /// `**/` (matches zero or more whole path segments, including empty string)
+    DoubleStarSlash,
+    /// `**` (matches zero or more of any char including `/`)
+    DoubleStar,
+    /// `*` (matches zero or more non-`/` chars)
+    Star,
+    /// `?` (matches one non-`/` char)
+    AnyChar,
+    /// `[abc]`, `[a-z]`, `[!a-z]` (matches one non-`/` char in/out of class)
+    CharClass { negated: bool, ranges: Vec<(char, char)> },
+    /// Literal char
+    Literal(char),
+}
+
+fn tokenize_wildmatch(p: &[char]) -> Vec<GlobToken> {
+    let mut tokens = Vec::with_capacity(p.len());
+    let mut i = 0usize;
+    while i < p.len() {
+        if p[i] == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                // Collapse repeated `*`
+                let mut end = i + 2;
+                while end < p.len() && p[end] == '*' {
+                    end += 1;
+                }
+                if end < p.len() && p[end] == '/' {
+                    tokens.push(GlobToken::DoubleStarSlash);
+                    i = end + 1;
+                } else {
+                    tokens.push(GlobToken::DoubleStar);
+                    i = end;
+                }
+            } else {
+                tokens.push(GlobToken::Star);
+                i += 1;
+            }
+        } else if p[i] == '?' {
+            tokens.push(GlobToken::AnyChar);
+            i += 1;
+        } else if p[i] == '[' {
+            let mut j = i + 1;
+            let negated = if j < p.len() && (p[j] == '!' || p[j] == '^') {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            let mut ranges = Vec::new();
+            let mut closed = false;
+            let start_j = j;
+            while j < p.len() {
+                if p[j] == ']' && j > start_j {
+                    closed = true;
+                    break;
+                }
+                if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                    let lo = p[j].min(p[j + 2]);
+                    let hi = p[j].max(p[j + 2]);
+                    ranges.push((lo, hi));
+                    j += 3;
+                } else {
+                    ranges.push((p[j], p[j]));
+                    j += 1;
+                }
+            }
+            if closed {
+                tokens.push(GlobToken::CharClass { negated, ranges });
+                i = j + 1;
+            } else {
+                tokens.push(GlobToken::Literal('['));
+                i += 1;
+            }
+        } else if p[i] == '\\' && i + 1 < p.len() {
+            tokens.push(GlobToken::Literal(p[i + 1]));
+            i += 2;
+        } else {
+            tokens.push(GlobToken::Literal(p[i]));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// Git wildmatch-compatible glob matcher (`**/` matches 0+ segments, `**` crosses `/`,
+/// `*` does not cross `/`, `?` matches one non-`/` char, `[abc]`/`[a-z]`/`[!a-z]` char classes)
+/// implemented with a 2-row rolling DP buffer.
 pub fn wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     let p_str = if case_insensitive {
         pattern.to_lowercase()
@@ -30,37 +117,71 @@ pub fn wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
 }
 
 fn wildmatch_dp(p: &[char], t: &[char]) -> bool {
-    let (m, n) = (p.len(), t.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
+    let tokens = tokenize_wildmatch(p);
+    let n = t.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
 
-    let mut i = 1;
-    while i <= m {
-        if i >= 2 && p[i - 2] == '*' && p[i - 1] == '*' {
-            dp[i][0] = dp[i - 2][0];
-        } else if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-        i += 1;
-    }
-
-    for i in 1..=m {
-        let is_double_star = i >= 2 && p[i - 2] == '*' && p[i - 1] == '*';
-        for j in 1..=n {
-            if is_double_star {
-                // `**` matches 0 or more of any character including '/'
-                dp[i][j] = dp[i - 2][j] || dp[i][j - 1] || dp[i - 1][j];
-            } else if p[i - 1] == '*' {
-                // `*` matches 0 or more non-'/' characters
-                dp[i][j] = dp[i - 1][j] || (t[j - 1] != '/' && dp[i][j - 1]);
-            } else if p[i - 1] == '?' {
-                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
-            } else {
-                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+    for tok in &tokens {
+        curr.fill(false);
+        match tok {
+            GlobToken::DoubleStarSlash => {
+                // Matches 0 segments (epsilon) OR any prefix ending with `/` (including `/` itself).
+                curr[0] = prev[0];
+                let mut can_reach_slash = prev[0];
+                for j in 1..=n {
+                    // Zero-segment match: carry directly from prev[j]
+                    if prev[j] {
+                        curr[j] = true;
+                        can_reach_slash = true;
+                    }
+                    // Consume one or more segments ending in `/`
+                    if t[j - 1] == '/' && can_reach_slash {
+                        curr[j] = true;
+                    }
+                }
+            }
+            GlobToken::DoubleStar => {
+                // Matches 0 or more of any character including `/`
+                let mut seen_true = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        seen_true = true;
+                    }
+                    curr[j] = seen_true;
+                }
+            }
+            GlobToken::Star => {
+                // Matches 0 or more non-`/` characters
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || (t[j - 1] != '/' && curr[j - 1]);
+                }
+            }
+            GlobToken::AnyChar => {
+                for j in 1..=n {
+                    curr[j] = t[j - 1] != '/' && prev[j - 1];
+                }
+            }
+            GlobToken::CharClass { negated, ranges } => {
+                for j in 1..=n {
+                    let ch = t[j - 1];
+                    if ch != '/' && prev[j - 1] {
+                        let in_set = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        curr[j] = if *negated { !in_set } else { in_set };
+                    }
+                }
+            }
+            GlobToken::Literal(lit) => {
+                for j in 1..=n {
+                    curr[j] = t[j - 1] == *lit && prev[j - 1];
+                }
             }
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
-    dp[m][n]
+    prev[n]
 }
 
 pub fn is_url_input(input: &str) -> bool {
@@ -100,19 +221,40 @@ pub fn order_rules<'a>(
         .collect()
 }
 
-/// Match a `gitdir:` / `gitdir/i:` pattern against a normalized directory path without forcing
-/// a trailing `/` onto wildcard patterns such as `~/work/**`.
+fn is_windows_drive_prefixed(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Match a `gitdir:` / `gitdir/i:` pattern against a normalized directory path following Git's
+/// `gitdir` rules (`~/` expands to `home_dir`, `./` resolves relative to `home_dir`, relative
+/// patterns without leading `/`, `~/`, `./`, or drive letter implicitly prepend `**/`).
 pub fn matches_gitdir_pattern(
     pattern: &str,
     input_dir: &str,
     home_dir: &Path,
     case_insensitive: bool,
 ) -> bool {
-    let expanded_pat = expand_tilde(pattern, home_dir);
-    let pat_slashed = expanded_pat.to_string_lossy().replace('\\', "/");
-    if pat_slashed.is_empty() {
+    let raw_trimmed = pattern.trim().trim_matches('"').replace('\\', "/");
+    if raw_trimmed.is_empty() {
         return false;
     }
+    let pat_slashed = if let Some(rest) = raw_trimmed.strip_prefix("./") {
+        home_dir.join(rest).to_string_lossy().replace('\\', "/")
+    } else if raw_trimmed == "~" || raw_trimmed.starts_with("~/") {
+        expand_tilde(&raw_trimmed, home_dir)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else if raw_trimmed.starts_with('/')
+        || is_windows_drive_prefixed(&raw_trimmed)
+        || raw_trimmed.starts_with("**/")
+    {
+        raw_trimmed
+    } else {
+        // Git implicitly prepends `**/` to relative `gitdir:` patterns (e.g. `gitdir:work/`)
+        format!("**/{raw_trimmed}")
+    };
+
     let norm_dir = normalize_gitdir_path(input_dir);
     if pat_slashed.contains(['*', '?', '[']) {
         if pat_slashed.ends_with('/') {
@@ -403,7 +545,7 @@ fn find_default_host_endpoint<'a>(
 }
 
 fn build_ssh_command_preview(ep: &SshEndpoint) -> Option<String> {
-    build_endpoint_ssh_command(&ep.key_path, ep.port).ok()
+    build_endpoint_ssh_command_for_endpoint(ep).ok()
 }
 
 /// Merge OpenSSH `ssh -G` output onto a computed `RouteTestResult`, keeping `core.sshCommand` key overrides authoritative.
@@ -549,8 +691,12 @@ pub fn match_route_with_remotes(
             let prof = config.profiles.iter().find(|p| p.id == rule.profile_id);
             hits.push(MatchedRuleHit {
                 rule: rule.clone(),
-                effective_name: prof.map(|p| p.git_user_name.clone()),
-                effective_email: prof.map(|p| p.git_user_email.clone()),
+                effective_name: prof
+                    .map(|p| p.git_user_name.clone())
+                    .or_else(|| rule.resolved_name.clone()),
+                effective_email: prof
+                    .map(|p| p.git_user_email.clone())
+                    .or_else(|| rule.resolved_email.clone()),
                 is_winner: false,
             });
         }
@@ -1041,6 +1187,8 @@ mod tests {
             auto_generated: true,
             external: false,
             after_managed_block: false,
+            resolved_name: None,
+            resolved_email: None,
             enabled: true,
             order_index: 0,
         };
@@ -1059,5 +1207,57 @@ mod tests {
             None,
         );
         assert_eq!(res.winner_profile_id.as_deref(), Some("external:0"));
+    }
+
+    #[test]
+    fn wildmatch_supports_zero_segment_double_star_char_classes_relative_gitdir_and_external_identity() {
+        assert!(wildmatch("a/**/b", "a/b", false));
+        assert!(wildmatch("a/**/b", "a/x/y/b", false));
+        assert!(!wildmatch("a/**/b", "a/xb", false));
+        assert!(wildmatch("**/work/**", "/Users/alice/work/repo", false));
+        assert!(wildmatch("**/work/**", "work/repo", false));
+        assert!(!wildmatch("**/work/**", "/Users/mywork/repo", false));
+        assert!(wildmatch("repo-[a-z][!0-9]", "repo-ax", false));
+        assert!(!wildmatch("repo-[a-z][!0-9]", "repo-a5", false));
+
+        let home = Path::new("/tmp/home");
+        // Relative `gitdir:work/` matches anywhere via implicit `**/`
+        assert!(matches_gitdir_pattern("work/", "/tmp/home/projects/work/app", home, true));
+        assert!(!matches_gitdir_pattern("work/", "/tmp/home/projects/mywork/app", home, true));
+        // `./sub/` resolves relative to home_dir
+        assert!(matches_gitdir_pattern("./sub/", "/tmp/home/sub/app", home, true));
+        assert!(!matches_gitdir_pattern("./sub/", "/other/sub/app", home, true));
+
+        // External winning rule carries resolved_name & resolved_email
+        let ext_rule = GitIncludeRule {
+            id: "ext-0".to_string(),
+            sort_key: "external:0::gitdir/i:~/ext/".to_string(),
+            profile_id: "external:0".to_string(),
+            profile_name: "ext@example.com".to_string(),
+            profile_color: "#64748b".to_string(),
+            scope_id: None,
+            kind: RuleKind::Gitdir,
+            condition: "gitdir/i:~/ext/".to_string(),
+            pattern: "~/ext/".to_string(),
+            target_path: "~/.gitconfig-ext".to_string(),
+            protocol: None,
+            auto_generated: false,
+            external: true,
+            after_managed_block: true,
+            resolved_name: Some("Ext User".to_string()),
+            resolved_email: Some("ext@example.com".to_string()),
+            enabled: true,
+            order_index: 0,
+        };
+        let res = match_route(
+            "/tmp/home/ext/proj",
+            &ManagedConfig::default(),
+            &[],
+            &[ext_rule],
+            home,
+            None,
+        );
+        assert_eq!(res.winner_name.as_deref(), Some("Ext User"));
+        assert_eq!(res.winner_email.as_deref(), Some("ext@example.com"));
     }
 }

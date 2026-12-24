@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import {
   ArrowLeftRight,
   Compass,
@@ -9,19 +9,29 @@ import {
   LayoutDashboard,
   Lock,
   RefreshCw,
+  Search,
   Server,
   Settings,
+  Terminal,
   Users,
 } from "lucide-react";
 import { SshiftLogo } from "@/components/PlatformIcon";
 import { SshTestTerminal } from "@/components/SshTestTerminal";
-import { Badge, Button, Modal, StatusDot } from "@/components/ui";
+import { Badge, Button, StatusDot } from "@/components/ui";
 import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
 import { cn, hasRepoIssue, isTauriRuntime } from "@/lib/utils";
 import type { NavPage } from "@/types/models";
 
-export function AppShell({ children }: { children: React.ReactNode }) {
+export function AppShell({
+  children,
+  onOpenCommandPalette,
+  onRequestRefresh,
+}: {
+  children: React.ReactNode;
+  onOpenCommandPalette?: () => void;
+  onRequestRefresh?: () => void;
+}) {
   const { zh, t } = useI18n();
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
@@ -35,7 +45,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
   const setShowWizard = useAppStore((s) => s.setShowWizard);
   const setShowCloneModal = useAppStore((s) => s.setShowCloneModal);
+  const showSshHostsDrawer = useAppStore((s) => s.showSshHostsDrawer);
   const openSshHostsDrawer = useAppStore((s) => s.openSshHostsDrawer);
+  const testLogs = useAppStore((s) => s.testLogs);
+  const terminalOpen = useAppStore((s) => s.terminalOpen);
+  const reopenTestTerminal = useAppStore((s) => s.reopenTestTerminal);
   const sshHostsCount = (draft.sshHosts ?? []).length;
   const scanResult = useAppStore((s) => s.scanResult);
   const updateStatus = useUpdaterStore((s) => s.status);
@@ -46,18 +60,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       updateStatus === "downloading" ||
       updateStatus === "installing");
 
-  const [confirmRefreshOpen, setConfirmRefreshOpen] = useState(false);
-
   const pendingCount = useMemo(
     () => countDraftChanges(committed, draft),
     [committed, draft],
   );
   const isMac = health?.os === "macos" || (!health && navigator.platform.includes("Mac"));
+  const modKey = isMac ? "⌘" : "Ctrl+";
   const activeRulesCount = compiledRules.filter((r) => r.enabled).length;
   const badKeysCount = keys.filter((k) => k.hasPrivateKey && !k.permissionOk).length;
   const scannedReposCount = scanResult ? scanResult.repos.length : undefined;
   const anomalyReposCount = (scanResult?.repos ?? []).filter(hasRepoIssue).length;
   const isReadOnly = committed.protectionMode === "read_only";
+  const hasHiddenTerminalLogs = !terminalOpen && testLogs.length > 0;
 
   const primaryNav: Array<{
     id: NavPage;
@@ -139,7 +153,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="button"
                   onClick={() => setPage(item.id)}
                   className={cn(
-                    "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer",
+                    "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     active
                       ? "bg-black/[0.068] font-medium text-foreground dark:bg-white/[0.095]"
                       : "font-normal text-foreground/72 hover:bg-black/[0.038] hover:text-foreground dark:text-foreground/68 dark:hover:bg-white/[0.05]",
@@ -171,6 +185,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
               );
             })}
+
+            {/* First-class SSH Hosts sidebar entry */}
+            <button
+              type="button"
+              onClick={() => openSshHostsDrawer()}
+              title={zh ? "管理 VPS / Linux 服务器 SSH 连接" : "Manage VPS / Linux server SSH connections"}
+              className={cn(
+                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                showSshHostsDrawer
+                  ? "bg-black/[0.068] font-medium text-foreground dark:bg-white/[0.095]"
+                  : "font-normal text-foreground/72 hover:bg-black/[0.038] hover:text-foreground dark:text-foreground/68 dark:hover:bg-white/[0.05]",
+              )}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Server
+                  className={cn(
+                    "h-[15px] w-[15px] shrink-0 transition-opacity",
+                    showSshHostsDrawer ? "opacity-95 text-foreground" : "opacity-55 group-hover:opacity-85",
+                  )}
+                />
+                <span className="truncate">{zh ? "SSH 主机" : "SSH Hosts"}</span>
+              </span>
+              <span
+                className={cn(
+                  "ml-1.5 font-mono text-[10.5px] tabular-nums",
+                  showSshHostsDrawer ? "text-foreground/70" : "text-muted-foreground/75",
+                )}
+              >
+                {sshHostsCount}
+              </span>
+            </button>
           </div>
 
           <div className="space-y-[2px]">
@@ -181,7 +226,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setPage("config")}
               className={cn(
-                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer",
+                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 page === "config"
                   ? "bg-black/[0.068] font-medium text-foreground dark:bg-white/[0.095]"
                   : "font-normal text-foreground/72 hover:bg-black/[0.038] hover:text-foreground dark:text-foreground/68 dark:hover:bg-white/[0.05]",
@@ -206,7 +251,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setPage("settings")}
               className={cn(
-                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer",
+                "group flex w-full items-center justify-between rounded-[7px] px-2.5 py-[6.5px] text-[12.5px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 page === "settings"
                   ? "bg-black/[0.068] font-medium text-foreground dark:bg-white/[0.095]"
                   : "font-normal text-foreground/72 hover:bg-black/[0.038] hover:text-foreground dark:text-foreground/68 dark:hover:bg-white/[0.05]",
@@ -235,7 +280,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <button
             type="button"
             onClick={() => setPage("settings")}
-            className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-border bg-card/75 px-3 py-2 text-[11.5px] transition-colors hover:bg-card cursor-pointer"
+            className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-border bg-card/75 px-3 py-2 text-[11.5px] transition-colors hover:bg-card cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span className="flex items-center gap-2 min-w-0">
               <StatusDot tone={guardTone} />
@@ -269,6 +314,35 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="no-drag flex items-center gap-1.5 shrink-0">
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                onClick={onOpenCommandPalette}
+                title={zh ? `快速命令面板 (${modKey}K)` : `Command Palette (${modKey}K)`}
+                aria-label={zh ? "快速命令面板" : "Command Palette"}
+                className="inline-flex h-[24px] items-center gap-1.5 rounded-[6px] border border-border bg-card/75 px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
+              >
+                <Search className="h-3 w-3 shrink-0" />
+                <kbd className="font-mono text-[10px] text-muted-foreground/85">{modKey}K</kbd>
+              </button>
+            )}
+
+            {hasHiddenTerminalLogs && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={reopenTestTerminal}
+                title={zh ? "重新展开上次 SSH 测试终端" : "Reopen last SSH test terminal"}
+                aria-label={zh ? "重新展开测试终端" : "Reopen test terminal"}
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                <span>{zh ? "测试日志" : "Logs"}</span>
+                <span className="rounded-full bg-muted px-1.5 py-0 font-mono text-[10px] tabular-nums">
+                  {testLogs.length}
+                </span>
+              </Button>
+            )}
+
             <Button
               variant="ghost"
               size="xs"
@@ -277,7 +351,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               aria-label={zh ? "SSH 主机" : "SSH Hosts"}
             >
               <Server className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">{zh ? "SSH 主机" : "SSH Hosts"}</span>
+              <span className="hidden md:inline">{zh ? "SSH 主机" : "SSH Hosts"}</span>
               {sshHostsCount > 0 && (
                 <span className="rounded-full bg-black/[0.07] dark:bg-white/[0.11] px-1.5 py-[0.5px] font-mono text-[10px] tabular-nums text-foreground/80">
                   {sshHostsCount}
@@ -293,7 +367,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               aria-label={t.repos.smartClone}
             >
               <Download className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">{t.repos.smartClone}</span>
+              <span className="hidden md:inline">{t.repos.smartClone}</span>
             </Button>
 
             <Button
@@ -307,18 +381,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               aria-label={t.topbar.wizard}
             >
               <Compass className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">{t.topbar.wizard}</span>
+              <span className="hidden md:inline">{t.topbar.wizard}</span>
             </Button>
 
             <Button
               variant="ghost"
               size="icon-sm"
               onClick={() => {
-                if (pendingCount > 0) setConfirmRefreshOpen(true);
+                if (onRequestRefresh) onRequestRefresh();
                 else void loadBootstrap();
               }}
               disabled={loading}
-              title={t.topbar.refresh}
+              title={`${t.topbar.refresh} (${modKey}R)`}
               aria-label={t.topbar.refresh}
             >
               <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
@@ -334,7 +408,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     reason: zh ? "应用暂存的草稿变更" : "Apply staged draft changes",
                   })
                 }
-                className="inline-flex h-[26px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/[0.12] px-2.5 text-[11px] font-medium tabular-nums text-amber-800 hover:bg-amber-500/[0.18] dark:text-amber-300 transition-colors cursor-pointer"
+                className="inline-flex h-[26px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/[0.12] px-2.5 text-[11px] font-medium tabular-nums text-amber-800 hover:bg-amber-500/[0.18] dark:text-amber-300 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <StatusDot tone="warning" pulse />
                 {t.topbar.pendingChanges} {pendingCount}
@@ -370,7 +444,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <button
                     type="button"
                     onClick={() => setPage("settings")}
-                    className="shrink-0 rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent cursor-pointer transition-colors"
+                    className="shrink-0 rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {t.protection.switchNow}
                   </button>
@@ -382,46 +456,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
         <SshTestTerminal />
       </div>
-
-      <Modal
-        open={confirmRefreshOpen}
-        onClose={() => setConfirmRefreshOpen(false)}
-        title={zh ? "存在未应用的草稿变更" : "Unsaved draft changes"}
-        widthClass="max-w-md"
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setConfirmRefreshOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setConfirmRefreshOpen(false);
-                  void loadBootstrap({ preserveDraft: true });
-                }}
-              >
-                {zh ? "保留草稿刷新" : "Keep draft"}
-              </Button>
-              <Button
-                variant="destructive"
-                onClick={() => {
-                  setConfirmRefreshOpen(false);
-                  void loadBootstrap();
-                }}
-              >
-                {zh ? "放弃草稿重载" : "Discard & reload"}
-              </Button>
-            </div>
-          </>
-        }
-      >
-        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-          {zh
-            ? `当前还有 ${pendingCount} 项暂存变更尚未写入配置文件。直接重载会丢弃这些草稿，请选择处理方式。`
-            : `You have ${pendingCount} staged draft change(s). Choose whether to preserve your draft or discard it when reloading from disk.`}
-        </p>
-      </Modal>
     </div>
   );
 }

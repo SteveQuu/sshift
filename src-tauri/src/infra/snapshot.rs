@@ -1,5 +1,5 @@
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
@@ -173,12 +173,24 @@ pub fn create_snapshot(
     target_files: &[PathBuf],
     reason: &str,
 ) -> AppResult<SnapshotMeta> {
-    create_snapshot_inner(paths, target_files, reason, true)
+    create_snapshot_inner(paths, target_files, None, reason, true)
+}
+
+/// Create a snapshot while verifying that every path in `verified_contents` still matches
+/// its previously checked on-disk contents (closing the `verify_hashes` -> `create_snapshot` TOCTOU window).
+pub fn create_snapshot_with_verified_contents(
+    paths: &PathContext,
+    target_files: &[PathBuf],
+    verified_contents: &HashMap<PathBuf, Option<String>>,
+    reason: &str,
+) -> AppResult<SnapshotMeta> {
+    create_snapshot_inner(paths, target_files, Some(verified_contents), reason, true)
 }
 
 fn create_snapshot_inner(
     paths: &PathContext,
     target_files: &[PathBuf],
+    verified_contents: Option<&HashMap<PathBuf, Option<String>>>,
     reason: &str,
     should_prune: bool,
 ) -> AppResult<SnapshotMeta> {
@@ -201,6 +213,7 @@ fn create_snapshot_inner(
                 )));
             }
             let rel = safe_relative_name(paths, target);
+            let expected_opt = verified_contents.and_then(|m| m.get(target));
             match fs::symlink_metadata(target) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -210,6 +223,13 @@ fn create_snapshot_inner(
                         )));
                     }
                     let content = fs::read_to_string(target)?;
+                    if let Some(expected) = expected_opt {
+                        if expected.as_deref() != Some(content.as_str()) {
+                            return Err(AppError::ExternalModification(
+                                target.to_string_lossy().to_string(),
+                            ));
+                        }
+                    }
                     if contains_private_key_header(&content) {
                         return Err(AppError::Validation(format!(
                             "Refusing to snapshot file containing a private key header: {}",
@@ -227,6 +247,13 @@ fn create_snapshot_inner(
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(expected) = expected_opt {
+                        if expected.is_some() {
+                            return Err(AppError::ExternalModification(
+                                target.to_string_lossy().to_string(),
+                            ));
+                        }
+                    }
                     entries.push(SnapshotFileEntry {
                         relative_name: rel,
                         original_path: target.to_string_lossy().to_string(),
@@ -389,7 +416,8 @@ pub fn restore_snapshot_without_backup(paths: &PathContext, snapshot_id: &str) -
 
     for entry in &meta.files {
         let target = PathBuf::from(&entry.original_path);
-        let strict = target == paths.ssh_config_path;
+        let strict = normalize_lexical(&target)
+            .is_some_and(|nt| exact_file_matches_strict(&nt, &paths.ssh_config_path));
         if entry.existed {
             let content = read_snapshot_blob(&snap_dir, &entry.relative_name)?;
             atomic_write(&target, &content, strict)?;
@@ -457,23 +485,42 @@ pub fn rollback_snapshot_with_extra_removals(
     let backup = create_snapshot_inner(
         paths,
         &targets,
+        None,
         &format!("Pre-rollback backup before restoring {id}"),
         false,
     )?;
 
-    for (target, content_opt) in staged_blobs {
-        let strict = target == paths.ssh_config_path;
-        if let Some(content) = content_opt {
-            atomic_write(&target, &content, strict)?;
-        } else if fs::symlink_metadata(&target).is_ok() {
-            fs::remove_file(&target)?;
+    let apply_res = (|| -> AppResult<()> {
+        for (target, content_opt) in staged_blobs {
+            let strict = normalize_lexical(&target)
+                .is_some_and(|nt| exact_file_matches_strict(&nt, &paths.ssh_config_path));
+            if let Some(content) = content_opt {
+                atomic_write(&target, &content, strict)?;
+            } else if fs::symlink_metadata(&target).is_ok() {
+                fs::remove_file(&target)?;
+            }
         }
-    }
 
-    for extra in validated_extras {
-        if fs::symlink_metadata(&extra).is_ok() {
-            fs::remove_file(&extra)?;
+        for extra in validated_extras {
+            if fs::symlink_metadata(&extra).is_ok() {
+                fs::remove_file(&extra)?;
+            }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        let revert_note = match restore_snapshot_without_backup(paths, &backup.id) {
+            Ok(()) => format!(
+                "partial rollback was automatically reverted from pre-rollback backup {}",
+                backup.id
+            ),
+            Err(rb_err) => format!(
+                "automatic revert from pre-rollback backup {} also failed ({rb_err})",
+                backup.id
+            ),
+        };
+        return Err(AppError::Other(format!("{err}; {revert_note}")));
     }
 
     prune_old_snapshots_excluding(paths, MAX_SNAPSHOTS, &[id, backup.id.as_str()]);
@@ -631,9 +678,9 @@ mod tests {
         let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
         atomic_write(&ctx.gitconfig_path, "v1\n", false).unwrap();
 
-        let s1 = create_snapshot(&ctx, &[ctx.gitconfig_path.clone()], "s1").unwrap();
-        let _s2 = create_snapshot(&ctx, &[ctx.gitconfig_path.clone()], "s2").unwrap();
-        let _s3 = create_snapshot(&ctx, &[ctx.gitconfig_path.clone()], "s3").unwrap();
+        let s1 = create_snapshot(&ctx, std::slice::from_ref(&ctx.gitconfig_path), "s1").unwrap();
+        let _s2 = create_snapshot(&ctx, std::slice::from_ref(&ctx.gitconfig_path), "s2").unwrap();
+        let _s3 = create_snapshot(&ctx, std::slice::from_ref(&ctx.gitconfig_path), "s3").unwrap();
 
         // Reject path traversal
         assert!(delete_snapshot(&ctx, "../evil").is_err());
@@ -681,7 +728,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
         atomic_write(&ctx.gitconfig_path, "version-0\n", false).unwrap();
-        let oldest = create_snapshot(&ctx, &[ctx.gitconfig_path.clone()], "snap-0").unwrap();
+        let oldest = create_snapshot(&ctx, std::slice::from_ref(&ctx.gitconfig_path), "snap-0").unwrap();
         // Seed explicit earliest timestamp to guarantee deterministic ordering as the 50th snapshot
         let oldest_manifest_path = ctx.snapshots_dir().join(&oldest.id).join("manifest.json");
         let mut oldest_meta = load_snapshot_meta(&ctx, &oldest.id).unwrap();
@@ -726,5 +773,28 @@ mod tests {
         assert_eq!(after.len(), MAX_SNAPSHOTS);
         assert!(after.iter().any(|s| s.id == oldest.id));
         assert!(after.iter().any(|s| s.id == backup.id));
+    }
+
+    #[test]
+    fn verified_snapshot_rejects_toctou_external_modification() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        atomic_write(&ctx.gitconfig_path, "v1\n", false).unwrap();
+
+        let mut verified = HashMap::new();
+        verified.insert(ctx.gitconfig_path.clone(), Some("v1\n".to_string()));
+
+        // External process mutates ~/.gitconfig between verify_hashes and create_snapshot
+        atomic_write(&ctx.gitconfig_path, "external-edit\n", false).unwrap();
+
+        let err = create_snapshot_with_verified_contents(
+            &ctx,
+            std::slice::from_ref(&ctx.gitconfig_path),
+            &verified,
+            "apply",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "EXTERNAL_MODIFICATION");
+        assert!(list_snapshots(&ctx).unwrap().is_empty());
     }
 }

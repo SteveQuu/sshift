@@ -27,6 +27,7 @@ import {
   countMergeableEndpoints,
   countMergeableScopes,
   isEndpointSynced,
+  matchSshKeyMeta,
   mergeCompatibleScopes,
   mergeDuplicateEndpoints,
   parseBackendError,
@@ -47,6 +48,7 @@ export function ProfilesPage({
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const keys = useAppStore((s) => s.keys);
+  const health = useAppStore((s) => s.health);
   const compiledRules = useAppStore((s) => s.compiledRules);
   const issues = useAppStore((s) => s.issues);
   const lastTests = useAppStore((s) => s.lastTests);
@@ -152,6 +154,11 @@ export function ProfilesPage({
     setPlatformFilter("all");
     setSelectedProfileId(targetId);
     setHighlightProfileId(targetId);
+  }, [pendingFocusProfileId, consumePendingFocusProfile]);
+
+  useEffect(() => {
+    if (!highlightProfileId) return;
+    const targetId = highlightProfileId;
     const raf = window.requestAnimationFrame(() => {
       document
         .querySelector<HTMLElement>(`[data-profile-id="${CSS.escape(targetId)}"]`)
@@ -164,7 +171,7 @@ export function ProfilesPage({
       window.cancelAnimationFrame(raf);
       window.clearTimeout(timer);
     };
-  }, [pendingFocusProfileId, consumePendingFocusProfile]);
+  }, [highlightProfileId]);
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
     ? "当前处于只读模式，请先切换防串号模式"
@@ -179,9 +186,10 @@ export function ProfilesPage({
 
   const findPubKeyForProfile = (profile: Profile) => {
     for (const ep of profile.endpoints) {
-      const km = keys.find(
-        (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-      );
+      const km = matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+        os: health?.os,
+        homeDir: health?.homeDir,
+      });
       if (km?.publicKeyText) return km;
     }
     return undefined;
@@ -313,6 +321,7 @@ export function ProfilesPage({
   };
 
   const runProfileTest = (profile: Profile) => {
+    if (testingAll) return;
     const targets = profile.endpoints
       .map((ep) => ({
         ep,
@@ -576,7 +585,7 @@ export function ProfilesPage({
             );
             const isFallback =
               draft.protectionMode === "default_fallback" && draft.defaultProfileId === p.id;
-            const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+            const anyTesting = testingAll || p.endpoints.some((e) => testingEndpoints[e.id]);
             const allEndpointsSynced =
               p.endpoints.length > 0 &&
               p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
@@ -655,9 +664,10 @@ export function ProfilesPage({
                   {p.endpoints.length > 0 && (
                     <div className="space-y-2 rounded-lg border border-border/80 bg-muted/25 p-2.5">
                       {(expandedEndpoints[p.id] ? p.endpoints : p.endpoints.slice(0, 2)).map((ep) => {
-                        const keyMeta = keys.find(
-                          (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-                        );
+                        const keyMeta = matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+                          os: health?.os,
+                          homeDir: health?.homeDir,
+                        });
                         const hasAliases = ep.aliases.some(
                           (a) => a.trim() && a.trim().toLowerCase() !== ep.hostname.trim().toLowerCase(),
                         );
@@ -919,7 +929,7 @@ export function ProfilesPage({
                   <th className="whitespace-nowrap border-b border-border px-1.5 py-2.5 text-center font-medium">
                     {zh ? "状态" : "Status"}
                   </th>
-                  <th className="whitespace-nowrap border-b border-border py-2.5 pl-2 pr-4 text-right font-medium">
+                  <th className="sticky right-0 z-10 whitespace-nowrap border-b border-l border-border/60 bg-muted py-2.5 pl-2.5 pr-4 text-right font-medium shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.12)] dark:shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.45)]">
                     {t.dashboard.colAction}
                   </th>
                 </tr>
@@ -953,7 +963,7 @@ export function ProfilesPage({
                     distinctKeys.length > 0
                       ? `${distinctKeys[0]}${distinctKeys.length > 1 ? ` (+${distinctKeys.length - 1})` : ""}`
                       : "";
-                  const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+                  const anyTesting = testingAll || p.endpoints.some((e) => testingEndpoints[e.id]);
                   const allEndpointsSynced =
                     p.endpoints.length > 0 &&
                     p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
@@ -974,9 +984,10 @@ export function ProfilesPage({
                   const spotlightEndpointTest =
                     failedEndpointTest ?? endpointTests.find((x) => Boolean(x.res)) ?? null;
                   const primaryKeyMeta = ep
-                    ? keys.find(
-                        (k) => k.id === ep.keyId || k.displayPath === ep.keyPath || k.path === ep.keyPath,
-                      )
+                    ? matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+                        os: health?.os,
+                        homeDir: health?.homeDir,
+                      })
                     : undefined;
                   return (
                     <tr
@@ -1108,7 +1119,7 @@ export function ProfilesPage({
                           />
                         </div>
                       </td>
-                      <td className="whitespace-nowrap border-b border-border/70 py-3 pl-2 pr-4 text-right align-middle group-last:border-b-0">
+                      <td className="sticky right-0 z-[5] whitespace-nowrap border-b border-l border-border/70 bg-card group-hover:bg-muted py-3 pl-2.5 pr-4 text-right align-middle shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.12)] dark:shadow-[-8px_0_12px_-6px_rgba(0,0,0,0.45)] transition-colors group-last:border-b-0">
                         <div className="inline-flex items-center justify-end gap-0.5">
                           {spotlightEndpointTest?.res && !anyTesting && (
                             <button

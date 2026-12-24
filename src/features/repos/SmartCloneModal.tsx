@@ -15,11 +15,12 @@ import {
   buildSshCommandPreview,
   copyToClipboard,
   isTauriRuntime,
+  matchesEndpointInsteadOf,
   parseBackendError,
   pickDirectory,
   quotePosixShellArg,
 } from "@/lib/utils";
-import { useAppStore, useI18n } from "@/stores/appStore";
+import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 import type { CloneUrlPreview, SmartCloneResult } from "@/types/models";
 
 export function SmartCloneModal() {
@@ -28,12 +29,19 @@ export function SmartCloneModal() {
   const initialUrl = useAppStore((s) => s.cloneInitialUrl);
   const setOpen = useAppStore((s) => s.setShowCloneModal);
   const committed = useAppStore((s) => s.committedConfig);
+  const draft = useAppStore((s) => s.draftConfig);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
   const saveSettings = useAppStore((s) => s.saveSettings);
   const scanRepos = useAppStore((s) => s.scanRepos);
   const navigateToRepos = useAppStore((s) => s.navigateToRepos);
   const addToast = useAppStore((s) => s.addToast);
+
+  const isReadOnly = committed.protectionMode === "read_only";
+  const hasPendingDraft = useMemo(
+    () => countDraftChanges(committed, draft) > 0,
+    [committed, draft],
+  );
 
   const [rawUrl, setRawUrl] = useState("");
   const [profileId, setProfileId] = useState("");
@@ -232,11 +240,34 @@ export function SmartCloneModal() {
       ? preview.rewrittenUrl
       : rawUrl.trim();
 
+  const isHttpFinal = /^https?:\/\//i.test(finalUrl);
+  const usingDistinctAlias = useMemo(() => {
+    if (!selectedEp || !finalUrl || isHttpFinal) return false;
+    const hostMatch =
+      finalUrl.match(/^[a-z]+:\/\/(?:[^@/]+@)?([^/:]+)/i) ??
+      finalUrl.match(/^[^@]+@([^:]+):/);
+    const host = hostMatch?.[1]?.toLowerCase();
+    if (!host) return false;
+    return (
+      host !== selectedEp.hostname.trim().toLowerCase() &&
+      selectedEp.aliases.some((a) => a.trim().toLowerCase() === host)
+    );
+  }, [selectedEp, finalUrl, isHttpFinal]);
+
+  const matchesAutoRewrite = useMemo(
+    () => matchesEndpointInsteadOf(rawUrl, selectedProfile, selectedEp),
+    [rawUrl, selectedProfile, selectedEp],
+  );
+
   const useSshCommand = Boolean(
-    !/^https?:\/\//i.test(finalUrl) &&
+    !isHttpFinal &&
       selectedProfile &&
-      selectedProfile.routeStrategy === "ssh_command" &&
-      selectedEp?.keyPath.trim(),
+      selectedEp?.keyPath.trim() &&
+      (selectedProfile.routeStrategy === "ssh_command" ||
+        (keepOriginalUrl &&
+          !usingDistinctAlias &&
+          !selectedEp.isDefaultHost &&
+          !matchesAutoRewrite)),
   );
 
   const sshCommandPreview =
@@ -244,8 +275,43 @@ export function SmartCloneModal() {
       ? buildSshCommandPreview(selectedEp.keyPath, selectedEp.port)
       : null;
 
+  const canClone = Boolean(
+    !isReadOnly &&
+      !cloning &&
+      !result &&
+      previewFresh &&
+      preview?.valid &&
+      finalUrl &&
+      parentDir.trim() &&
+      folderName.trim(),
+  );
+
+  const cloneDisabledReason = isReadOnly
+    ? zh
+      ? "只读模式下禁止直接执行克隆，可复制下方 git clone 命令在终端运行"
+      : "Direct clone is disabled in Read-Only mode; copy the git clone command instead"
+    : !rawUrl.trim()
+      ? zh
+        ? "请先粘贴仓库克隆地址"
+        : "Paste a repository URL first"
+      : previewing
+        ? zh
+          ? "正在解析仓库地址..."
+          : "Parsing repository URL..."
+        : !previewFresh || !preview?.valid
+          ? t.clone.invalidUrl
+          : !parentDir.trim()
+            ? zh
+              ? "请填写或选择保存父目录"
+              : "Choose a destination parent folder"
+            : !folderName.trim()
+              ? zh
+                ? "请填写克隆后的文件夹名"
+                : "Enter a folder name"
+              : undefined;
+
   const handleClone = async () => {
-    if (!previewFresh || !preview?.valid || !finalUrl || !parentDir.trim() || !folderName.trim()) {
+    if (!canClone) {
       return;
     }
     setCloning(true);
@@ -296,10 +362,14 @@ export function SmartCloneModal() {
       widthClass="max-w-2xl"
       footer={
         <>
-          <span className="text-[11px] text-muted-foreground font-mono">
-            {result ? `${(result.durationMs / 1000).toFixed(1)}s` : ""}
+          <span className="text-[11px] text-muted-foreground font-mono truncate max-w-[260px]" title={result ? undefined : cloneDisabledReason}>
+            {result
+              ? `${(result.durationMs / 1000).toFixed(1)}s`
+              : !canClone && !cloning && cloneDisabledReason
+                ? cloneDisabledReason
+                : ""}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             {result ? (
               <>
                 <Button variant="outline" size="sm" onClick={resetForm}>
@@ -327,14 +397,8 @@ export function SmartCloneModal() {
                 </Button>
                 <Button
                   size="sm"
-                  disabled={
-                    cloning ||
-                    !previewFresh ||
-                    !preview?.valid ||
-                    !finalUrl ||
-                    !parentDir.trim() ||
-                    !folderName.trim()
-                  }
+                  disabled={!canClone}
+                  title={cloneDisabledReason}
                   onClick={() => void handleClone()}
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -347,6 +411,26 @@ export function SmartCloneModal() {
       }
     >
       <div className="space-y-4">
+        {isReadOnly && (
+          <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {zh
+                ? "当前处于只读观察模式，应用内克隆已禁用；你仍可解析地址并复制下方 git clone 命令在终端运行。"
+                : "Read-Only mode is active; in-app clone is disabled, but you can still preview & copy the git clone command below."}
+            </span>
+          </div>
+        )}
+        {hasPendingDraft && (
+          <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {zh
+                ? "智能克隆使用已应用到磁盘的配置；你有未应用的草稿变更，如需使用新草稿账号请先点击顶部「待应用」写入。"
+                : "Smart Clone uses applied config on disk. Apply your pending draft changes first if you need newly staged profiles."}
+            </span>
+          </div>
+        )}
         {/* Raw URL input */}
         <div>
           <Label>{t.clone.rawUrl}</Label>
@@ -364,6 +448,12 @@ export function SmartCloneModal() {
               }
             }}
             placeholder={t.clone.rawUrlPh}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canClone) {
+                e.preventDefault();
+                void handleClone();
+              }
+            }}
             autoFocus
           />
           {rawUrl.trim().length > 4 && previewFresh && preview && !preview.valid && (
@@ -522,6 +612,12 @@ export function SmartCloneModal() {
                 disabled={cloning || Boolean(result)}
                 value={parentDir}
                 onChange={(e) => setParentDir(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canClone) {
+                    e.preventDefault();
+                    void handleClone();
+                  }
+                }}
                 placeholder="~/Projects"
               />
               <Button
@@ -553,6 +649,12 @@ export function SmartCloneModal() {
                 setFolderManual(true);
                 setFolderName(e.target.value);
               }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canClone) {
+                  e.preventDefault();
+                  void handleClone();
+                }
+              }}
               placeholder="my-repo"
             />
           </div>
@@ -573,7 +675,7 @@ export function SmartCloneModal() {
             </div>
             <pre
               ref={logRef}
-              className="max-h-36 overflow-y-auto rounded-lg border border-border bg-slate-950 p-2.5 font-mono text-[10.5px] leading-relaxed text-slate-200"
+              className="max-h-36 overflow-y-auto rounded-lg border border-border bg-terminal-bg p-2.5 font-mono text-[10.5px] leading-relaxed text-terminal-fg"
             >
               {logs.join("\n")}
             </pre>
@@ -653,7 +755,11 @@ export function SmartCloneModal() {
               <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-emerald-500/20">
                 {(
                   [
-                    { target: "file_manager", label: t.repos.openFinder, icon: FolderOpen },
+                    {
+                      target: "file_manager",
+                      label: health?.os === "macos" ? t.repos.openFinder : t.repos.openExplorer,
+                      icon: FolderOpen,
+                    },
                     { target: "terminal", label: t.repos.openTerminal, icon: Terminal },
                     { target: "vs_code", label: "VS Code", icon: Code2 },
                     { target: "idea", label: "IDEA", icon: Code2 },

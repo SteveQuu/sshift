@@ -29,6 +29,11 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-track: var(--track);
+  --color-link: var(--link);
+  --color-accent-brand: var(--accent-brand);
+  --color-terminal-bg: var(--terminal-bg);
+  --color-terminal-fg: var(--terminal-fg);
+  --color-terminal-muted: var(--terminal-muted);
 }
 
 :root {
@@ -42,6 +47,11 @@
   --popover-foreground: #111114;
   --primary: #18181b;
   --primary-foreground: #fafafa;
+  --link: #2563eb;
+  --accent-brand: #2563eb;
+  --terminal-bg: #141418;
+  --terminal-fg: #ededf0;
+  --terminal-muted: #9d9daa;
   --secondary: rgba(17, 17, 20, 0.055);
   --secondary-foreground: #1f1f24;
   --muted: rgba(17, 17, 20, 0.042);
@@ -75,6 +85,11 @@
   --popover-foreground: #f2f2f5;
   --primary: #58a6ff;
   --primary-foreground: #0b1018;
+  --link: #58a6ff;
+  --accent-brand: #58a6ff;
+  --terminal-bg: #101014;
+  --terminal-fg: #ededf0;
+  --terminal-muted: #9d9daa;
   --secondary: rgba(255, 255, 255, 0.075);
   --secondary-foreground: #e4e4e9;
   --muted: rgba(255, 255, 255, 0.048);
@@ -108,6 +123,11 @@
     --popover-foreground: #f2f2f5;
     --primary: #58a6ff;
     --primary-foreground: #0b1018;
+    --link: #58a6ff;
+    --accent-brand: #58a6ff;
+    --terminal-bg: #101014;
+    --terminal-fg: #ededf0;
+    --terminal-muted: #9d9daa;
     --secondary: rgba(255, 255, 255, 0.075);
     --secondary-foreground: #e4e4e9;
     --muted: rgba(255, 255, 255, 0.048);
@@ -333,5 +353,11 @@
   .flow-edge-active {
     stroke-dasharray: none;
     animation: none;
+  }
+  .animate-drawer-in,
+  .animate-modal-in,
+  .animate-fade-in,
+  .card-focus-highlight {
+    animation: none !important;
   }
 }

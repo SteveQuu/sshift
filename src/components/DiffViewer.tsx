@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Check, Copy, FileCode2, FileMinus2, FilePlus2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, FileCode2, FileMinus2, FilePlus2, WrapText } from "lucide-react";
 import { Badge, Button, SegmentedControl } from "@/components/ui";
 import { useI18n } from "@/stores/appStore";
 import { cn, copyToClipboard } from "@/lib/utils";
@@ -50,9 +50,19 @@ export function DiffViewer({
   files: FileDiff[];
   defaultMode?: "unified" | "split";
 }) {
-  const { t } = useI18n();
+  const { zh, t } = useI18n();
   const [mode, setMode] = useState<"unified" | "split">(defaultMode);
+  const [wrapSplit, setWrapSplit] = useState(true);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const changed = files.filter((f) => f.changeKind !== "unchanged");
 
@@ -66,7 +76,7 @@ export function DiffViewer({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-[12px] text-muted-foreground">
           {changed.length} {t.config.snapshotFiles} ·{" "}
           <span className="font-mono text-emerald-600 dark:text-emerald-400">
@@ -76,15 +86,36 @@ export function DiffViewer({
             -{changed.reduce((s, f) => s + f.deletions, 0)}
           </span>
         </div>
-        <SegmentedControl
-          size="sm"
-          value={mode}
-          onChange={setMode}
-          options={[
-            { value: "unified", label: t.config.unified },
-            { value: "split", label: t.config.split },
-          ]}
-        />
+        <div className="flex items-center gap-2">
+          {mode === "split" && (
+            <Button
+              variant={wrapSplit ? "secondary" : "outline"}
+              size="xs"
+              onClick={() => setWrapSplit((v) => !v)}
+              title={
+                wrapSplit
+                  ? zh
+                    ? "当前自动折行，点击切换为横向滚动"
+                    : "Line wrap enabled — click for horizontal scroll"
+                  : zh
+                    ? "当前横向滚动，点击开启自动折行"
+                    : "Horizontal scroll — click to wrap long lines"
+              }
+            >
+              <WrapText className="h-3 w-3" />
+              <span>{wrapSplit ? (zh ? "折行" : "Wrap") : zh ? "横向滚动" : "Scroll"}</span>
+            </Button>
+          )}
+          <SegmentedControl
+            size="sm"
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: "unified", label: t.config.unified },
+              { value: "split", label: t.config.split },
+            ]}
+          />
+        </div>
       </div>
 
       {changed.map((file) => {
@@ -109,9 +140,9 @@ export function DiffViewer({
         return (
           <div
             key={file.path}
-            className="overflow-hidden rounded-lg border border-border bg-card"
+            className="rounded-lg border border-border bg-card"
           >
-            <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/45 px-3 py-2">
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-2 rounded-t-[7px] border-b border-border bg-card/95 backdrop-blur-sm px-3 py-2">
               <div className="flex items-center gap-2 min-w-0">
                 {icon}
                 <span className="truncate font-mono text-[12px] font-medium text-foreground">
@@ -129,14 +160,18 @@ export function DiffViewer({
                 <Button
                   variant="ghost"
                   size="xs"
-                  aria-label="Copy diff"
-                  title="Copy diff"
+                  aria-label={zh ? "复制 Diff" : "Copy diff"}
+                  title={zh ? "复制 Diff" : "Copy diff"}
                   onClick={async () => {
                     const ok = await copyToClipboard(file.unified);
                     if (!ok) return;
                     const target = file.path;
                     setCopiedPath(target);
-                    window.setTimeout(() => {
+                    if (copyTimerRef.current !== null) {
+                      window.clearTimeout(copyTimerRef.current);
+                    }
+                    copyTimerRef.current = window.setTimeout(() => {
+                      copyTimerRef.current = null;
                       setCopiedPath((curr) => (curr === target ? null : curr));
                     }, 1500);
                   }}
@@ -151,7 +186,7 @@ export function DiffViewer({
             </div>
 
             {mode === "unified" ? (
-              <div className="overflow-x-auto font-mono text-[11.5px] leading-[1.6]">
+              <div className="table-scroll-x overflow-x-auto rounded-b-[7px] font-mono text-[11.5px] leading-[1.6]">
                 <table className="w-full border-collapse">
                   <tbody>
                     {file.lines.map((line, idx) => (
@@ -185,13 +220,18 @@ export function DiffViewer({
                 </table>
               </div>
             ) : (
-              <div className="overflow-x-auto font-mono text-[11.5px] leading-[1.6]">
-                <table className="w-full min-w-[680px] table-fixed border-collapse">
+              <div className="table-scroll-x overflow-x-auto rounded-b-[7px] font-mono text-[11.5px] leading-[1.6]">
+                <table
+                  className={cn(
+                    "w-full border-collapse",
+                    wrapSplit ? "min-w-[560px] table-fixed" : "min-w-[760px]",
+                  )}
+                >
                   <colgroup>
                     <col className="w-9" />
-                    <col />
+                    <col className={wrapSplit ? "w-[calc(50%-36px)]" : undefined} />
                     <col className="w-9" />
-                    <col />
+                    <col className={wrapSplit ? "w-[calc(50%-36px)]" : undefined} />
                   </colgroup>
                   <tbody>
                     {buildSplitRows(file.lines).map((row, idx) =>
@@ -205,14 +245,15 @@ export function DiffViewer({
                           </td>
                         </tr>
                       ) : (
-                        <tr key={idx} className="border-b border-border/20 last:border-b-0">
+                        <tr key={idx} className="border-b border-border/20 last:border-b-0 align-top">
                           <td className="select-none border-r border-border/40 px-1.5 text-right text-[10px] text-muted-foreground/60">
                             {row.left?.oldLine ?? ""}
                           </td>
                           <td
                             title={row.left?.content}
                             className={cn(
-                              "overflow-hidden text-ellipsis whitespace-pre border-r border-border px-2",
+                              "border-r border-border px-2",
+                              wrapSplit ? "whitespace-pre-wrap break-all" : "whitespace-pre",
                               row.left?.kind === "remove" &&
                                 "bg-red-500/12 text-red-950 dark:text-red-200",
                               !row.left && "bg-muted/30",
@@ -226,7 +267,8 @@ export function DiffViewer({
                           <td
                             title={row.right?.content}
                             className={cn(
-                              "overflow-hidden text-ellipsis whitespace-pre px-2",
+                              "px-2",
+                              wrapSplit ? "whitespace-pre-wrap break-all" : "whitespace-pre",
                               row.right?.kind === "add" &&
                                 "bg-emerald-500/12 text-emerald-950 dark:text-emerald-200",
                               !row.right && "bg-muted/30",

@@ -40,6 +40,15 @@ export function AliasChipList({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const uniqueAliases = useMemo(() => {
     const excluded = excludeHost?.trim().toLowerCase() ?? "";
@@ -115,7 +124,11 @@ export function AliasChipList({
     }
     setCopiedAlias(alias);
     addToast("success", `${t.common.copied}: ${alias}`);
-    window.setTimeout(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedAlias((curr) => (curr === alias ? null : curr));
     }, 1400);
   };

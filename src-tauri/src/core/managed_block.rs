@@ -164,10 +164,11 @@ pub fn strip_line_ranges(content: &str, ranges: &[LineRange]) -> String {
             continue;
         }
         // Avoid piling up multiple consecutive blank lines right where a block was stripped
-        if just_removed && line.trim().is_empty() {
-            if kept.last().map_or(true, |prev| prev.trim().is_empty()) {
-                continue;
-            }
+        if just_removed
+            && line.trim().is_empty()
+            && kept.last().map_or(true, |prev| prev.trim().is_empty())
+        {
+            continue;
         }
         just_removed = false;
         kept.push(*line);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import { AliasChipList } from "@/components/OverflowList";
 import { PlatformBadge } from "@/components/PlatformIcon";
-import { Badge, Button, Card, Input, Select, Switch } from "@/components/ui";
+import { Badge, Button, Card, Input, Modal, Select, Switch } from "@/components/ui";
 import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
@@ -32,6 +32,7 @@ import {
   copyToClipboard,
   formatRelativeTime,
   isEndpointSynced,
+  matchSshKeyMeta,
   parseBackendError,
   pickDirectory,
   uid,
@@ -94,9 +95,16 @@ function isSshCommandOnlyEndpoint(profile: Profile, ep: SshEndpoint): boolean {
   return profile.routeStrategy === "ssh_command" && !ep.isDefaultHost && !hasAlias;
 }
 
-function buildSshConfigPreview(profile: Profile, ep: SshEndpoint, os?: string): string {
+function buildSshConfigPreview(
+  profile: Profile,
+  ep: SshEndpoint,
+  os?: string,
+  zh = false,
+): string {
   if (!profile.enabled) {
-    return "# Profile is disabled (not written to ~/.ssh/config)";
+    return zh
+      ? "# 该账号已停用（不会写入 ~/.ssh/config）"
+      : "# Profile is disabled (not written to ~/.ssh/config)";
   }
   const hn = ep.hostname.trim();
   const hostTokens: string[] = [];
@@ -117,18 +125,24 @@ function buildSshConfigPreview(profile: Profile, ep: SshEndpoint, os?: string): 
   if (profile.routeStrategy === "ssh_command" && !ep.isDefaultHost && cleanAliases.length === 0) {
     const cmd = buildSshCommandPreview(ep.keyPath, ep.port);
     if (!cmd) {
-      return `# Routed via ~/.gitconfig.d/${profile.id} core.sshCommand (not written to ~/.ssh/config)\n# Select an SSH private key to emit core.sshCommand`;
+      return zh
+        ? `# 通过 ~/.gitconfig.d/${profile.id} 的 core.sshCommand 路由（不会写入 ~/.ssh/config）\n# 请先选择 SSH 私钥以生成 core.sshCommand`
+        : `# Routed via ~/.gitconfig.d/${profile.id} core.sshCommand (not written to ~/.ssh/config)\n# Select an SSH private key to emit core.sshCommand`;
     }
     const escaped = cmd.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     return [
-      `# Routed via ~/.gitconfig.d/${profile.id} (not written to ~/.ssh/config)`,
+      zh
+        ? `# 通过 ~/.gitconfig.d/${profile.id} 路由（不会写入 ~/.ssh/config）`
+        : `# Routed via ~/.gitconfig.d/${profile.id} (not written to ~/.ssh/config)`,
       "[core]",
       `    sshCommand = "${escaped}"`,
     ].join("\n");
   }
   if (hostTokens.length === 0) {
     if (!hn) {
-      return "# HostName is required to generate an ~/.ssh/config Host block";
+      return zh
+        ? "# 填写服务器地址后将在此生成 ~/.ssh/config Host 配置"
+        : "# HostName is required to generate an ~/.ssh/config Host block";
     }
     hostTokens.push(hn);
   }
@@ -249,11 +263,12 @@ export function ProfileWorkbench({
   const issues = useAppStore((s) => s.issues);
   const lastTests = useAppStore((s) => s.lastTests);
   const testingEndpoints = useAppStore((s) => s.testingEndpoints);
+  const testingAll = useAppStore((s) => s.testingAll);
   const scanResult = useAppStore((s) => s.scanResult);
   const applying = useAppStore((s) => s.applying);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
-  const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
+  const terminalHeight = useAppStore((s) => s.terminalHeight);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
   const inspectEndpointTest = useAppStore((s) => s.inspectEndpointTest);
@@ -265,6 +280,12 @@ export function ProfileWorkbench({
 
   const [detailTab, setDetailTab] = useState<DetailTab>("identity");
   const [fixingKeyId, setFixingKeyId] = useState<string | null>(null);
+  const [pendingRemoveRule, setPendingRemoveRule] = useState<
+    | { kind: "dir"; profile: Profile; scopeId: string; dir: string }
+    | { kind: "custom"; profile: Profile; ruleId: string; pattern: string }
+    | null
+  >(null);
+  const tabButtonRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
 
   const selectedProfile = useMemo(() => {
     if (filteredProfiles.length === 0) return null;
@@ -278,11 +299,10 @@ export function ProfileWorkbench({
   }, [selectedProfile, selectedId, onSelect]);
 
   const resolveKeyMeta = (ep: SshEndpoint): SshKeyMeta | undefined =>
-    keys.find(
-      (k) =>
-        (ep.keyId && k.id === ep.keyId) ||
-        (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
-    );
+    matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+      os: health?.os,
+      homeDir: health?.homeDir,
+    });
 
   const handleQuickAddDirectory = async (profile: Profile) => {
     if (mutateDisabled) return;
@@ -422,7 +442,7 @@ export function ProfileWorkbench({
       failedEndpointTest ?? endpointTests.find((x) => Boolean(x.res)) ?? null;
     const debugEndpointTarget =
       failedEndpointTest ?? (primaryEp ? { ep: primaryEp, target: primaryTarget } : null);
-    const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+    const anyTesting = testingAll || p.endpoints.some((e) => testingEndpoints[e.id]);
     const allEndpointsSynced =
       p.endpoints.length > 0 &&
       p.endpoints.every((e) => isEndpointSynced(committed.profiles, p, e));
@@ -446,7 +466,7 @@ export function ProfileWorkbench({
     for (const ep of p.endpoints) {
       if (!ep.keyId.trim() && !ep.keyPath.trim()) continue;
       const meta = resolveKeyMeta(ep);
-      const idKey = meta?.id || ep.keyId.trim() || ep.keyPath.trim();
+      const idKey = meta?.id || ep.keyPath.trim() || ep.keyId.trim();
       const existing = profileKeys.find((item) => item.id === idKey);
       if (existing) {
         existing.endpoints.push(ep);
@@ -767,17 +787,42 @@ export function ProfileWorkbench({
         </Card>
 
         {/* Clean Underline Tab Navigation */}
-        <div className="flex items-center gap-1 border-b border-border px-1 overflow-x-auto">
-          {tabs.map((tab) => {
+        <div
+          role="tablist"
+          aria-label={zh ? "账号详情视图" : "Profile detail sections"}
+          className="flex items-center gap-1 border-b border-border px-1 overflow-x-auto"
+        >
+          {tabs.map((tab, idx) => {
             const Icon = tab.icon;
             const active = detailTab === tab.id;
             return (
               <button
                 key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[tab.id] = el;
+                }}
+                id={`profile-tab-${tab.id}`}
+                role="tab"
                 type="button"
+                aria-selected={active}
+                aria-controls={`profile-tabpanel-${tab.id}`}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setDetailTab(tab.id)}
+                onKeyDown={(e) => {
+                  let nextIdx: number | null = null;
+                  if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+                  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+                  else if (e.key === "Home") nextIdx = 0;
+                  else if (e.key === "End") nextIdx = tabs.length - 1;
+                  if (nextIdx !== null) {
+                    e.preventDefault();
+                    const nextTab = tabs[nextIdx].id;
+                    setDetailTab(nextTab);
+                    tabButtonRefs.current[nextTab]?.focus();
+                  }
+                }}
                 className={cn(
-                  "relative inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-[12.5px] font-medium transition-colors cursor-pointer",
+                  "relative inline-flex shrink-0 items-center gap-1.5 rounded-t-[6px] px-3 py-2 text-[12.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   active
                     ? "text-foreground"
                     : "text-muted-foreground hover:text-foreground",
@@ -808,7 +853,12 @@ export function ProfileWorkbench({
 
         {/* Tab Panel Content */}
         {detailTab === "identity" && (
-          <div className="space-y-4">
+          <div
+            id="profile-tabpanel-identity"
+            role="tabpanel"
+            aria-labelledby="profile-tab-identity"
+            className="space-y-4"
+          >
             {/* Git Identity Parameters — clean single-surface hairline grid (no box-in-box) */}
             <Card className="overflow-hidden">
               <div className="flex items-center justify-between gap-2 border-b border-border/75 bg-muted/25 px-4 py-2.5">
@@ -1015,7 +1065,12 @@ export function ProfileWorkbench({
         )}
 
         {detailTab === "hosts" && (
-          <div className="space-y-3">
+          <div
+            id="profile-tabpanel-hosts"
+            role="tabpanel"
+            aria-labelledby="profile-tab-hosts"
+            className="space-y-3"
+          >
             {p.endpoints.length === 0 ? (
               <Card className="px-5 py-10 text-center space-y-2">
                 <p className="text-[12.5px] text-muted-foreground">
@@ -1035,7 +1090,7 @@ export function ProfileWorkbench({
               p.endpoints.map((ep) => {
                 const epSynced = isEndpointSynced(committed.profiles, p, ep);
                 const epTest = lastTests[ep.id];
-                const epBusy = Boolean(testingEndpoints[ep.id]);
+                const epBusy = testingAll || Boolean(testingEndpoints[ep.id]);
                 const epTarget = ep.isDefaultHost ? ep.hostname : ep.aliases[0] || ep.hostname;
                 const cleanAliases = ep.aliases
                   .map((a) => a.trim())
@@ -1179,7 +1234,7 @@ export function ProfileWorkbench({
                         </span>
                       </div>
                       <pre className="overflow-x-auto rounded-[7px] border border-border/70 bg-card px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90 select-all">
-                        {buildSshConfigPreview(p, ep, health?.os)}
+                        {buildSshConfigPreview(p, ep, health?.os, zh)}
                       </pre>
                     </div>
                   </Card>
@@ -1190,7 +1245,12 @@ export function ProfileWorkbench({
         )}
 
         {detailTab === "matching" && (
-          <Card className="p-4 space-y-4">
+          <Card
+            id="profile-tabpanel-matching"
+            role="tabpanel"
+            aria-labelledby="profile-tab-matching"
+            className="p-4 space-y-4"
+          >
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-[13.5px] font-semibold text-foreground">
@@ -1263,10 +1323,17 @@ export function ProfileWorkbench({
                         <Button
                           variant="ghost"
                           size="icon-sm"
-                          className="text-muted-foreground/60 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-red-500 transition-opacity"
+                          className="text-muted-foreground/70 opacity-45 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-red-500 transition-opacity"
                           title={zh ? "移除此目录规则" : "Remove directory rule"}
                           aria-label={zh ? "移除此目录规则" : "Remove directory rule"}
-                          onClick={() => void handleRemoveDirectory(p, item.scopeId, item.value)}
+                          onClick={() =>
+                            setPendingRemoveRule({
+                              kind: "dir",
+                              profile: p,
+                              scopeId: item.scopeId,
+                              dir: item.value,
+                            })
+                          }
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -1309,11 +1376,16 @@ export function ProfileWorkbench({
                         <Button
                           variant="ghost"
                           size="icon-sm"
-                          className="text-muted-foreground/60 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-red-500 transition-opacity"
+                          className="text-muted-foreground/70 opacity-45 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-red-500 transition-opacity"
                           title={zh ? "移除此自定义目录规则" : "Remove custom directory rule"}
                           aria-label={zh ? "移除此自定义目录规则" : "Remove custom directory rule"}
                           onClick={() =>
-                            void handleRemoveCustomGitdirRule(p, rule.id, rule.pattern)
+                            setPendingRemoveRule({
+                              kind: "custom",
+                              profile: p,
+                              ruleId: rule.id,
+                              pattern: rule.pattern,
+                            })
                           }
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1390,7 +1462,12 @@ export function ProfileWorkbench({
         )}
 
         {detailTab === "diagnostics" && (
-          <Card className="p-4 space-y-4">
+          <Card
+            id="profile-tabpanel-diagnostics"
+            role="tabpanel"
+            aria-labelledby="profile-tab-diagnostics"
+            className="p-4 space-y-4"
+          >
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-[13.5px] font-semibold text-foreground">
@@ -1466,7 +1543,7 @@ export function ProfileWorkbench({
             </div>
 
             {/* 2x2 Diagnostic Cards */}
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3 xl:grid-cols-2">
               {/* 1. Private Key Permissions */}
               <div className="flex items-start justify-between gap-3 rounded-[10px] border border-border/85 bg-muted/20 p-3.5">
                 <div className="flex items-start gap-2.5 min-w-0">
@@ -1742,20 +1819,19 @@ export function ProfileWorkbench({
     );
   };
 
+  const railMaxHeight = !terminalOpen
+    ? "calc(100vh - 124px)"
+    : terminalCollapsed
+      ? "calc(100vh - 162px)"
+      : `max(220px, calc(100vh - ${terminalHeight + 174}px))`;
+
   return (
+    <>
     <div className="flex items-start gap-5">
       {/* Left Selectable Profile Rail */}
       <aside
-        className={cn(
-          "sticky top-0 flex w-[258px] xl:w-[276px] shrink-0 flex-col space-y-2.5",
-          !terminalOpen
-            ? "max-h-[calc(100vh-195px)]"
-            : terminalCollapsed
-              ? "max-h-[calc(100vh-232px)]"
-              : terminalExpandedHeight
-                ? "max-h-[max(160px,calc(100vh-265px-min(320px,40vh)))]"
-                : "max-h-[calc(100vh-385px)]",
-        )}
+        style={{ maxHeight: railMaxHeight }}
+        className="sticky top-0 flex w-[228px] lg:w-[252px] xl:w-[276px] shrink-0 min-h-0 flex-col space-y-2.5"
       >
         <div className="flex items-center justify-between px-0.5">
           <span className="text-[12px] font-semibold text-foreground/85">
@@ -1859,7 +1935,7 @@ export function ProfileWorkbench({
                 .filter((r): r is NonNullable<typeof r> => Boolean(r));
               const anyFailedTest = epTestResults.find((r) => !r.success);
               const primaryTest = anyFailedTest ?? epTestResults[0];
-              const anyTesting = p.endpoints.some((e) => testingEndpoints[e.id]);
+              const anyTesting = testingAll || p.endpoints.some((e) => testingEndpoints[e.id]);
 
               return (
                 <button
@@ -1868,7 +1944,7 @@ export function ProfileWorkbench({
                   data-profile-id={p.id}
                   onClick={() => onSelect(p.id)}
                   className={cn(
-                    "w-full rounded-[10px] border p-3 text-left transition-all cursor-pointer",
+                    "w-full rounded-[10px] border p-3 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     selected
                       ? "border-foreground/35 bg-card shadow-xs ring-1 ring-foreground/[0.06]"
                       : "border-border/75 bg-card/55 hover:border-border hover:bg-card",
@@ -1949,5 +2025,64 @@ export function ProfileWorkbench({
         </Card>
       )}
     </div>
+
+    <Modal
+      open={Boolean(pendingRemoveRule)}
+      onClose={() => setPendingRemoveRule(null)}
+      title={zh ? "移除目录匹配规则？" : "Remove directory rule?"}
+      widthClass="max-w-sm"
+      footer={
+        <>
+          <span />
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPendingRemoveRule(null)}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={applying}
+              onClick={() => {
+                const target = pendingRemoveRule;
+                setPendingRemoveRule(null);
+                if (!target) return;
+                if (target.kind === "dir") {
+                  void handleRemoveDirectory(target.profile, target.scopeId, target.dir);
+                } else {
+                  void handleRemoveCustomGitdirRule(
+                    target.profile,
+                    target.ruleId,
+                    target.pattern,
+                  );
+                }
+              }}
+            >
+              {zh ? "确认移除" : "Remove"}
+            </Button>
+          </div>
+        </>
+      }
+    >
+      {pendingRemoveRule && (
+        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+          {zh ? "确认从账号「" : "Remove directory rule "}
+          <span className="font-medium text-foreground">
+            {pendingRemoveRule.profile.name}
+          </span>
+          {zh ? "」移除目录规则 " : ": "}
+          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11.5px] text-foreground break-all">
+            {pendingRemoveRule.kind === "dir"
+              ? pendingRemoveRule.dir
+              : pendingRemoveRule.pattern}
+          </code>
+          {zh ? " 吗？" : "?"}
+        </p>
+      )}
+    </Modal>
+    </>
   );
 }

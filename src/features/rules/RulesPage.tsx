@@ -30,7 +30,7 @@ import {
   Switch,
 } from "@/components/ui";
 import { api } from "@/lib/ipc";
-import { cn, parseBackendError, pickDirectory, uid } from "@/lib/utils";
+import { cn, normalizeGitdirPath, parseBackendError, pickDirectory, uid } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
 import type { GitIncludeRule, RouteTestResult, RuleKind } from "@/types/models";
 import { buildDualGithubDemo, evaluateDemoRoute } from "./demoTopology";
@@ -88,6 +88,7 @@ export function RulesPage() {
   const externalRules = useAppStore((s) => s.externalRules);
   const keys = useAppStore((s) => s.keys);
   const issues = useAppStore((s) => s.issues);
+  const applying = useAppStore((s) => s.applying);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const addToast = useAppStore((s) => s.addToast);
   const navigateToProfile = useAppStore((s) => s.navigateToProfile);
@@ -124,6 +125,9 @@ export function RulesPage() {
   const [customProfileId, setCustomProfileId] = useState("");
   const [customPattern, setCustomPattern] = useState("");
   const [addingCustom, setAddingCustom] = useState(false);
+  const [pendingDeleteCustomRule, setPendingDeleteCustomRule] = useState<GitIncludeRule | null>(
+    null,
+  );
 
   // Pointer-based live-reordering drag state (bypasses Tauri v2's native file drop interception)
   const [dragMeta, setDragMeta] = useState<{
@@ -274,7 +278,7 @@ export function RulesPage() {
     targetKey: string,
     position: "before" | "after" = "before",
   ) => {
-    if (isReadOnly) return;
+    if (isReadOnly || applying) return;
     const next = buildReorderedKeys(displayRules, sourceKey, targetKey, position);
     if (!next) return;
     const seq = ++orderSeqRef.current;
@@ -313,7 +317,16 @@ export function RulesPage() {
     e: React.PointerEvent<HTMLDivElement>,
     rule: GitIncludeRule,
   ) => {
-    if (!e.isPrimary || e.button !== 0 || !rule.sortKey || isBusyDraggingRef.current) return;
+    if (
+      !e.isPrimary ||
+      e.button !== 0 ||
+      !rule.sortKey ||
+      isBusyDraggingRef.current ||
+      applying ||
+      isReadOnly
+    ) {
+      return;
+    }
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button, input, select, textarea, a, [role="switch"]')) return;
 
@@ -653,6 +666,7 @@ export function RulesPage() {
     index: number,
     delta: -1 | 1,
   ) => {
+    if (applying || isReadOnly) return;
     const targetIdx = index + delta;
     if (targetIdx < 0 || targetIdx >= group.length) return;
     await reorderRule(
@@ -663,6 +677,7 @@ export function RulesPage() {
   };
 
   const resetOrder = async () => {
+    if (applying || isReadOnly) return;
     await applyNewOrder(
       [],
       zh ? "恢复默认粒度排序（从粗到细）" : "Reset rules to default specificity order",
@@ -689,6 +704,7 @@ export function RulesPage() {
   };
 
   const toggleRule = async (rule: GitIncludeRule, nextEnabled: boolean) => {
+    if (applying || isReadOnly) return;
     const blocked = getParentDisabledReason(rule);
     if (blocked) {
       addToast("info", blocked);
@@ -716,6 +732,7 @@ export function RulesPage() {
   };
 
   const removeCustomRule = async (ruleId: string) => {
+    if (applying || isReadOnly) return;
     const next = structuredClone(draft);
     next.customRules = next.customRules.filter((c) => c.id !== ruleId);
     await commitOrStage({
@@ -733,13 +750,18 @@ export function RulesPage() {
 
   const addCustomRule = async () => {
     const pid = customProfileId || draft.profiles[0]?.id;
-    const pattern = customPattern.trim();
-    if (!pid || !pattern || addingCustom) return;
+    const rawPattern = customPattern.trim();
+    if (!pid || !rawPattern || addingCustom || applying) return;
+    const pattern = customKind === "gitdir" ? normalizeGitdirPath(rawPattern) : rawPattern;
+    if (!pattern) return;
+    const normForDup = (kind: RuleKind, p: string) =>
+      kind === "gitdir" ? normalizeGitdirPath(p).toLowerCase() : p.trim().toLowerCase();
+    const targetDupKey = normForDup(customKind, pattern);
     const duplicate = draft.customRules.some(
       (c) =>
         c.profileId === pid &&
         c.kind === customKind &&
-        c.pattern.trim().toLowerCase() === pattern.toLowerCase(),
+        normForDup(c.kind, c.pattern) === targetDupKey,
     );
     if (duplicate) {
       addToast(
@@ -772,12 +794,21 @@ export function RulesPage() {
     }
   };
 
+  const mutateLocked = isReadOnly || applying;
+  const mutateLockedTip = isReadOnly
+    ? readOnlyTip
+    : applying
+      ? zh
+        ? "正在应用配置，请稍候"
+        : "Applying changes, please wait"
+      : undefined;
+
   const renderRuleRow = (rule: GitIncludeRule, group?: GitIncludeRule[], groupIdx?: number) => {
     const hitState =
       matchedConds.get(rule.sortKey) ?? matchedConds.get(rule.condition);
     const isHit = hitState !== undefined;
     const isWinner = hitState === true;
-    const canDrag = !rule.external && !isReadOnly && (group?.length ?? 0) > 1;
+    const canDrag = !rule.external && !mutateLocked && (group?.length ?? 0) > 1;
     const isGroupDragging = !rule.external && dragMeta?.kind === rule.kind;
     const isDraggedRow = isGroupDragging && dragMeta.key === rule.sortKey;
     const isLifted = isDraggedRow && !dragMeta.settling;
@@ -853,6 +884,30 @@ export function RulesPage() {
                     ? t.rules.autoTag
                     : t.rules.customTag}
               </Badge>
+              {rule.external && rule.afterManagedBlock === true && (
+                <Badge
+                  variant="warning"
+                  title={
+                    zh
+                      ? "该外部规则位于 ~/.gitconfig 托管块之后；按 Git 后者生效原则，可能覆盖 SSHift 托管规则"
+                      : "Appears after SSHift's managed block in ~/.gitconfig and can override managed rules (last-match-wins)"
+                  }
+                >
+                  {zh ? "托管块后（可覆盖）" : "After managed (overrides)"}
+                </Badge>
+              )}
+              {rule.external && rule.afterManagedBlock === false && (
+                <Badge
+                  variant="outline"
+                  title={
+                    zh
+                      ? "该外部规则位于 ~/.gitconfig 托管块之前，SSHift 托管规则优先级更高"
+                      : "Appears before SSHift's managed block in ~/.gitconfig"
+                  }
+                >
+                  {zh ? "托管块前" : "Before managed"}
+                </Badge>
+              )}
               {isWinner && <Badge variant="success">{t.rules.winner}</Badge>}
               {isHit && !isWinner && <Badge variant="warning">{t.rules.overridden}</Badge>}
             </div>
@@ -873,9 +928,9 @@ export function RulesPage() {
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  disabled={isReadOnly || groupIdx === 0}
+                  disabled={mutateLocked || groupIdx === 0}
                   aria-label={zh ? "上移优先级" : "Move up"}
-                  title={isReadOnly ? readOnlyTip : zh ? "上移" : "Move up"}
+                  title={mutateLockedTip ?? (zh ? "上移" : "Move up")}
                   onClick={() => void moveWithinGroup(group, groupIdx, -1)}
                   className="h-6 w-6 text-muted-foreground enabled:hover:text-foreground"
                 >
@@ -884,9 +939,9 @@ export function RulesPage() {
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  disabled={isReadOnly || groupIdx === group.length - 1}
+                  disabled={mutateLocked || groupIdx === group.length - 1}
                   aria-label={zh ? "下移优先级" : "Move down"}
-                  title={isReadOnly ? readOnlyTip : zh ? "下移" : "Move down"}
+                  title={mutateLockedTip ?? (zh ? "下移" : "Move down")}
                   onClick={() => void moveWithinGroup(group, groupIdx, 1)}
                   className="h-6 w-6 text-muted-foreground enabled:hover:text-foreground"
                 >
@@ -897,8 +952,8 @@ export function RulesPage() {
             <Switch
               className="ml-1"
               checked={rule.enabled}
-              disabled={isReadOnly || Boolean(parentDisabledTip)}
-              title={isReadOnly ? readOnlyTip : parentDisabledTip ?? undefined}
+              disabled={mutateLocked || Boolean(parentDisabledTip)}
+              title={mutateLockedTip ?? parentDisabledTip ?? undefined}
               aria-label={rule.pattern}
               onCheckedChange={(v) => void toggleRule(rule, v)}
             />
@@ -906,11 +961,11 @@ export function RulesPage() {
               <Button
                 variant="ghost"
                 size="icon-sm"
-                disabled={isReadOnly}
+                disabled={mutateLocked}
                 aria-label={t.common.delete}
-                title={isReadOnly ? readOnlyTip : t.common.delete}
+                title={mutateLockedTip ?? t.common.delete}
                 className="text-muted-foreground enabled:hover:text-red-500"
-                onClick={() => void removeCustomRule(rule.id)}
+                onClick={() => setPendingDeleteCustomRule(rule)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -931,15 +986,14 @@ export function RulesPage() {
         </div>
         <Button
           className="shrink-0"
-          disabled={isReadOnly || draft.profiles.length === 0}
+          disabled={mutateLocked || draft.profiles.length === 0}
           title={
-            isReadOnly
-              ? readOnlyTip
-              : draft.profiles.length === 0
-                ? zh
-                  ? "请先新建至少一个账号档案"
-                  : "Create a profile first"
-                : undefined
+            mutateLockedTip ??
+            (draft.profiles.length === 0
+              ? zh
+                ? "请先新建至少一个账号档案"
+                : "Create a profile first"
+              : undefined)
           }
           onClick={() => {
             setCustomProfileId(draft.profiles[0]?.id ?? "");
@@ -970,8 +1024,8 @@ export function RulesPage() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={isReadOnly}
-                title={isReadOnly ? readOnlyTip : undefined}
+                disabled={mutateLocked}
+                title={mutateLockedTip}
                 onClick={() => void resetOrder()}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -986,7 +1040,7 @@ export function RulesPage() {
             onClick={() => handleToggleDemo(!demoMode)}
             className={cn(
               demoMode &&
-                "border-primary/45 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
+                "border-accent-brand/45 bg-accent-brand/10 text-accent-brand hover:bg-accent-brand/15 hover:text-accent-brand",
             )}
           >
             <Sparkles className="h-3.5 w-3.5" />
@@ -1259,13 +1313,30 @@ export function RulesPage() {
           {externalRules.length > 0 && (
             <Card className="overflow-hidden">
               <div className="flex items-center justify-between border-b border-border bg-muted/35 px-4 py-2.5">
-                <h3 className="text-[12.5px] font-semibold text-muted-foreground">
-                  {t.rules.externalGroup}
-                </h3>
+                <div className="flex items-center gap-2 min-w-0">
+                  <h3 className="text-[12.5px] font-semibold text-muted-foreground">
+                    {t.rules.externalGroup}
+                  </h3>
+                  {externalRules.some((r) => r.afterManagedBlock) && (
+                    <Badge variant="warning" className="text-[10px]">
+                      {zh ? "含托管块后规则" : "Has post-block overrides"}
+                    </Badge>
+                  )}
+                </div>
                 <span className="font-mono text-[11px] text-muted-foreground">
                   {externalRules.length}
                 </span>
               </div>
+              {externalRules.some((r) => r.afterManagedBlock) && (
+                <div className="flex items-center gap-2 border-b border-border/70 bg-amber-500/8 px-4 py-2 text-[11.5px] text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {zh
+                      ? "部分外部规则位于 ~/.gitconfig 托管块之后；按 Git 后者生效原则，它们可能覆盖 SSHift 托管的账号匹配。"
+                      : "Some unmanaged rules sit after SSHift's managed block in ~/.gitconfig and may override managed rules (last-match-wins)."}
+                  </span>
+                </div>
+              )}
               <div className="divide-y divide-border/70">
                 {externalRules.map((r) => renderRuleRow(r))}
               </div>
@@ -1478,6 +1549,52 @@ export function RulesPage() {
             </div>
           );
         })()}
+      </Modal>
+
+      {/* Confirm Delete Custom Rule Modal */}
+      <Modal
+        open={Boolean(pendingDeleteCustomRule)}
+        onClose={() => setPendingDeleteCustomRule(null)}
+        title={zh ? "删除自定义路由规则？" : "Delete custom routing rule?"}
+        widthClass="max-w-sm"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setPendingDeleteCustomRule(null)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={mutateLocked}
+                onClick={() => {
+                  const target = pendingDeleteCustomRule;
+                  setPendingDeleteCustomRule(null);
+                  if (target) void removeCustomRule(target.id);
+                }}
+              >
+                {t.common.delete}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        {pendingDeleteCustomRule && (
+          <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+            {zh ? "确认删除自定义规则 " : "Delete custom rule "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11.5px] text-foreground break-all">
+              {pendingDeleteCustomRule.pattern}
+            </code>
+            {zh
+              ? `（关联账号「${pendingDeleteCustomRule.profileName}」）吗？`
+              : ` (for "${pendingDeleteCustomRule.profileName}")?`}
+          </p>
+        )}
       </Modal>
     </div>
   );

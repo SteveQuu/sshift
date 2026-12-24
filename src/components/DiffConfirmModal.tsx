@@ -1,23 +1,33 @@
-import { AlertCircle, AlertTriangle, Info, RefreshCw, ShieldCheck } from "lucide-react";
+import { AlertCircle, AlertTriangle, Info, RefreshCw, ShieldCheck, Undo2 } from "lucide-react";
 import { DiffViewer } from "@/components/DiffViewer";
 import { Badge, Button, Modal } from "@/components/ui";
-import { useAppStore, useI18n } from "@/stores/appStore";
+import { countDraftChanges, useAppStore, useI18n } from "@/stores/appStore";
 
 export function DiffConfirmModal() {
   const { zh, t } = useI18n();
   const pending = useAppStore((s) => s.pendingDiff);
-  const committedProtectionMode = useAppStore((s) => s.committedConfig.protectionMode);
+  const committedConfig = useAppStore((s) => s.committedConfig);
+  const draftConfig = useAppStore((s) => s.draftConfig);
   const applying = useAppStore((s) => s.applying);
   const loading = useAppStore((s) => s.loading);
   const close = useAppStore((s) => s.closeDiffPreview);
   const confirm = useAppStore((s) => s.confirmPendingApply);
+  const discardDraft = useAppStore((s) => s.discardDraft);
+  const addToast = useAppStore((s) => s.addToast);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const openDiffPreview = useAppStore((s) => s.openDiffPreview);
 
   if (!pending) return null;
 
   const { preview, forced, reason, externalConflictPath } = pending;
+  const committedProtectionMode = committedConfig.protectionMode;
   const readOnlyLocked =
     committedProtectionMode === "read_only" && pending.draftConfig.protectionMode === "read_only";
+  const stagedDraftCount = countDraftChanges(committedConfig, draftConfig);
+  const hasDraftToPreserve =
+    stagedDraftCount > 0 ||
+    countDraftChanges(committedConfig, pending.draftConfig) > 0;
+  const canDiscardDraft = !forced && !externalConflictPath && stagedDraftCount > 0;
 
   return (
     <Modal
@@ -35,22 +45,74 @@ export function DiffConfirmModal() {
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
             <span className="min-w-0 break-words">{t.diffModal.autoBackupNote}</span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canDiscardDraft && (
+              <Button
+                variant="outline"
+                disabled={applying || loading}
+                className="text-destructive border-destructive/30 enabled:hover:bg-destructive/10 enabled:hover:border-destructive/50"
+                onClick={async () => {
+                  close();
+                  await discardDraft();
+                  addToast(
+                    "info",
+                    zh ? "已放弃暂存的草稿变更" : "Discarded staged draft changes",
+                  );
+                }}
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                {t.common.discard}
+              </Button>
+            )}
             <Button variant="outline" disabled={applying || loading} onClick={close}>
               {t.common.cancel}
             </Button>
             {externalConflictPath ? (
-              <Button
-                variant="default"
-                disabled={loading}
-                onClick={async () => {
-                  close();
-                  await loadBootstrap();
-                }}
-              >
-                <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
-                {t.diffModal.reloadLatest}
-              </Button>
+              hasDraftToPreserve ? (
+                <>
+                  <Button
+                    variant="outline"
+                    disabled={loading || applying}
+                    onClick={async () => {
+                      close();
+                      await loadBootstrap();
+                    }}
+                  >
+                    {zh ? "放弃草稿并重载" : "Discard & Reload"}
+                  </Button>
+                  <Button
+                    variant="default"
+                    disabled={loading || applying}
+                    onClick={async () => {
+                      const snapshot = {
+                        config: structuredClone(pending.draftConfig),
+                        reason: pending.reason,
+                        forced: pending.forced,
+                        strip: pending.strip ?? null,
+                        completeOnboarding: pending.completeOnboarding,
+                        onApplied: pending.onApplied,
+                      };
+                      await loadBootstrap({ preserveDraft: true });
+                      await openDiffPreview(snapshot);
+                    }}
+                  >
+                    <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+                    {zh ? "保留草稿并刷新 Diff" : "Keep Draft & Refresh Diff"}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="default"
+                  disabled={loading}
+                  onClick={async () => {
+                    close();
+                    await loadBootstrap();
+                  }}
+                >
+                  <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+                  {t.diffModal.reloadLatest}
+                </Button>
+              )
             ) : (
               <Button
                 variant="default"

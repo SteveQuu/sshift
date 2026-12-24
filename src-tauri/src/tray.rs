@@ -25,10 +25,19 @@ fn parse_first_apple_language(raw: &str) -> Option<String> {
     None
 }
 
+fn is_generic_posix_locale(val: &str) -> bool {
+    let norm = val.trim().to_ascii_lowercase();
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "c" | "posix" | "utf-8" | "utf8" | "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8"
+        )
+}
+
 pub fn detect_system_locale() -> String {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
-            if !val.trim().is_empty() {
+            if !is_generic_posix_locale(&val) {
                 return val;
             }
         }
@@ -301,5 +310,15 @@ mod tests {
             parse_first_apple_language(zh_first).as_deref(),
             Some("zh-Hans-CN")
         );
+    }
+
+    #[test]
+    fn ignores_generic_posix_locale_placeholders() {
+        for generic in ["", " ", "C", "POSIX", "UTF-8", "C.UTF-8", "c.utf8"] {
+            assert!(is_generic_posix_locale(generic), "expected generic: {generic:?}");
+        }
+        for real in ["zh_CN.UTF-8", "en_US.UTF-8", "zh-Hans-CN", "ja_JP.UTF-8"] {
+            assert!(!is_generic_posix_locale(real), "expected real locale: {real:?}");
+        }
     }
 }

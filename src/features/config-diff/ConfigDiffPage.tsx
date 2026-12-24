@@ -84,6 +84,7 @@ function fileBasename(displayPath: string): string {
 
 export function ConfigDiffPage() {
   const { zh, t } = useI18n();
+  const health = useAppStore((s) => s.health);
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
@@ -92,15 +93,19 @@ export function ConfigDiffPage() {
   const addToast = useAppStore((s) => s.addToast);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
-  const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
+  const terminalHeight = useAppStore((s) => s.terminalHeight);
 
   const splitPaneHeightClass = !terminalOpen
     ? "min-h-[460px] lg:h-[calc(100vh-216px)]"
     : terminalCollapsed
       ? "min-h-[420px] lg:h-[calc(100vh-252px)]"
-      : terminalExpandedHeight
-        ? "min-h-[220px] lg:h-[max(220px,calc(100vh-276px-min(320px,40vh)))]"
-        : "min-h-[280px] lg:h-[max(280px,calc(100vh-406px))]";
+      : "min-h-[260px] lg:h-[var(--split-pane-h)]";
+  const splitPaneStyle =
+    terminalOpen && !terminalCollapsed
+      ? ({
+          "--split-pane-h": `max(240px, calc(100vh - ${terminalHeight + 250}px))`,
+        } as React.CSSProperties)
+      : undefined;
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
@@ -130,7 +135,16 @@ export function ConfigDiffPage() {
     cachedConfigData.storageInfo,
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Inline snapshot master-detail preview state (used on lg+ viewports)
   const [selectedSnapId, setSelectedSnapId] = useState<string | null>(
@@ -431,7 +445,7 @@ export function ConfigDiffPage() {
       await api.applySnapshotRollback(target.id);
       setRollbackSnap(null);
       clearSnapDiffCache();
-      await loadBootstrap();
+      await loadBootstrap({ clearLastTests: true });
       addToast(
         "success",
         zh
@@ -566,12 +580,13 @@ export function ConfigDiffPage() {
       {/* Tab 1: Unified IDE Split Config Viewer */}
       {tab === "viewer" && (
         <Card
+          style={splitPaneStyle}
           className={cn(
             "grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)] overflow-hidden",
             splitPaneHeightClass,
           )}
         >
-          <aside className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
+          <aside className="flex flex-col min-h-0 max-h-[180px] lg:max-h-none border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
             <div className="flex-1 overflow-y-auto p-2.5 space-y-3">
               {coreFiles.length > 0 && (
                 <div className="space-y-0.5">
@@ -699,7 +714,11 @@ export function ConfigDiffPage() {
                             }
                             const targetId = selectedFile.id;
                             setCopiedId(targetId);
-                            window.setTimeout(() => {
+                            if (copyTimerRef.current !== null) {
+                              window.clearTimeout(copyTimerRef.current);
+                            }
+                            copyTimerRef.current = window.setTimeout(() => {
+                              copyTimerRef.current = null;
                               setCopiedId((curr) => (curr === targetId ? null : curr));
                             }, 1500);
                           }}
@@ -858,13 +877,14 @@ export function ConfigDiffPage() {
           </Card>
         ) : (
           <Card
+            style={splitPaneStyle}
             className={cn(
               "grid grid-cols-1 lg:grid-cols-[330px_minmax(0,1fr)] 2xl:grid-cols-[390px_minmax(0,1fr)] overflow-hidden",
               splitPaneHeightClass,
             )}
           >
             {/* Left timeline column */}
-            <aside className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
+            <aside className="flex flex-col min-h-0 max-h-[180px] lg:max-h-none border-b lg:border-b-0 lg:border-r border-border bg-muted/20">
               <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5 shrink-0">
                 <div
                   className="flex items-center gap-1.5 min-w-0 text-[11px] text-muted-foreground"
@@ -1159,7 +1179,15 @@ export function ConfigDiffPage() {
               className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer transition-colors"
             >
               <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-              <span>{zh ? "在访达 / 文件夹中定位" : "Reveal in File Manager"}</span>
+              <span>
+                {health?.os === "macos"
+                  ? zh
+                    ? "在访达中显示"
+                    : "Reveal in Finder"
+                  : zh
+                    ? "在资源管理器中显示"
+                    : "Reveal in Explorer"}
+              </span>
             </button>
           </div>,
           document.body,

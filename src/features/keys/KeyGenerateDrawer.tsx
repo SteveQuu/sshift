@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -23,13 +23,15 @@ import {
   Select,
   Switch,
 } from "@/components/ui";
-import type { ProfilePrefill } from "@/features/profiles/ProfileDrawer";
+import type { ProfilePrefill } from "@/features/profiles/profilePrefill";
 import { api } from "@/lib/ipc";
 import {
   PLATFORM_PRESETS,
   cn,
   copyToClipboard,
   deduplicateKeyFilename,
+  keyRefMatchesKey,
+  normalizeKeyPathForCompare,
   openExternalUrl,
   parseBackendError,
   validateKeyFilename,
@@ -42,7 +44,7 @@ const PLATFORM_OPTIONS = [
   { value: "gitlab", label: "GitLab" },
   { value: "gitee", label: "Gitee" },
   { value: "bitbucket", label: "Bitbucket" },
-  { value: "codeup", label: "Codeup (阿里云)" },
+  { value: "codeup", label: "Codeup" },
 ] as const;
 
 function sanitizeAsciiTag(raw: string): string {
@@ -102,6 +104,7 @@ export function KeyGenerateDrawer({
   const keys = useAppStore((s) => s.keys);
   const committed = useAppStore((s) => s.committedConfig);
   const refreshKeys = useAppStore((s) => s.refreshKeys);
+  const syncKeyPurposeLocal = useAppStore((s) => s.syncKeyPurposeLocal);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -140,6 +143,15 @@ export function KeyGenerateDrawer({
     suggestedName?: string;
   } | null>(null);
   const [copiedPub, setCopiedPub] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const sanitizedAccount = useMemo(() => sanitizeAsciiTag(accountTag), [accountTag]);
   const accountDroppedNonAscii = Boolean(accountTag.trim()) && !sanitizedAccount;
@@ -162,7 +174,13 @@ export function KeyGenerateDrawer({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      return;
+    }
     setPurpose(defaultPurpose);
     setPassphrase("");
     setAddToAgent(false);
@@ -252,22 +270,7 @@ export function KeyGenerateDrawer({
         purpose: effectivePurpose,
       });
       if (effectivePurpose) {
-        useAppStore.setState((s) => ({
-          committedConfig: {
-            ...s.committedConfig,
-            keyPurposes: {
-              ...(s.committedConfig.keyPurposes ?? {}),
-              [created.filename]: effectivePurpose,
-            },
-          },
-          draftConfig: {
-            ...s.draftConfig,
-            keyPurposes: {
-              ...(s.draftConfig.keyPurposes ?? {}),
-              [created.filename]: effectivePurpose,
-            },
-          },
-        }));
+        syncKeyPurposeLocal(created.filename, effectivePurpose);
       }
       await refreshKeys();
       addToast(
@@ -276,39 +279,52 @@ export function KeyGenerateDrawer({
       );
 
       if (rotateTarget) {
-        const next = structuredClone(useAppStore.getState().draftConfig);
+        const st = useAppStore.getState();
+        const next = structuredClone(st.draftConfig);
+        const ci = st.health?.os !== "linux";
+        const homeDir = st.health?.homeDir;
+        const normCmp = (v: string) => {
+          const n = normalizeKeyPathForCompare(v);
+          return ci ? n.toLowerCase() : n;
+        };
         let replacedEndpoints = 0;
         let replacedSigning = 0;
         let replacedHosts = 0;
-        const oldPubDisplay = `${rotateTarget.displayPath}.pub`;
-        const oldPubAbs = `${rotateTarget.path}.pub`;
+        const oldPubCandidates = new Set<string>(
+          [
+            `${rotateTarget.displayPath}.pub`,
+            `${rotateTarget.path}.pub`,
+            rotateTarget.publicKeyPath ?? "",
+          ]
+            .filter(Boolean)
+            .map(normCmp),
+        );
         const newPubDisplay = `${created.displayPath}.pub`;
         for (const p of next.profiles) {
           for (const ep of p.endpoints) {
             if (
-              ep.keyId === rotateTarget.id ||
-              ep.keyPath === rotateTarget.displayPath ||
-              ep.keyPath === rotateTarget.path
+              keyRefMatchesKey(rotateTarget, ep.keyId, ep.keyPath, {
+                caseInsensitive: ci,
+                homeDir,
+              })
             ) {
               ep.keyId = created.id;
               ep.keyPath = created.displayPath;
               replacedEndpoints++;
             }
           }
-          if (
-            p.signingKeyPath === oldPubDisplay ||
-            p.signingKeyPath === oldPubAbs ||
-            (rotateTarget.publicKeyPath && p.signingKeyPath === rotateTarget.publicKeyPath)
-          ) {
+          const signingNorm = normCmp(p.signingKeyPath ?? "");
+          if (signingNorm && oldPubCandidates.has(signingNorm)) {
             p.signingKeyPath = newPubDisplay;
             replacedSigning++;
           }
         }
         for (const h of next.sshHosts ?? []) {
           if (
-            h.keyId === rotateTarget.id ||
-            h.keyPath === rotateTarget.displayPath ||
-            h.keyPath === rotateTarget.path
+            keyRefMatchesKey(rotateTarget, h.keyId, h.keyPath, {
+              caseInsensitive: ci,
+              homeDir,
+            })
           ) {
             h.keyId = created.id;
             h.keyPath = created.displayPath;
@@ -404,7 +420,13 @@ export function KeyGenerateDrawer({
     }
     setCopiedPub(true);
     addToast("success", `${t.common.copied}: ${createdKey.filename}.pub`);
-    setTimeout(() => setCopiedPub(false), 1800);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedPub(false);
+    }, 1800);
   };
 
   return (
@@ -686,7 +708,11 @@ export function KeyGenerateDrawer({
                       >
                         {PLATFORM_OPTIONS.map((p) => (
                           <option key={p.value} value={p.value}>
-                            {p.value === "codeup" && !zh ? "Codeup" : p.label}
+                            {p.value === "codeup"
+                              ? zh
+                                ? "Codeup (阿里云)"
+                                : "Codeup (Alibaba Cloud)"
+                              : p.label}
                           </option>
                         ))}
                         <option value="">{t.keys.platformNone}</option>

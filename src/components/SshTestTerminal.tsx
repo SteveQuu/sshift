@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -8,11 +8,12 @@ import {
   Minimize2,
   RefreshCw,
   Terminal,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui";
-import { cn, copyToClipboard } from "@/lib/utils";
+import { cn, copyToClipboard, isEndpointSynced } from "@/lib/utils";
 import { useAppStore, useI18n, type TestTerminalEntry } from "@/stores/appStore";
 import type { SshTestResult } from "@/types/models";
 
@@ -66,8 +67,8 @@ function renderOutputLines(raw: string, fallbackSummary: string, verbose: boolea
             : isAuthSuccess
               ? "text-emerald-300"
               : isDebug
-                ? "text-[#929088]"
-                : "text-[#e6e4de]",
+                ? "text-terminal-muted"
+                : "text-terminal-fg",
         )}
       >
         {line || " "}
@@ -108,18 +109,41 @@ export function SshTestTerminal() {
   const { zh } = useI18n();
   const testLogs = useAppStore((s) => s.testLogs);
   const committedConfig = useAppStore((s) => s.committedConfig);
+  const draftConfig = useAppStore((s) => s.draftConfig);
   const terminalOpen = useAppStore((s) => s.terminalOpen);
   const terminalCollapsed = useAppStore((s) => s.terminalCollapsed);
   const terminalExpandedHeight = useAppStore((s) => s.terminalExpandedHeight);
+  const terminalHeight = useAppStore((s) => s.terminalHeight);
   const activeTerminalTab = useAppStore((s) => s.activeTerminalTab);
   const testingAll = useAppStore((s) => s.testingAll);
   const testEndpoint = useAppStore((s) => s.testEndpoint);
   const testAllEndpoints = useAppStore((s) => s.testAllEndpoints);
   const setActiveTerminalTab = useAppStore((s) => s.setActiveTerminalTab);
   const setTerminalCollapsed = useAppStore((s) => s.setTerminalCollapsed);
+  const setTerminalHeight = useAppStore((s) => s.setTerminalHeight);
   const toggleTerminalExpandedHeight = useAppStore((s) => s.toggleTerminalExpandedHeight);
-  const closeTestTerminal = useAppStore((s) => s.closeTestTerminal);
+  const hideTestTerminal = useAppStore((s) => s.hideTestTerminal);
+  const clearTestLogs = useAppStore((s) => s.clearTestLogs);
   const addToast = useAppStore((s) => s.addToast);
+
+  const outputRef = useRef<HTMLDivElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const [resizing, setResizing] = useState(false);
+  const [dragHeight, setDragHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!terminalOpen || testLogs.length === 0) {
+      resizeCleanupRef.current?.();
+      setResizing(false);
+      setDragHeight(null);
+    }
+  }, [terminalOpen, testLogs.length]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
 
   const stats = useMemo(() => {
     let running = 0;
@@ -141,14 +165,65 @@ export function SshTestTerminal() {
     return map;
   }, [testLogs]);
 
-  if (!terminalOpen || testLogs.length === 0) return null;
-
   const showBatchSwitcher = testLogs.length >= 2;
   const activeEntry =
     activeTerminalTab === "all" && showBatchSwitcher
       ? null
-      : testLogs.find((e) => e.key === activeTerminalTab) ?? testLogs[testLogs.length - 1];
+      : testLogs.find((e) => e.key === activeTerminalTab) ?? testLogs[testLogs.length - 1] ?? null;
+
+  // Auto-scroll output box to newest line when streaming or verbose output finishes
+  const scrollSignal = activeEntry
+    ? `${activeEntry.key}:${activeEntry.status}:${activeEntry.result?.rawOutput.length ?? 0}:${activeEntry.result?.summary.length ?? 0}`
+    : `batch:${stats.done}/${stats.total}`;
+  useEffect(() => {
+    if (!terminalOpen || terminalCollapsed) return;
+    const el = outputRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [terminalOpen, terminalCollapsed, scrollSignal]);
+
+  if (!terminalOpen || testLogs.length === 0) return null;
+
   const isBatchView = activeEntry === null;
+  const effectiveHeight = dragHeight ?? terminalHeight;
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    resizeCleanupRef.current?.();
+    const startY = e.clientY;
+    const startHeight = terminalCollapsed ? 156 : terminalHeight;
+    if (terminalCollapsed) setTerminalCollapsed(false);
+    setResizing(true);
+    setDragHeight(startHeight);
+
+    let latestHeight = startHeight;
+    const maxAllowed = () => Math.max(140, Math.min(440, Math.floor(window.innerHeight * 0.55)));
+
+    const onMove = (ev: PointerEvent) => {
+      const delta = startY - ev.clientY;
+      latestHeight = Math.max(96, Math.min(maxAllowed(), Math.round(startHeight + delta)));
+      setDragHeight(latestHeight);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onUp = () => {
+      cleanup();
+      setResizing(false);
+      setDragHeight(null);
+      setTerminalHeight(latestHeight);
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
 
   const singleBatchProfileId = profileCounts.size === 1 ? testLogs[0]?.profileId ?? null : null;
   const enabledCommittedProfiles = committedConfig.profiles.filter((p) => p.enabled);
@@ -159,6 +234,48 @@ export function SshTestTerminal() {
     Boolean(singleBatchProfileId) && enabledCommittedProfiles.length > 1;
   const batchBusy = testingAll || stats.running > 0;
   const batchRetestDisabled = batchBusy || (isSingleProfileSubset && !singleBatchProfile);
+
+  const activeCommittedProfile = activeEntry
+    ? committedConfig.profiles.find((p) => p.id === activeEntry.profileId) ?? null
+    : null;
+  const activeCommittedEp = activeEntry
+    ? activeCommittedProfile?.endpoints.find((e) => e.id === activeEntry.endpointId) ?? null
+    : null;
+  const activeDraftProfile = activeEntry
+    ? draftConfig.profiles.find((p) => p.id === activeEntry.profileId) ?? null
+    : null;
+  const activeDraftEp = activeEntry
+    ? activeDraftProfile?.endpoints.find((e) => e.id === activeEntry.endpointId) ?? null
+    : null;
+  const activeEntrySynced = Boolean(
+    activeCommittedProfile &&
+      activeCommittedProfile.enabled &&
+      activeCommittedEp &&
+      activeDraftProfile &&
+      activeDraftEp &&
+      isEndpointSynced(committedConfig.profiles, activeDraftProfile, activeDraftEp),
+  );
+  const activeRetryDisabled =
+    !activeEntry || activeEntry.status === "running" || testingAll || !activeEntrySynced;
+  const activeRetryDisabledTip = !activeEntry
+    ? undefined
+    : !activeCommittedProfile || !activeCommittedEp
+      ? zh
+        ? "该端点已不存在于已应用的配置中"
+        : "Endpoint no longer exists in applied config"
+      : !activeCommittedProfile.enabled
+        ? zh
+          ? "账号已停用，启用并应用后可测试"
+          : "Profile is disabled"
+        : !activeEntrySynced
+          ? zh
+            ? "该端点存在未应用的草稿变更，请先应用后再测试"
+            : "Apply pending draft changes before re-testing"
+          : testingAll
+            ? zh
+              ? "正在批量测试全部连接，请稍候"
+              : "Testing all endpoints..."
+            : undefined;
 
   const handleRetestBatch = () => {
     if (batchRetestDisabled) return;
@@ -190,7 +307,9 @@ export function SshTestTerminal() {
   const handleCopyOutput = async () => {
     const text = isBatchView
       ? [
-          `$ ssh -T (batch · ${testLogs.length} endpoints)`,
+          zh
+            ? `$ ssh -T（批量测试 · ${testLogs.length} 个端点）`
+            : `$ ssh -T (batch · ${testLogs.length} ${testLogs.length === 1 ? "endpoint" : "endpoints"})`,
           ...testLogs.map((e) => {
             const mark = e.status === "success" ? "✓" : e.status === "error" ? "✗" : "...";
             const preview =
@@ -201,7 +320,7 @@ export function SshTestTerminal() {
                 : extractBannerPreview(e.result);
             const meta =
               e.result != null
-                ? `${e.keyPath || "default"} · ${e.result.latencyMs}ms${e.result.exitCode !== null ? ` · exit ${e.result.exitCode}` : ""}`
+                ? `${e.keyPath || (zh ? "默认密钥" : "default")} · ${e.result.latencyMs}ms${e.result.exitCode !== null ? ` · exit ${e.result.exitCode}` : ""}`
                 : "";
             return `${mark} ${e.targetHost} (${e.profileName}) — ${preview}${meta ? ` [${meta}]` : ""}`;
           }),
@@ -223,14 +342,37 @@ export function SshTestTerminal() {
   return (
     <section
       aria-label={zh ? "实时连接测试终端" : "Live SSH Test Terminal"}
-      className="shrink-0 border-t border-border bg-card/95"
+      className="relative shrink-0 border-t border-border bg-card/95"
     >
+      {/* 4px Top Drag-Resize Handle */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={zh ? "拖拽调整终端高度" : "Drag to resize terminal height"}
+        title={zh ? "上下拖拽调整高度，双击切换紧凑/展开" : "Drag vertically to resize, double-click to toggle"}
+        onPointerDown={handleResizePointerDown}
+        onDoubleClick={toggleTerminalExpandedHeight}
+        className={cn(
+          "group absolute -top-[2px] inset-x-0 z-10 flex h-[6px] cursor-ns-resize items-center justify-center touch-none",
+          resizing && "bg-accent-brand/15",
+        )}
+      >
+        <span
+          className={cn(
+            "h-[2px] w-10 rounded-full transition-colors",
+            resizing
+              ? "bg-accent-brand"
+              : "bg-transparent group-hover:bg-accent-brand/60",
+          )}
+        />
+      </div>
+
       {/* Compact Header Bar */}
       <div className="flex h-9 items-center justify-between gap-2 px-4">
         <button
           type="button"
           onClick={() => setTerminalCollapsed(!terminalCollapsed)}
-          className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
+          className="flex min-w-0 items-center gap-2 rounded px-1 -ml-1 py-0.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <span className="text-[12px] font-semibold tracking-[-0.01em] text-foreground truncate">
@@ -324,7 +466,7 @@ export function SshTestTerminal() {
               <Button
                 variant="ghost"
                 size="xs"
-                disabled={activeEntry.status === "running"}
+                disabled={activeRetryDisabled}
                 onClick={() =>
                   void testEndpoint(
                     activeEntry.profileId,
@@ -333,7 +475,7 @@ export function SshTestTerminal() {
                     { verbose: false, replaceLogs: false },
                   )
                 }
-                title={zh ? "重新执行 ssh -T 测试" : "Re-run ssh -T"}
+                title={activeRetryDisabledTip ?? (zh ? "重新执行 ssh -T 测试" : "Re-run ssh -T")}
               >
                 <RefreshCw
                   className={cn("h-3 w-3", activeEntry.status === "running" && "animate-spin")}
@@ -343,7 +485,7 @@ export function SshTestTerminal() {
               <Button
                 variant={activeEntry.status === "error" ? "subtle" : "ghost"}
                 size="xs"
-                disabled={activeEntry.status === "running"}
+                disabled={activeRetryDisabled}
                 onClick={() =>
                   void testEndpoint(
                     activeEntry.profileId,
@@ -353,9 +495,10 @@ export function SshTestTerminal() {
                   )
                 }
                 title={
-                  zh
+                  activeRetryDisabledTip ??
+                  (zh
                     ? "执行 ssh -Tv 输出完整握手与密钥尝试过程（排查 Permission denied）"
-                    : "Run ssh -Tv to inspect full handshake & offered keys"
+                    : "Run ssh -Tv to inspect full handshake & offered keys")
                 }
               >
                 <Wrench className="h-3 w-3" />
@@ -423,9 +566,20 @@ export function SshTestTerminal() {
           <Button
             variant="ghost"
             size="icon-sm"
-            onClick={closeTestTerminal}
-            title={zh ? "关闭并清空本次测试记录" : "Close and clear session logs"}
-            aria-label={zh ? "关闭并清空本次测试记录" : "Close and clear session logs"}
+            onClick={clearTestLogs}
+            className="text-muted-foreground enabled:hover:text-destructive"
+            title={zh ? "清空本次测试记录" : "Clear session logs"}
+            aria-label={zh ? "清空本次测试记录" : "Clear session logs"}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={hideTestTerminal}
+            title={zh ? "隐藏终端面板（保留日志，可从顶栏重新打开）" : "Hide panel (keeps logs — reopen anytime from topbar)"}
+            aria-label={zh ? "隐藏终端面板" : "Hide terminal panel"}
           >
             <X className="h-3.5 w-3.5" />
           </Button>
@@ -498,19 +652,20 @@ export function SshTestTerminal() {
             </div>
           )}
 
-          {/* Warm Dark Terminal Output Box */}
+          {/* Unified Carbon Dark Terminal Output Box */}
           <div
-            className={cn(
-              "rounded-[9px] border border-black/15 dark:border-white/10 bg-[#1f1e1b] dark:bg-[#141311] px-3.5 py-2.5 font-mono text-[11.5px] leading-[1.6] text-[#ebeae6] overflow-y-auto select-text",
-              terminalExpandedHeight ? "max-h-[min(320px,40vh)]" : "max-h-[148px]",
-            )}
+            ref={outputRef}
+            style={{ maxHeight: `min(${effectiveHeight}px, 52vh)` }}
+            className="rounded-[9px] border border-black/15 dark:border-white/10 bg-terminal-bg px-3.5 py-2.5 font-mono text-[11.5px] leading-[1.6] text-terminal-fg overflow-y-auto select-text"
           >
             {isBatchView ? (
               <div className="space-y-1">
-                <div className="text-[#8e8c84]">
-                  <span className="text-emerald-400/80">$</span>{" "}
-                  <span className="text-[#f3f2ee]">
-                    ssh -T (batch · {stats.total} {stats.total === 1 ? "endpoint" : "endpoints"})
+                <div className="text-terminal-muted">
+                  <span className="text-emerald-400/90">$</span>{" "}
+                  <span className="text-terminal-fg">
+                    {zh
+                      ? `ssh -T（批量测试 · ${stats.total} 个端点）`
+                      : `ssh -T (batch · ${stats.total} ${stats.total === 1 ? "endpoint" : "endpoints"})`}
                   </span>
                 </div>
                 {testLogs.map((entry) => {
@@ -550,8 +705,8 @@ export function SshTestTerminal() {
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-baseline gap-x-2">
-                            <span className="font-semibold text-[#f5f4f0]">{entry.targetHost}</span>
-                            <span className="text-[10.5px] text-[#9b9990]">
+                            <span className="font-semibold text-terminal-fg">{entry.targetHost}</span>
+                            <span className="text-[10.5px] text-terminal-muted">
                               ({entry.profileName})
                             </span>
                             <span
@@ -560,15 +715,15 @@ export function SshTestTerminal() {
                                 entry.status === "error"
                                   ? "text-red-300"
                                   : entry.status === "running"
-                                    ? "text-sky-300/85"
-                                    : "text-[#d5d3cc]",
+                                    ? "text-sky-300/90"
+                                    : "text-terminal-fg/85",
                               )}
                             >
                               {preview}
                             </span>
                           </div>
                           {entry.keyPath && (
-                            <div className="text-[10.5px] text-[#8a8880]">
+                            <div className="text-[10.5px] text-terminal-muted">
                               {entry.keyPath}
                               {entry.keyAlgorithm ? ` (${entry.keyAlgorithm})` : ""}
                               {entry.result
@@ -596,7 +751,7 @@ export function SshTestTerminal() {
                             {zh ? "-v 诊断" : "-v Debug"}
                           </button>
                         )}
-                        <span className="text-[10px] text-[#8a8880] opacity-0 group-hover:opacity-100 transition-opacity">
+                        <span className="text-[10px] text-terminal-muted opacity-45 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
                           {zh ? "查看" : "View"} →
                         </span>
                       </div>
@@ -607,8 +762,8 @@ export function SshTestTerminal() {
             ) : (
               <div className="space-y-1">
                 <div>
-                  <span className="text-emerald-400/80">$</span>{" "}
-                  <span className="text-[#f5f4f0]">{activeEntry.command}</span>
+                  <span className="text-emerald-400/90">$</span>{" "}
+                  <span className="text-terminal-fg">{activeEntry.command}</span>
                 </div>
                 {activeEntry.status === "running" ? (
                   <div className="flex items-center gap-2 text-sky-300/90">
@@ -628,7 +783,7 @@ export function SshTestTerminal() {
                         activeEntry.verbose,
                       )}
                     {activeEntry.result && (
-                      <div className="pt-0.5 text-[11px] text-[#9b9990]">
+                      <div className="pt-0.5 text-[11px] text-terminal-muted">
                         [SSHift]{" "}
                         {zh ? "账号: " : "Profile: "}
                         {activeEntry.profileName}
@@ -682,9 +837,16 @@ export function InlineSshHostTerminal({
 }) {
   const { zh } = useI18n();
   const addToast = useAppStore((s) => s.addToast);
+  const [expanded, setExpanded] = useState(false);
+  const outRef = useRef<HTMLDivElement>(null);
   const command = running
     ? `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`
     : result?.command || `ssh ${verbose ? "-Tv" : "-T"} ${alias} true`;
+
+  useEffect(() => {
+    const el = outRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [running, result?.rawOutput, result?.summary, expanded]);
 
   const handleCopy = async () => {
     const lines = [`$ ${command}`];
@@ -755,6 +917,15 @@ export function InlineSshHostTerminal({
           <Button
             variant="ghost"
             size="icon-sm"
+            onClick={() => setExpanded((v) => !v)}
+            title={expanded ? (zh ? "恢复紧凑高度" : "Compact height") : zh ? "增高日志区域" : "Expand height"}
+            aria-label={zh ? "切换日志区域高度" : "Toggle log height"}
+          >
+            {expanded ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
             title={zh ? "关闭" : "Close"}
             aria-label={zh ? "关闭测试终端" : "Close test terminal"}
@@ -764,10 +935,16 @@ export function InlineSshHostTerminal({
         </div>
       </div>
 
-      <div className="max-h-[150px] overflow-y-auto rounded-[8px] border border-black/15 dark:border-white/10 bg-[#1f1e1b] dark:bg-[#141311] px-3 py-2 font-mono text-[11px] leading-[1.55] text-[#ebeae6] select-text space-y-1">
+      <div
+        ref={outRef}
+        className={cn(
+          "overflow-y-auto rounded-[8px] border border-black/15 dark:border-white/10 bg-terminal-bg px-3 py-2 font-mono text-[11px] leading-[1.55] text-terminal-fg select-text space-y-1 transition-[max-height] duration-150",
+          expanded ? "max-h-[min(340px,46vh)]" : "max-h-[150px]",
+        )}
+      >
         <div>
-          <span className="text-emerald-400/80">$</span>{" "}
-          <span className="text-[#f5f4f0]">{command}</span>
+          <span className="text-emerald-400/90">$</span>{" "}
+          <span className="text-terminal-fg">{command}</span>
         </div>
         {running ? (
           <div className="flex items-center gap-2 text-sky-300/90">
@@ -780,7 +957,7 @@ export function InlineSshHostTerminal({
           result && (
             <>
               {renderOutputLines(result.rawOutput, result.summary, Boolean(result.verbose))}
-              <div className="pt-0.5 text-[10.5px] text-[#9b9990]">
+              <div className="pt-0.5 text-[10.5px] text-terminal-muted">
                 [SSHift] {zh ? "密钥: " : "Key: "}
                 {keyPath || (zh ? "系统默认" : "System default")}
                 {keyAlgorithm ? ` (${keyAlgorithm})` : ""}

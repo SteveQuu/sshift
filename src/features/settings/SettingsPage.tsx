@@ -35,6 +35,7 @@ import { api } from "@/lib/ipc";
 import {
   cn,
   copyToClipboard,
+  effectiveDefaultFallbackProfile,
   formatTime,
   isTauriRuntime,
   openExternalUrl,
@@ -71,6 +72,7 @@ export function SettingsPage() {
   const draft = useAppStore((s) => s.draftConfig);
   const saveSettings = useAppStore((s) => s.saveSettings);
   const commitOrStage = useAppStore((s) => s.commitOrStage);
+  const discardDraft = useAppStore((s) => s.discardDraft);
   const enterReadOnly = useAppStore((s) => s.enterReadOnly);
   const openDiffPreview = useAppStore((s) => s.openDiffPreview);
   const setShowWizard = useAppStore((s) => s.setShowWizard);
@@ -86,6 +88,8 @@ export function SettingsPage() {
   const totalBytes = useUpdaterStore((s) => s.totalBytes);
   const updateCheckedAt = useUpdaterStore((s) => s.checkedAt);
   const updateError = useUpdaterStore((s) => s.errorMessage);
+  const updateErrorPhase = useUpdaterStore((s) => s.errorPhase);
+  const hasPendingUpdate = useUpdaterStore((s) => s.hasPendingUpdate);
   const initUpdaterMeta = useUpdaterStore((s) => s.initMeta);
   const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
   const installUpdate = useUpdaterStore((s) => s.installUpdate);
@@ -100,6 +104,8 @@ export function SettingsPage() {
   const [detectingTerminals, setDetectingTerminals] = useState(false);
   const [confirmReadOnlyOpen, setConfirmReadOnlyOpen] = useState(false);
   const [enteringReadOnly, setEnteringReadOnly] = useState(false);
+  const [confirmCompromiseOpen, setConfirmCompromiseOpen] = useState(false);
+  const [switchingCompromise, setSwitchingCompromise] = useState(false);
 
   // Rule pack import modal state
   const [importOpen, setImportOpen] = useState(false);
@@ -314,6 +320,16 @@ export function SettingsPage() {
     }
   };
 
+  const importedHostDelta = importPlan
+    ? importMode === "replace"
+      ? (importPlan.nextConfig.sshHosts?.length ?? 0)
+      : (() => {
+          const existingIds = new Set((draft.sshHosts ?? []).map((h) => h.id));
+          return (importPlan.nextConfig.sshHosts ?? []).filter((h) => !existingIds.has(h.id))
+            .length;
+        })()
+    : 0;
+
   const handleConfirmImportDiff = async () => {
     if (!importPlan || importBusy) return;
     if (isReadOnly) {
@@ -321,16 +337,19 @@ export function SettingsPage() {
       return;
     }
     setImportOpen(false);
+    const hostSuffixZh = importedHostDelta > 0 ? `、${importedHostDelta} 台 SSH 主机` : "";
+    const hostSuffixEn =
+      importedHostDelta > 0 ? `, ${importedHostDelta} SSH host(s)` : "";
     await openDiffPreview({
       config: importPlan.nextConfig,
       reason:
         importMode === "merge"
           ? zh
-            ? `导入规则包（合并 ${importPlan.addedProfiles.length} 个账号）`
-            : `Import rule pack (merge ${importPlan.addedProfiles.length} profile(s))`
+            ? `导入规则包（合并 ${importPlan.addedProfiles.length} 个账号${hostSuffixZh}）`
+            : `Import rule pack (merge ${importPlan.addedProfiles.length} profile(s)${hostSuffixEn})`
           : zh
-            ? `导入规则包（替换为 ${importPlan.totalInPack} 个账号）`
-            : `Import rule pack (replace with ${importPlan.totalInPack} profile(s))`,
+            ? `导入规则包（替换为 ${importPlan.totalInPack} 个账号${hostSuffixZh}）`
+            : `Import rule pack (replace with ${importPlan.totalInPack} profile(s)${hostSuffixEn})`,
       forced: true,
     });
   };
@@ -424,7 +443,7 @@ export function SettingsPage() {
                 type="button"
                 onClick={() => void switchProtection(m.id)}
                 className={cn(
-                  "flex flex-col items-start px-4 py-3.5 text-left transition-colors cursor-pointer",
+                  "flex flex-col items-start px-4 py-3.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                   active ? "bg-muted/75" : "hover:bg-accent/55",
                 )}
               >
@@ -452,32 +471,44 @@ export function SettingsPage() {
           })}
         </div>
 
-        {draft.protectionMode === "default_fallback" && draft.profiles.length > 0 && (
-          <InsetRow title={t.dashboard.defaultFallbackProfile}>
-            <Select
-              className="w-[260px]"
-              value={draft.defaultProfileId ?? ""}
-              onChange={(e) => {
-                const next = structuredClone(draft);
-                next.defaultProfileId = e.target.value || null;
-                void commitOrStage({
-                  nextConfig: next,
-                  reason: zh ? "更换全局兜底默认账号" : "Change default fallback profile",
-                  forceDiff: true,
-                });
-              }}
-            >
-              {[...draft.profiles]
-                .sort((a, b) => Number(b.enabled) - Number(a.enabled))
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.gitUserEmail})
-                    {!p.enabled ? (zh ? " · 已停用" : " · disabled") : ""}
-                  </option>
-                ))}
-            </Select>
-          </InsetRow>
-        )}
+        {draft.protectionMode === "default_fallback" &&
+          draft.profiles.length > 0 &&
+          (() => {
+            const effectiveFallback = effectiveDefaultFallbackProfile(draft);
+            const hasEnabledProfile = draft.profiles.some((p) => p.enabled);
+            return (
+              <InsetRow title={t.dashboard.defaultFallbackProfile}>
+                <Select
+                  className="w-[260px]"
+                  disabled={isReadOnly || !hasEnabledProfile}
+                  value={effectiveFallback?.id ?? ""}
+                  onChange={(e) => {
+                    const next = structuredClone(draft);
+                    next.defaultProfileId = e.target.value || null;
+                    void commitOrStage({
+                      nextConfig: next,
+                      reason: zh ? "更换全局兜底默认账号" : "Change default fallback profile",
+                      forceDiff: true,
+                    });
+                  }}
+                >
+                  {!hasEnabledProfile && (
+                    <option value="">
+                      {zh ? "无已启用账号" : "No enabled profile"}
+                    </option>
+                  )}
+                  {[...draft.profiles]
+                    .sort((a, b) => Number(b.enabled) - Number(a.enabled))
+                    .map((p) => (
+                      <option key={p.id} value={p.id} disabled={!p.enabled}>
+                        {p.name} ({p.gitUserEmail})
+                        {!p.enabled ? (zh ? " · 已停用" : " · disabled") : ""}
+                      </option>
+                    ))}
+                </Select>
+              </InsetRow>
+            );
+          })()}
       </InsetGroup>
 
       {/* Group 3: Window Lifecycle & Write Policy */}
@@ -520,7 +551,18 @@ export function SettingsPage() {
         >
           <SegmentedControl<WriteMode>
             value={settings.writeMode}
-            onChange={(writeMode) => applyImmediate({ writeMode })}
+            onChange={(writeMode) => {
+              if (writeMode === settings.writeMode) return;
+              if (
+                writeMode === "compromise" &&
+                settings.writeMode === "draft" &&
+                pendingDraftCount > 0
+              ) {
+                setConfirmCompromiseOpen(true);
+                return;
+              }
+              applyImmediate({ writeMode });
+            }}
             options={[
               { value: "compromise", label: t.settings.writeCompromiseTitle },
               { value: "draft", label: t.settings.writeDraftTitle },
@@ -643,7 +685,7 @@ export function SettingsPage() {
           ) : undefined
         }
       >
-        <div className="grid gap-3.5 p-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3.5 p-4 sm:grid-cols-2">
           {(
             [
               { key: "git", label: "git", ph: "/usr/bin/git" },
@@ -697,7 +739,19 @@ export function SettingsPage() {
                 {zh ? `发现 v${availableVersion}` : `v${availableVersion} available`}
               </Badge>
             ) : updateStatus === "error" ? (
-              <Badge variant="destructive">{zh ? "检查失败" : "Check failed"}</Badge>
+              <Badge variant="destructive">
+                {updateErrorPhase === "download"
+                  ? zh
+                    ? "下载失败"
+                    : "Download failed"
+                  : updateErrorPhase === "install"
+                    ? zh
+                      ? "安装失败"
+                      : "Install failed"
+                    : zh
+                      ? "检查失败"
+                      : "Check failed"}
+              </Badge>
             ) : updateStatus === "up_to_date" ? (
               <Badge variant="outline">{zh ? "已是最新" : "Up to date"}</Badge>
             ) : updaterConfigured === false && isTauriRuntime() ? (
@@ -766,6 +820,29 @@ export function SettingsPage() {
                       ? `更新到 v${availableVersion}`
                       : `Update to v${availableVersion}`}
               </Button>
+            ) : updateStatus === "error" &&
+              (updateErrorPhase === "download" || updateErrorPhase === "install") &&
+              availableVersion &&
+              hasPendingUpdate ? (
+              <>
+                <Button
+                  size="sm"
+                  disabled={updateBusy}
+                  onClick={() => void installUpdate({ zh })}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {zh ? `重试更新 v${availableVersion}` : `Retry v${availableVersion}`}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={updateBusy}
+                  onClick={() => void checkForUpdates({ silent: false, zh })}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {zh ? "重新检查" : "Re-check"}
+                </Button>
+              </>
             ) : (
               <Button
                 variant="outline"
@@ -806,7 +883,12 @@ export function SettingsPage() {
           </div>
         )}
 
-        {availableVersion && releaseNotes && (
+        {availableVersion &&
+          releaseNotes &&
+          (hasPendingUpdate ||
+            updateStatus === "available" ||
+            updateStatus === "downloading" ||
+            updateStatus === "installing") && (
           <div className="px-4 py-3 bg-muted/25 space-y-1.5">
             <div className="text-[11px] font-medium text-muted-foreground">
               {zh ? `v${availableVersion} 更新说明` : `Release notes for v${availableVersion}`}
@@ -905,6 +987,65 @@ export function SettingsPage() {
           {zh
             ? `当前有 ${pendingDraftCount} 项尚未应用的草稿变更。切换为只读观察模式会放弃这些暂存草稿，确定继续吗？`
             : `You have ${pendingDraftCount} staged draft change(s) that have not been applied. Switching to Read-Only mode will discard them. Continue?`}
+        </p>
+      </Modal>
+
+      {/* Confirm handling pending drafts when switching Draft Mode -> Compromise Mode */}
+      <Modal
+        open={confirmCompromiseOpen}
+        onClose={switchingCompromise ? undefined : () => setConfirmCompromiseOpen(false)}
+        title={zh ? "存在未应用的草稿变更" : "Unapplied Draft Changes"}
+        widthClass="max-w-md"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={switchingCompromise}
+              onClick={async () => {
+                setSwitchingCompromise(true);
+                try {
+                  await discardDraft();
+                  await saveSettings({ writeMode: "compromise" });
+                  setConfirmCompromiseOpen(false);
+                } finally {
+                  setSwitchingCompromise(false);
+                }
+              }}
+            >
+              {zh ? "放弃草稿并切换" : "Discard & Switch"}
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={switchingCompromise}
+                onClick={() => setConfirmCompromiseOpen(false)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                size="sm"
+                disabled={switchingCompromise}
+                onClick={() => {
+                  setConfirmCompromiseOpen(false);
+                  void openDiffPreview({
+                    onApplied: () => {
+                      void saveSettings({ writeMode: "compromise" });
+                    },
+                  });
+                }}
+              >
+                {zh ? "先预览并应用草稿" : "Review & Apply"}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+          {zh
+            ? `当前有 ${pendingDraftCount} 项尚未写入磁盘的暂存草稿。切换为即时生效模式前，请先应用或放弃这些草稿，以免后续操作意外合并写入。`
+            : `You have ${pendingDraftCount} staged draft change(s) not yet applied. Apply or discard them before switching to Instant mode so they are not merged unexpectedly on your next edit.`}
         </p>
       </Modal>
 
@@ -1036,6 +1177,11 @@ export function SettingsPage() {
                 {importPlan.addedCustomRules > 0 && (
                   <Badge variant="info">
                     {t.settings.importSummaryRules}: {importPlan.addedCustomRules}
+                  </Badge>
+                )}
+                {importedHostDelta > 0 && (
+                  <Badge variant="info">
+                    {zh ? "SSH 主机" : "SSH Hosts"}: {importMode === "merge" ? `+${importedHostDelta}` : importedHostDelta}
                   </Badge>
                 )}
               </div>

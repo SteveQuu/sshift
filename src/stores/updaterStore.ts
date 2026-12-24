@@ -16,6 +16,8 @@ export type UpdateStatus =
   | "installing"
   | "error";
 
+export type UpdateErrorPhase = "check" | "download" | "install" | null;
+
 interface UpdaterStoreState {
   currentVersion: string | null;
   configured: boolean | null;
@@ -27,6 +29,8 @@ interface UpdaterStoreState {
   totalBytes: number | null;
   checkedAt: string | null;
   errorMessage: string | null;
+  errorPhase: UpdateErrorPhase;
+  hasPendingUpdate: boolean;
 
   initMeta: () => Promise<void>;
   checkForUpdates: (opts?: { silent?: boolean; zh?: boolean }) => Promise<void>;
@@ -88,6 +92,8 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   totalBytes: null,
   checkedAt: null,
   errorMessage: null,
+  errorPhase: null,
+  hasPendingUpdate: false,
 
   initMeta: async () => {
     if (get().currentVersion !== null && get().configured !== null) return;
@@ -133,6 +139,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         if (!checkInFlightSilent) {
           set({
             status: "error",
+            errorPhase: "check",
             errorMessage: checkInFlightZh
               ? "浏览器预览模式不支持应用内更新，请在桌面端中使用"
               : "In-app updates are only available in the desktop app.",
@@ -145,6 +152,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         if (!checkInFlightSilent) {
           set({
             status: "idle",
+            errorPhase: null,
             errorMessage: checkInFlightZh
               ? "尚未在打包配置中填入更新公钥（plugins.updater.pubkey），暂不可在线检查"
               : "Updater public key (plugins.updater.pubkey) is not configured in this build.",
@@ -153,7 +161,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         return;
       }
 
-      set({ status: "checking", errorMessage: null });
+      set({ status: "checking", errorMessage: null, errorPhase: null });
       try {
         const update = await check({ timeout: 15_000 });
         if (seq !== checkSeq) {
@@ -179,6 +187,8 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
             totalBytes: null,
             checkedAt,
             errorMessage: null,
+            errorPhase: null,
+            hasPendingUpdate: true,
           });
         } else {
           await releasePendingUpdate();
@@ -190,6 +200,8 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
             releaseDate: null,
             checkedAt,
             errorMessage: null,
+            errorPhase: null,
+            hasPendingUpdate: false,
           });
         }
       } catch (err) {
@@ -197,11 +209,14 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         if (checkInFlightSilent) {
           set({
             status: pendingUpdate ? "available" : "idle",
+            hasPendingUpdate: Boolean(pendingUpdate),
           });
         } else {
           set({
             status: "error",
+            errorPhase: "check",
             errorMessage: formatUpdaterError(err, checkInFlightZh),
+            hasPendingUpdate: Boolean(pendingUpdate),
           });
         }
       }
@@ -232,7 +247,9 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
       downloadedBytes: 0,
       totalBytes: null,
       errorMessage: null,
+      errorPhase: null,
     });
+    let phase: "download" | "install" = "download";
     try {
       await update.download((event) => {
         if (event.event === "Started") {
@@ -247,17 +264,21 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         }
       });
 
+      phase = "install";
       set({ status: "installing" });
       // Prevent minimize-to-tray CloseRequested handler from blocking restart during upgrade.
       await api.setUpdateRestartPending(true);
       await update.install();
       await releasePendingUpdate();
+      set({ hasPendingUpdate: false });
       await relaunch();
     } catch (err) {
       await api.setUpdateRestartPending(false).catch(() => {});
       set({
         status: "error",
+        errorPhase: phase,
         errorMessage: formatUpdaterError(err, zh),
+        hasPendingUpdate: Boolean(pendingUpdate),
       });
     }
   },

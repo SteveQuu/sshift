@@ -348,6 +348,10 @@ pub struct GitIncludeRule {
     pub external: bool,
     #[serde(default)]
     pub after_managed_block: bool,
+    #[serde(default)]
+    pub resolved_name: Option<String>,
+    #[serde(default)]
+    pub resolved_email: Option<String>,
     pub enabled: bool,
     pub order_index: usize,
 }
@@ -571,6 +575,12 @@ pub struct DiscoveredIncludeIf {
     pub resolved_name: Option<String>,
     pub resolved_email: Option<String>,
     pub resolved_ssh_command: Option<String>,
+    #[serde(default)]
+    pub resolved_signing_key: Option<String>,
+    #[serde(default)]
+    pub resolved_gpg_sign: bool,
+    #[serde(default)]
+    pub resolved_gpg_format_ssh: bool,
     pub in_managed_block: bool,
     #[serde(default)]
     pub after_managed_block: bool,

@@ -35,6 +35,8 @@ import {
   deduplicateKeyFilename,
   isKeyReferencedAnywhere,
   isSshHostPreferredKey,
+  keyRefMatchesKey,
+  normalizeKeyPathForCompare,
   openExternalUrl,
   parseBackendError,
   pickOpenAnyFile,
@@ -70,10 +72,13 @@ export function KeysPage({
 }) {
   const { zh, t } = useI18n();
   const keys = useAppStore((s) => s.keys);
+  const health = useAppStore((s) => s.health);
   const committed = useAppStore((s) => s.committedConfig);
   const draft = useAppStore((s) => s.draftConfig);
   const refreshKeys = useAppStore((s) => s.refreshKeys);
   const setKeysFromCommand = useAppStore((s) => s.setKeysFromCommand);
+  const setDraftConfig = useAppStore((s) => s.setDraftConfig);
+  const syncKeyPurposeLocal = useAppStore((s) => s.syncKeyPurposeLocal);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const addToast = useAppStore((s) => s.addToast);
   const scanResult = useAppStore((s) => s.scanResult);
@@ -175,7 +180,7 @@ export function KeysPage({
       },
       {
         id: "unassigned",
-        title: zh ? "未分类密钥" : "Unassigned Keys",
+        title: zh ? "待分类 / 未绑定密钥" : "Unclassified / Unbound Keys",
         items: unassignedKeys,
       },
     ].filter((s) => s.items.length > 0);
@@ -194,7 +199,23 @@ export function KeysPage({
   const handlePurposeChange = async (keyId: string, next: "auto" | KeyPurpose) => {
     setUpdatingPurposeId(keyId);
     try {
-      await setKeyPurpose(keyId, next === "auto" ? null : next);
+      const ok = await setKeyPurpose(keyId, next === "auto" ? null : next);
+      if (ok) {
+        const label =
+          next === "auto"
+            ? zh
+              ? "自动"
+              : "Auto"
+            : next === "git"
+              ? "Git"
+              : zh
+                ? "SSH 主机"
+                : "SSH Host";
+        addToast(
+          "info",
+          zh ? `已将密钥用途设为「${label}」` : `Key purpose updated to ${label}`,
+        );
+      }
     } finally {
       setUpdatingPurposeId(null);
     }
@@ -208,22 +229,23 @@ export function KeysPage({
     setActiveTab("all");
     setExpanded((prev) => ({ ...prev, [targetId]: true }));
     setHighlightKeyId(targetId);
+  }, [pendingFocusKeyId, consumePendingFocusKey]);
+
+  useEffect(() => {
+    if (!highlightKeyId) return;
+    const targetId = highlightKeyId;
     const raf = window.requestAnimationFrame(() => {
       document
         .querySelector<HTMLElement>(`[data-key-id="${CSS.escape(targetId)}"]`)
         ?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
+    const timer = window.setTimeout(() => {
+      setHighlightKeyId((curr) => (curr === targetId ? null : curr));
+    }, 2400);
     return () => {
       window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
     };
-  }, [pendingFocusKeyId, consumePendingFocusKey]);
-
-  useEffect(() => {
-    if (!highlightKeyId) return;
-    const timer = window.setTimeout(() => {
-      setHighlightKeyId((curr) => (curr === highlightKeyId ? null : curr));
-    }, 2400);
-    return () => window.clearTimeout(timer);
   }, [highlightKeyId]);
 
   const isReadOnly = committed.protectionMode === "read_only";
@@ -531,7 +553,6 @@ export function KeysPage({
   const handleRename = async () => {
     if (!renameTarget || !renameValidation.valid) return;
     const oldTarget = renameTarget;
-    const oldName = oldTarget.filename;
     const newName = renameTrimmed;
     setRenaming(true);
     try {
@@ -554,42 +575,45 @@ export function KeysPage({
       const hasDraft = countDraftChanges(storeState.committedConfig, storeState.draftConfig) > 0;
       if (hasDraft) {
         const nextDraft = structuredClone(storeState.draftConfig);
-        const oldLower = oldName.toLowerCase();
-        const oldPubLower = `${oldLower}.pub`;
-        const matchesPath = (raw: string | null | undefined, includePub: boolean) => {
-          const trimmed = (raw ?? "").trim();
-          if (!trimmed) return false;
-          if (trimmed === oldTarget.displayPath || trimmed === oldTarget.path) return true;
-          if (includePub && (trimmed === `${oldTarget.displayPath}.pub` || trimmed === `${oldTarget.path}.pub`)) {
-            return true;
-          }
-          const normalized = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/");
-          const parts = normalized.split("/");
-          const fname = (parts[parts.length - 1] ?? "").toLowerCase();
-          const parent = (parts[parts.length - 2] ?? "").toLowerCase();
-          if (parent !== ".ssh") return false;
-          return fname === oldLower || (includePub && fname === oldPubLower);
+        const ci = storeState.health?.os !== "linux";
+        const homeDir = storeState.health?.homeDir;
+        const normCmp = (v: string) => {
+          const n = normalizeKeyPathForCompare(v);
+          return ci ? n.toLowerCase() : n;
+        };
+        const oldPubCandidates = new Set<string>(
+          [
+            `${oldTarget.displayPath}.pub`,
+            `${oldTarget.path}.pub`,
+            oldTarget.publicKeyPath ?? "",
+          ]
+            .filter(Boolean)
+            .map(normCmp),
+        );
+        const matchesSigning = (raw: string | null | undefined) => {
+          const n = normCmp(raw ?? "");
+          return Boolean(n && oldPubCandidates.has(n));
         };
 
         for (const profile of nextDraft.profiles) {
           for (const ep of profile.endpoints) {
-            if (ep.keyId.trim().toLowerCase() === oldLower || matchesPath(ep.keyPath, false)) {
+            if (keyRefMatchesKey(oldTarget, ep.keyId, ep.keyPath, { caseInsensitive: ci, homeDir })) {
               ep.keyId = newName;
               ep.keyPath = newDisplayPath;
             }
           }
-          if (matchesPath(profile.signingKeyPath, true)) {
+          if (matchesSigning(profile.signingKeyPath)) {
             profile.signingKeyPath = newPubDisplay;
           }
         }
         for (const host of nextDraft.sshHosts ?? []) {
-          if (host.keyId.trim().toLowerCase() === oldLower || matchesPath(host.keyPath, false)) {
+          if (keyRefMatchesKey(oldTarget, host.keyId, host.keyPath, { caseInsensitive: ci, homeDir })) {
             host.keyId = newName;
             host.keyPath = newDisplayPath;
           }
         }
         nextDraft.keyPurposes = { ...(res.config.keyPurposes ?? {}) };
-        useAppStore.setState({ draftConfig: nextDraft });
+        await setDraftConfig(nextDraft);
         await loadBootstrap({ preserveDraft: true });
         await refreshKeys();
       } else {
@@ -755,22 +779,7 @@ export function KeysPage({
         draftConfig: draft,
       });
       setKeysFromCommand(res.keys);
-      useAppStore.setState((s) => ({
-        committedConfig: {
-          ...s.committedConfig,
-          keyPurposes: {
-            ...(s.committedConfig.keyPurposes ?? {}),
-            [res.key.filename]: importPurpose,
-          },
-        },
-        draftConfig: {
-          ...s.draftConfig,
-          keyPurposes: {
-            ...(s.draftConfig.keyPurposes ?? {}),
-            [res.key.filename]: importPurpose,
-          },
-        },
-      }));
+      syncKeyPurposeLocal(res.key.filename, importPurpose);
       void loadBootstrap({ preserveDraft: true });
       setImportOpen(false);
       setImportSourcePath("");
@@ -827,26 +836,7 @@ export function KeysPage({
     try {
       const updatedKeys = await api.deleteKey(deleteTarget.id, confirmName.trim(), draft);
       setKeysFromCommand(updatedKeys);
-      const deletedLower = deleteTarget.id.toLowerCase();
-      const prunePurposes = (map: Record<string, KeyPurpose> | undefined) => {
-        const next: Record<string, KeyPurpose> = {};
-        for (const [k, v] of Object.entries(map ?? {})) {
-          if (k.toLowerCase() !== deletedLower) {
-            next[k] = v;
-          }
-        }
-        return next;
-      };
-      useAppStore.setState((s) => ({
-        committedConfig: {
-          ...s.committedConfig,
-          keyPurposes: prunePurposes(s.committedConfig.keyPurposes),
-        },
-        draftConfig: {
-          ...s.draftConfig,
-          keyPurposes: prunePurposes(s.draftConfig.keyPurposes),
-        },
-      }));
+      syncKeyPurposeLocal(deleteTarget.id, null);
       addToast(
         "success",
         zh
@@ -868,13 +858,15 @@ export function KeysPage({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h1 className="text-[21px] font-semibold tracking-[-0.025em]">{t.keys.title}</h1>
-          <p className="mt-0.5 text-[12.5px] text-muted-foreground">{t.keys.subtitle}</p>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <p className="text-[12.5px] text-muted-foreground">{t.keys.subtitle}</p>
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              {t.keys.privateZeroNotice}
+            </span>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Badge variant="success" className="py-1 px-2.5">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            {t.keys.privateZeroNotice}
-          </Badge>
+        <div className="flex items-center gap-2 shrink-0">
           {keys.length > 0 && !autoShowSearch && (
             <Button
               variant={showSearchInput ? "secondary" : "outline"}
@@ -938,7 +930,7 @@ export function KeysPage({
                 ? [
                     {
                       value: "unused" as const,
-                      label: zh ? "未分类" : "Unassigned",
+                      label: zh ? "待分类" : "Unclassified",
                       badge: tabCounts.unused,
                     },
                   ]
@@ -1139,8 +1131,8 @@ export function KeysPage({
 
                     <div className="min-w-0 flex-1 space-y-1.5">
                       {/* Top row: key filename + badges (left) | actions pinned top-right */}
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-start justify-between gap-2.5">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 pt-0.5">
                           <span
                             className="font-mono text-[13.5px] font-semibold truncate max-w-full"
                             title={k.filename}
@@ -1151,7 +1143,7 @@ export function KeysPage({
                             {k.algorithm}
                             {k.bits ? ` · ${k.bits}` : ""}
                           </Badge>
-                          {/* Clear usage / purpose badges (Git platform vs SSH host vs external vs unused) */}
+                          {/* Clear usage / purpose badges (Git platform vs SSH host vs external vs unbound) */}
                           {gitPlatforms.slice(0, 2).map((pk) => (
                             <Badge key={`plat-${pk}`} variant="outline" className="gap-1">
                               <PlatformIcon platform={pk} className="h-3 w-3 opacity-85" />
@@ -1201,33 +1193,17 @@ export function KeysPage({
                               {zh ? "缺少 .pub" : "Missing .pub"}
                             </Badge>
                           )}
-                          {k.hasPrivateKey && (
+                          {k.hasPrivateKey && !k.permissionOk && (
                             <Badge
-                              variant={k.permissionOk ? "success" : "destructive"}
+                              variant="destructive"
                               title={
-                                k.permissionOk
-                                  ? zh
-                                    ? `私钥文件权限安全（${k.permissionMode}，仅当前用户可读写），符合 OpenSSH 要求`
-                                    : `Private key permission is secure (${k.permissionMode}, owner-only)`
-                                  : zh
-                                    ? `当前权限为 ${k.permissionMode}，其他用户可能读取，OpenSSH 会拒绝使用；点击「修复权限」可改为仅自己可读写（0600）`
-                                    : `Permission is too open (${k.permissionMode}) and OpenSSH may reject this key; click Fix Permissions to set 0600`
+                                zh
+                                  ? `当前权限为 ${k.permissionMode}，其他用户可能读取，OpenSSH 会拒绝使用；点击「修复权限」可改为仅自己可读写（0600）`
+                                  : `Permission is too open (${k.permissionMode}) and OpenSSH may reject this key; click Fix Permissions to set 0600`
                               }
                             >
-                              {k.permissionOk ? (
-                                <CheckCircle2 className="h-3 w-3" />
-                              ) : (
-                                <AlertTriangle className="h-3 w-3" />
-                              )}
-                              <span>
-                                {k.permissionOk
-                                  ? zh
-                                    ? "权限安全"
-                                    : "Perm OK"
-                                  : zh
-                                    ? "权限过宽"
-                                    : "Perm Too Open"}
-                              </span>
+                              <AlertTriangle className="h-3 w-3" />
+                              <span>{zh ? "权限过宽" : "Perm Too Open"}</span>
                             </Badge>
                           )}
                           {k.hasPassphrase === true && (
@@ -1243,7 +1219,7 @@ export function KeysPage({
                             <button
                               type="button"
                               onClick={() => navigateToRepos({ keyId: k.id })}
-                              className="cursor-pointer"
+                              className="cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             >
                               <Badge variant="outline" className="hover:border-foreground/30 transition-colors">
                                 <span className="font-mono">
@@ -1254,12 +1230,12 @@ export function KeysPage({
                             </button>
                           )}
                           {!anyUse && !k.declaredPurpose && (
-                            <Badge variant="outline">{t.keys.orphanKey}</Badge>
+                            <Badge variant="outline">{zh ? "待绑定" : "Unbound"}</Badge>
                           )}
                         </div>
 
                         {/* Key actions — always pinned top-right */}
-                        <div className="flex shrink-0 items-center gap-1.5">
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                           {!k.permissionOk && k.hasPrivateKey && (
                             <Button
                               variant="subtle"
@@ -1363,16 +1339,38 @@ export function KeysPage({
                               {zh ? "绑定主机" : "Link Host"}
                             </Button>
                           ) : k.hasPrivateKey ? (
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              disabled={isReadOnly}
-                              title={isReadOnly ? readOnlyTip : undefined}
-                              onClick={() => onCreateProfileFromKey(k)}
-                            >
-                              <UserPlus className="h-3 w-3" />
-                              {zh ? "关联账号" : "Link Profile"}
-                            </Button>
+                            <>
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                disabled={isReadOnly}
+                                title={isReadOnly ? readOnlyTip : undefined}
+                                onClick={() => onCreateProfileFromKey(k)}
+                              >
+                                <UserPlus className="h-3 w-3" />
+                                {zh ? "关联账号" : "Link Profile"}
+                              </Button>
+                              {!anyUse && !k.declaredPurpose && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  disabled={isReadOnly}
+                                  title={isReadOnly ? readOnlyTip : undefined}
+                                  onClick={() =>
+                                    openSshHostsDrawer({
+                                      createWithKey: {
+                                        keyId: k.id,
+                                        keyPath: k.displayPath,
+                                        suggestedName: inferHostAliasFromKey(k),
+                                      },
+                                    })
+                                  }
+                                >
+                                  <Server className="h-3 w-3" />
+                                  {zh ? "绑定主机" : "Link Host"}
+                                </Button>
+                              )}
+                            </>
                           ) : null}
                           <Button
                             variant="ghost"
@@ -1423,8 +1421,21 @@ export function KeysPage({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11.5px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11.5px] text-muted-foreground">
                         <span className="font-mono break-all">{k.displayPath}</span>
+                        {k.hasPrivateKey && k.permissionOk && (
+                          <span
+                            className="inline-flex items-center gap-1 font-mono text-[10.5px] text-emerald-700/90 dark:text-emerald-400/90"
+                            title={
+                              zh
+                                ? `私钥文件权限安全（${k.permissionMode}，仅当前用户可读写），符合 OpenSSH 要求`
+                                : `Private key permission is secure (${k.permissionMode}, owner-only)`
+                            }
+                          >
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <span>{k.permissionMode}</span>
+                          </span>
+                        )}
                         {k.comment && k.comment.trim().toLowerCase() !== "no comment" && (
                           <span className="font-mono text-foreground/80 break-all">{k.comment}</span>
                         )}
@@ -2254,6 +2265,75 @@ export function KeysPage({
       </Modal>
 
       {/* Protected Delete Modal */}
+      {(() => {
+        const ci = health?.os !== "linux";
+        const homeDir = health?.homeDir;
+        const draftProfileRefSet = new Set(
+          (deleteTarget?.referencedBy ?? []).map((r) => `${r.profileId}::${r.endpointId}`),
+        );
+        const draftHostRefSet = new Set(
+          (deleteTarget?.hostReferences ?? []).map((h) => h.hostId),
+        );
+        const committedOnlyProfileRefs: Array<{
+          profileId: string;
+          profileName: string;
+          profileColor: string;
+          endpointId: string;
+          endpointLabel: string;
+        }> = [];
+        const committedOnlyHostRefs: Array<{
+          hostId: string;
+          hostName: string;
+          alias: string;
+        }> = [];
+        if (deleteTarget) {
+          for (const p of committed.profiles) {
+            for (const ep of p.endpoints) {
+              if (
+                keyRefMatchesKey(deleteTarget, ep.keyId, ep.keyPath, {
+                  caseInsensitive: ci,
+                  homeDir,
+                }) &&
+                !draftProfileRefSet.has(`${p.id}::${ep.id}`)
+              ) {
+                committedOnlyProfileRefs.push({
+                  profileId: p.id,
+                  profileName: p.name,
+                  profileColor: p.color,
+                  endpointId: ep.id,
+                  endpointLabel: ep.hostname || ep.aliases[0] || ep.id,
+                });
+              }
+            }
+          }
+          for (const h of committed.sshHosts ?? []) {
+            if (
+              keyRefMatchesKey(deleteTarget, h.keyId, h.keyPath, {
+                caseInsensitive: ci,
+                homeDir,
+              }) &&
+              !draftHostRefSet.has(h.id)
+            ) {
+              committedOnlyHostRefs.push({
+                hostId: h.id,
+                hostName: h.name || h.alias,
+                alias: h.alias,
+              });
+            }
+          }
+        }
+        const hasDraftRefs = Boolean(
+          deleteTarget &&
+            (deleteTarget.referencedBy.length > 0 || deleteTarget.hostReferences.length > 0),
+        );
+        const hasCommittedOnlyRefs =
+          committedOnlyProfileRefs.length > 0 || committedOnlyHostRefs.length > 0;
+        const hasExternalRefs = Boolean(
+          deleteTarget && deleteTarget.externalHostReferences.length > 0,
+        );
+        const deleteBlocked = hasDraftRefs || hasCommittedOnlyRefs || hasExternalRefs;
+
+        return (
       <Modal
         open={Boolean(deleteTarget)}
         onClose={deleting ? undefined : () => setDeleteTarget(null)}
@@ -2272,9 +2352,7 @@ export function KeysPage({
               >
                 {t.common.cancel}
               </Button>
-              {deleteTarget &&
-                deleteTarget.referencedBy.length === 0 &&
-                deleteTarget.hostReferences.length === 0 && (
+              {deleteTarget && !deleteBlocked && (
                 <Button
                   variant="destructive"
                   size="sm"
@@ -2296,101 +2374,153 @@ export function KeysPage({
           </>
         }
       >
-        {deleteTarget &&
-        (deleteTarget.referencedBy.length > 0 || deleteTarget.hostReferences.length > 0) ? (
+        {deleteTarget && deleteBlocked ? (
           <div className="space-y-3 text-[12.5px]">
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>
-                {deleteTarget.hostReferences.length > 0 && deleteTarget.referencedBy.length === 0
-                  ? zh
-                    ? "该密钥正被以下 SSH 主机绑定，请先解除绑定或轮换密钥后再删除。"
-                    : "This key is currently used by the SSH host(s) below. Unlink or rotate it before deleting."
-                  : deleteTarget.hostReferences.length > 0
-                    ? zh
-                      ? "该密钥正被以下 Git 账号与 SSH 主机引用，请先解除引用或轮换密钥后再删除。"
-                      : "This key is referenced by both Git profile(s) and SSH host(s) below. Unlink or rotate it first."
-                    : t.keys.deleteInUse}
-              </span>
-            </div>
-            <ul className="max-h-48 space-y-1.5 overflow-y-auto pl-1 pr-1">
-              {deleteTarget.referencedBy.map((ref) => {
-                const exists = draft.profiles.some((p) => p.id === ref.profileId);
-                return (
-                  <li key={`${ref.profileId}-${ref.endpointId}`}>
-                    {exists ? (
+            {hasDraftRefs && (
+              <>
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {deleteTarget.hostReferences.length > 0 && deleteTarget.referencedBy.length === 0
+                      ? zh
+                        ? "该密钥正被以下 SSH 主机绑定，请先解除绑定或轮换密钥后再删除。"
+                        : "This key is currently used by the SSH host(s) below. Unlink or rotate it before deleting."
+                      : deleteTarget.hostReferences.length > 0
+                        ? zh
+                          ? "该密钥正被以下 Git 账号与 SSH 主机引用，请先解除引用或轮换密钥后再删除。"
+                          : "This key is referenced by both Git profile(s) and SSH host(s) below. Unlink or rotate it first."
+                        : t.keys.deleteInUse}
+                  </span>
+                </div>
+                <ul className="max-h-48 space-y-1.5 overflow-y-auto pl-1 pr-1">
+                  {deleteTarget.referencedBy.map((ref) => {
+                    const exists = draft.profiles.some((p) => p.id === ref.profileId);
+                    return (
+                      <li key={`${ref.profileId}-${ref.endpointId}`}>
+                        {exists ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteTarget(null);
+                              navigateToProfile(ref.profileId);
+                            }}
+                            title={zh ? "跳转到该账号解除引用" : "Go to profile to unlink"}
+                            className="flex w-full items-center justify-between gap-2 min-w-0 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-left text-[12px] hover:border-foreground/30 hover:bg-accent cursor-pointer transition-colors"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: ref.profileColor }}
+                              />
+                              <span className="font-medium truncate max-w-[140px]">
+                                {ref.profileName}
+                              </span>
+                              <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
+                                ({ref.endpointLabel})
+                              </span>
+                            </span>
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2 min-w-0 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[12px]">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: ref.profileColor }}
+                            />
+                            <span className="font-medium truncate max-w-[140px]">
+                              {ref.profileName}
+                            </span>
+                            <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
+                              ({ref.endpointLabel})
+                            </span>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                  {deleteTarget.hostReferences.map((href) => (
+                    <li key={`host-${href.hostId}`}>
                       <button
                         type="button"
                         onClick={() => {
                           setDeleteTarget(null);
-                          navigateToProfile(ref.profileId);
+                          openSshHostsDrawer({ focusHostId: href.hostId });
                         }}
-                        title={zh ? "跳转到该账号解除引用" : "Go to profile to unlink"}
-                        className="flex w-full items-center justify-between gap-2 min-w-0 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-left text-[12px] hover:border-foreground/30 hover:bg-accent cursor-pointer transition-colors"
+                        title={zh ? "打开 SSH 主机面板解除绑定" : "Open SSH Hosts to unlink"}
+                        className="flex w-full items-center justify-between gap-2 min-w-0 rounded-md border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:border-sky-500/45 hover:bg-sky-500/[0.12] cursor-pointer transition-colors"
                       >
                         <span className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: ref.profileColor }}
-                          />
-                          <span className="font-medium truncate max-w-[140px]">{ref.profileName}</span>
+                          <Server className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                          <span className="font-medium truncate max-w-[140px]">
+                            {href.hostName}
+                          </span>
                           <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
-                            ({ref.endpointLabel})
+                            (ssh {href.alias})
                           </span>
                         </span>
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
                       </button>
-                    ) : (
-                      <div className="flex items-center gap-2 min-w-0 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[12px]">
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: ref.profileColor }}
-                        />
-                        <span className="font-medium truncate max-w-[140px]">{ref.profileName}</span>
-                        <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
-                          ({ref.endpointLabel})
-                        </span>
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-              {deleteTarget.hostReferences.map((href) => (
-                <li key={`host-${href.hostId}`}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeleteTarget(null);
-                      openSshHostsDrawer({ focusHostId: href.hostId });
-                    }}
-                    title={zh ? "打开 SSH 主机面板解除绑定" : "Open SSH Hosts to unlink"}
-                    className="flex w-full items-center justify-between gap-2 min-w-0 rounded-md border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:border-sky-500/45 hover:bg-sky-500/[0.12] cursor-pointer transition-colors"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            {hasCommittedOnlyRefs && (
+              <div className="space-y-2">
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {zh
+                      ? "磁盘上已生效的配置仍在引用该密钥（你已在草稿中解除引用）。请先点击顶部「待应用」写入变更后再删除此密钥。"
+                      : "The applied configuration on disk still references this key (already unlinked in your draft). Apply your pending draft changes first before deleting this key."}
+                  </span>
+                </div>
+                <ul className="max-h-36 space-y-1.5 overflow-y-auto pl-1 pr-1">
+                  {committedOnlyProfileRefs.map((ref) => (
+                    <li
+                      key={`committed-${ref.profileId}-${ref.endpointId}`}
+                      className="flex items-center gap-2 min-w-0 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[12px]"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: ref.profileColor }}
+                      />
+                      <span className="font-medium truncate max-w-[140px]">{ref.profileName}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
+                        ({ref.endpointLabel})
+                      </span>
+                    </li>
+                  ))}
+                  {committedOnlyHostRefs.map((href) => (
+                    <li
+                      key={`committed-host-${href.hostId}`}
+                      className="flex items-center gap-2 min-w-0 rounded-md border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-1.5 text-[12px]"
+                    >
                       <Server className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
                       <span className="font-medium truncate max-w-[140px]">{href.hostName}</span>
                       <span className="font-mono text-[11px] text-muted-foreground truncate min-w-0">
                         (ssh {href.alias})
                       </span>
-                    </span>
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : deleteTarget ? (
-          <div className="space-y-3 text-[12.5px]">
-            {deleteTarget.externalHostReferences.length > 0 && (
-              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-300">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {hasExternalRefs && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
                   {zh
-                    ? `注意：此密钥仍在 ~/.ssh/config 托管块外的手工 Host（${deleteTarget.externalHostReferences.join(", ")}）中被引用，删除后那些连接将无法认证。`
-                    : `Note: this key is referenced by unmanaged ~/.ssh/config Host(s): ${deleteTarget.externalHostReferences.join(", ")}.`}
+                    ? `此密钥正被 ~/.ssh/config 托管块外的手工 Host（${deleteTarget.externalHostReferences.join(", ")}）引用，请先在外部 ~/.ssh/config 中移除引用后再删除。`
+                    : `This key is referenced by unmanaged ~/.ssh/config Host(s) (${deleteTarget.externalHostReferences.join(", ")}). Remove those external references before deleting this key.`}
                 </span>
               </div>
             )}
+          </div>
+        ) : deleteTarget ? (
+          <div className="space-y-3 text-[12.5px]">
             <p className="text-muted-foreground">{t.keys.deletePrompt}</p>
             <div className="rounded border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-[12px] font-semibold break-all">
               {deleteTarget.filename}
@@ -2414,6 +2544,8 @@ export function KeysPage({
           </div>
         ) : null}
       </Modal>
+        );
+      })()}
     </div>
   );
 }

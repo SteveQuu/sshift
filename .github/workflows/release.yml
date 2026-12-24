@@ -16,7 +16,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -25,6 +25,8 @@ concurrency:
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: release-create
       cancel-in-progress: false
@@ -86,7 +88,10 @@ jobs:
               echo "Release ${TAG} (id=${RELEASE_ID}) is already published (draft=${IS_DRAFT}); refusing to overwrite assets" >&2
               exit 1
             fi
-            echo "Reusing existing draft release id=${RELEASE_ID} for ${TAG}"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -f target_commitish="$GITHUB_SHA" \
+              -F prerelease="$IS_PRERELEASE" > /dev/null
+            echo "Reusing existing draft release id=${RELEASE_ID} for ${TAG} (updated target_commitish=${GITHUB_SHA}, prerelease=${IS_PRERELEASE})"
           else
             BODY_FILE="$(mktemp)"
             cat <<EOF > "$BODY_FILE"
@@ -168,6 +173,9 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Run Rust unit & integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -222,6 +230,8 @@ jobs:
   publish-updater-manifest:
     needs: [create-release, build-tauri]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: release-publish-${{ needs.create-release.outputs.tag }}
       cancel-in-progress: false

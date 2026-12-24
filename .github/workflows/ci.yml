@@ -17,6 +17,9 @@ on:
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
@@ -26,10 +29,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
 
       - uses: pnpm/action-setup@v4
         with:
@@ -42,6 +56,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -54,8 +70,11 @@ jobs:
       - name: Typecheck & build frontend
         run: pnpm build
 
+      - name: Run frontend unit tests
+        run: pnpm test
+
       - name: Run Rust unit & integration tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Check Rust binary compiles cleanly
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: Lint Rust code with Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

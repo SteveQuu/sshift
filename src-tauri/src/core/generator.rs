@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::core::managed_block::{
     strip_line_ranges, upsert_managed_block, validate_managed_block_markers,
 };
-use crate::core::parser::{contract_tilde, parse_gitconfig, sanitize_profile_id};
+use crate::core::parser::{contract_tilde, expand_tilde, parse_gitconfig, sanitize_profile_id};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     GitIncludeRule, ManagedConfig, MatchScope, Profile, ProtectionMode, Protocol, RouteStrategy,
@@ -121,10 +121,11 @@ fn target_hosts_for_endpoint(ep: &SshEndpoint, include_hostname_always: bool) ->
     let mut seen = HashSet::new();
     let hn = ep.hostname.trim().to_string();
     let has_non_empty_alias = ep.aliases.iter().any(|a| !a.trim().is_empty());
-    if !hn.is_empty() && (include_hostname_always || ep.is_default_host || !has_non_empty_alias) {
-        if seen.insert(hn.to_lowercase()) {
-            out.push((hn, false));
-        }
+    if !hn.is_empty()
+        && (include_hostname_always || ep.is_default_host || !has_non_empty_alias)
+        && seen.insert(hn.to_lowercase())
+    {
+        out.push((hn, false));
     }
     for alias in &ep.aliases {
         let a = alias.trim().to_string();
@@ -194,6 +195,38 @@ pub fn build_endpoint_ssh_command(key_path: &str, port: u16) -> AppResult<String
     Ok(cmd)
 }
 
+/// Build a full `core.sshCommand` string for an endpoint, preserving `ProxyJump`, `ProxyCommand`,
+/// `AddKeysToAgent`, and macOS `UseKeychain` so `SshCommand` profiles match `SshAlias` behavior.
+pub fn build_endpoint_ssh_command_for_endpoint(ep: &SshEndpoint) -> AppResult<String> {
+    let mut cmd = build_endpoint_ssh_command(&ep.key_path, ep.port)?;
+    if ep.add_keys_to_agent {
+        cmd.push_str(" -o AddKeysToAgent=yes");
+    }
+    #[cfg(target_os = "macos")]
+    if ep.use_keychain {
+        cmd.push_str(" -o IgnoreUnknown=UseKeychain -o UseKeychain=yes");
+    }
+    if let Some(pj) = ep.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if contains_control_chars(pj) {
+            return Err(AppError::Validation(
+                "Invalid ProxyJump value for core.sshCommand".to_string(),
+            ));
+        }
+        cmd.push_str(" -o ");
+        cmd.push_str(&quote_posix_shell_arg(&format!("ProxyJump={pj}")));
+    }
+    if let Some(pc) = ep.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if contains_control_chars(pc) {
+            return Err(AppError::Validation(
+                "Invalid ProxyCommand value for core.sshCommand".to_string(),
+            ));
+        }
+        cmd.push_str(" -o ");
+        cmd.push_str(&quote_posix_shell_arg(&format!("ProxyCommand={pc}")));
+    }
+    Ok(cmd)
+}
+
 #[derive(Debug, Clone)]
 pub struct InsteadOfEntry {
     pub profile_id: String,
@@ -257,7 +290,7 @@ pub fn collect_instead_of_entries(config: &ManagedConfig) -> Vec<InsteadOfEntry>
                                 });
                             }
                             if has_ssh {
-                                let from = if ep.port != 22 {
+                                let from = if ep.port != 22 && ep.port != 0 {
                                     format!("ssh://{user}@{hn}:{}/{val}/", ep.port)
                                 } else {
                                     format!("ssh://{user}@{hn}/{val}/")
@@ -282,7 +315,7 @@ pub fn collect_instead_of_entries(config: &ManagedConfig) -> Vec<InsteadOfEntry>
                                 });
                             }
                             if has_ssh {
-                                let from = if ep.port != 22 {
+                                let from = if ep.port != 22 && ep.port != 0 {
                                     format!("ssh://{user}@{hn}:{}/{val}.git", ep.port)
                                 } else {
                                     format!("ssh://{user}@{hn}/{val}.git")
@@ -317,7 +350,31 @@ pub fn collect_instead_of_entries(config: &ManagedConfig) -> Vec<InsteadOfEntry>
 ///
 /// If `config.rule_order` is non-empty (set via drag-and-drop reordering), known rules
 /// follow the user's explicit order and any newly added rules follow by specificity.
+fn gitdir_specificity(pattern: &str, home_dir: Option<&Path>) -> (usize, usize) {
+    let expanded = if let Some(h) = home_dir {
+        expand_tilde(pattern, h).to_string_lossy().replace('\\', "/")
+    } else if let Some(h) = dirs::home_dir() {
+        expand_tilde(pattern, &h).to_string_lossy().replace('\\', "/")
+    } else {
+        normalize_gitdir_path(pattern)
+    };
+    let norm = normalize_gitdir_path(&expanded);
+    let segments = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "**" && *s != "*")
+        .count();
+    (segments, norm.len())
+}
+
+#[cfg(test)]
 pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
+    compile_rules_with_home(config, None)
+}
+
+pub fn compile_rules_with_home(
+    config: &ManagedConfig,
+    home_dir: Option<&Path>,
+) -> Vec<GitIncludeRule> {
     let disabled_set: HashSet<&str> = config
         .disabled_rule_conditions
         .iter()
@@ -326,15 +383,20 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
 
     struct StagedRule {
         tier: u8,
-        gitdir_len: usize,
+        depth: usize,
+        spec_len: usize,
         seq: usize,
         rule: GitIncludeRule,
     }
 
     let mut staged: Vec<StagedRule> = Vec::new();
     let mut seq_counter = 0usize;
+    let mut seen_by_profile: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
 
     let mut push_rule = |tier: u8,
+                         depth: usize,
+                         spec_len: usize,
                          profile: &Profile,
                          scope_id: Option<String>,
                          kind: RuleKind,
@@ -353,14 +415,10 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
             && enabled
             && !disabled_set.contains(condition.as_str())
             && !disabled_set.contains(sort_key.as_str());
-        let gitdir_len = if kind == RuleKind::Gitdir {
-            pattern.len()
-        } else {
-            0
-        };
         staged.push(StagedRule {
             tier,
-            gitdir_len,
+            depth,
+            spec_len,
             seq: seq_counter,
             rule: GitIncludeRule {
                 id: format!("rule-{}-{}", pid, seq_counter),
@@ -377,6 +435,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                 auto_generated,
                 external: false,
                 after_managed_block: false,
+                resolved_name: None,
+                resolved_email: None,
                 enabled: is_enabled,
                 order_index: seq_counter,
             },
@@ -385,7 +445,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
     };
 
     for profile in &config.profiles {
-        let mut seen = HashSet::new();
+        let seen = seen_by_profile.entry(profile.id.clone()).or_default();
         for scope in &profile.scopes {
             if scope.kind == ScopeKind::Gitdir {
                 for raw_dir in &scope.values {
@@ -394,8 +454,11 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                         continue;
                     }
                     let cond = format!("gitdir/i:{norm}");
+                    let (depth, spec_len) = gitdir_specificity(&norm, home_dir);
                     push_rule(
                         0,
+                        depth,
+                        spec_len,
                         profile,
                         Some(scope.id.clone()),
                         RuleKind::Gitdir,
@@ -404,7 +467,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                         None,
                         true,
                         scope.enabled,
-                        &mut seen,
+                        seen,
                     );
                 }
                 continue;
@@ -431,13 +494,15 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                         let hosts = target_hosts_for_endpoint(ep, false);
                         for (host, is_alias) in hosts {
                             if has_ssh {
-                                let pat = if !is_alias && port != 22 {
+                                let pat = if !is_alias && port != 22 && port != 0 {
                                     format!("ssh://{user}@{host}:{port}/**")
                                 } else {
                                     format!("ssh://{user}@{host}/**")
                                 };
                                 push_rule(
                                     1,
+                                    0,
+                                    0,
                                     profile,
                                     Some(scope.id.clone()),
                                     RuleKind::RemoteUrl,
@@ -446,13 +511,15 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     Some(Protocol::Ssh),
                                     true,
                                     scope.enabled,
-                                    &mut seen,
+                                    seen,
                                 );
                             }
                             if has_scp {
                                 let pat = format!("{user}@{host}:*/**");
                                 push_rule(
                                     1,
+                                    0,
+                                    0,
                                     profile,
                                     Some(scope.id.clone()),
                                     RuleKind::RemoteUrl,
@@ -461,13 +528,15 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     Some(Protocol::Scp),
                                     true,
                                     scope.enabled,
-                                    &mut seen,
+                                    seen,
                                 );
                             }
                             if has_https && !is_alias && !hn.is_empty() {
                                 let pat = format!("https://{hn}/**");
                                 push_rule(
                                     1,
+                                    0,
+                                    0,
                                     profile,
                                     Some(scope.id.clone()),
                                     RuleKind::RemoteUrl,
@@ -476,12 +545,14 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     Some(Protocol::Https),
                                     true,
                                     scope.enabled,
-                                    &mut seen,
+                                    seen,
                                 );
-                                if port != 22 && port != 443 && port != 80 {
+                                if port != 22 && port != 0 && port != 443 && port != 80 {
                                     let pat_port = format!("https://{hn}:{port}/**");
                                     push_rule(
                                         1,
+                                        0,
+                                        0,
                                         profile,
                                         Some(scope.id.clone()),
                                         RuleKind::RemoteUrl,
@@ -490,7 +561,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                         Some(Protocol::Https),
                                         true,
                                         scope.enabled,
-                                        &mut seen,
+                                        seen,
                                     );
                                 }
                             }
@@ -506,6 +577,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                 let pat = format!("ssh://{user}@{a}/**");
                                 push_rule(
                                     2,
+                                    0,
+                                    0,
                                     profile,
                                     Some(scope.id.clone()),
                                     RuleKind::RemoteUrl,
@@ -514,13 +587,15 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     Some(Protocol::Ssh),
                                     true,
                                     scope.enabled,
-                                    &mut seen,
+                                    seen,
                                 );
                             }
                             if has_scp {
                                 let pat = format!("{user}@{a}:*/**");
                                 push_rule(
                                     2,
+                                    0,
+                                    0,
                                     profile,
                                     Some(scope.id.clone()),
                                     RuleKind::RemoteUrl,
@@ -529,7 +604,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     Some(Protocol::Scp),
                                     true,
                                     scope.enabled,
-                                    &mut seen,
+                                    seen,
                                 );
                             }
                         }
@@ -538,15 +613,22 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                         let hosts = target_hosts_for_endpoint(ep, true);
                         for raw_owner in &scope.values {
                             for owner in case_variants(raw_owner, scope.case_insensitive_variants) {
+                                let owner_depth = owner
+                                    .split('/')
+                                    .filter(|s| !s.is_empty())
+                                    .count();
+                                let owner_len = owner.len();
                                 for (host, is_alias) in &hosts {
                                     if has_ssh {
-                                        let pat = if !*is_alias && port != 22 {
+                                        let pat = if !*is_alias && port != 22 && port != 0 {
                                             format!("ssh://{user}@{host}:{port}/{owner}/**")
                                         } else {
                                             format!("ssh://{user}@{host}/{owner}/**")
                                         };
                                         push_rule(
                                             3,
+                                            owner_depth,
+                                            owner_len,
                                             profile,
                                             Some(scope.id.clone()),
                                             RuleKind::RemoteUrl,
@@ -555,13 +637,15 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                             Some(Protocol::Ssh),
                                             true,
                                             scope.enabled,
-                                            &mut seen,
+                                            seen,
                                         );
                                     }
                                     if has_scp {
                                         let pat = format!("{user}@{host}:{owner}/**");
                                         push_rule(
                                             3,
+                                            owner_depth,
+                                            owner_len,
                                             profile,
                                             Some(scope.id.clone()),
                                             RuleKind::RemoteUrl,
@@ -570,7 +654,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                             Some(Protocol::Scp),
                                             true,
                                             scope.enabled,
-                                            &mut seen,
+                                            seen,
                                         );
                                     }
                                 }
@@ -578,6 +662,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     let pat = format!("https://{hn}/{owner}/**");
                                     push_rule(
                                         3,
+                                        owner_depth,
+                                        owner_len,
                                         profile,
                                         Some(scope.id.clone()),
                                         RuleKind::RemoteUrl,
@@ -586,7 +672,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                         Some(Protocol::Https),
                                         true,
                                         scope.enabled,
-                                        &mut seen,
+                                        seen,
                                     );
                                 }
                             }
@@ -603,7 +689,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                             for repo in case_variants(stripped, scope.case_insensitive_variants) {
                                 for (host, is_alias) in &hosts {
                                     if has_ssh {
-                                        let base = if !*is_alias && port != 22 {
+                                        let base = if !*is_alias && port != 22 && port != 0 {
                                             format!("ssh://{user}@{host}:{port}/{repo}")
                                         } else {
                                             format!("ssh://{user}@{host}/{repo}")
@@ -611,6 +697,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                         for pat in [base.clone(), format!("{base}.git")] {
                                             push_rule(
                                                 4,
+                                                0,
+                                                0,
                                                 profile,
                                                 Some(scope.id.clone()),
                                                 RuleKind::RemoteUrl,
@@ -619,7 +707,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                                 Some(Protocol::Ssh),
                                                 true,
                                                 scope.enabled,
-                                                &mut seen,
+                                                seen,
                                             );
                                         }
                                     }
@@ -628,6 +716,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                         for pat in [base.clone(), format!("{base}.git")] {
                                             push_rule(
                                                 4,
+                                                0,
+                                                0,
                                                 profile,
                                                 Some(scope.id.clone()),
                                                 RuleKind::RemoteUrl,
@@ -636,7 +726,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                                 Some(Protocol::Scp),
                                                 true,
                                                 scope.enabled,
-                                                &mut seen,
+                                                seen,
                                             );
                                         }
                                     }
@@ -646,6 +736,8 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                     for pat in [base.clone(), format!("{base}.git")] {
                                         push_rule(
                                             4,
+                                            0,
+                                            0,
                                             profile,
                                             Some(scope.id.clone()),
                                             RuleKind::RemoteUrl,
@@ -654,7 +746,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                                             Some(Protocol::Https),
                                             true,
                                             scope.enabled,
-                                            &mut seen,
+                                            seen,
                                         );
                                     }
                                 }
@@ -688,15 +780,24 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                     (format!("hasconfig:remote.*.url:{p}"), p, proto)
                 }
             };
+            let seen = seen_by_profile.entry(profile.id.clone()).or_default();
+            if !seen.insert(cond.clone()) {
+                continue;
+            }
             let sort_key = rule_sort_key(&profile.id, &cond);
-            let gitdir_len = if cr.kind == RuleKind::Gitdir {
-                pat.len()
+            let (depth, spec_len) = if cr.kind == RuleKind::Gitdir {
+                gitdir_specificity(&pat, home_dir)
             } else {
-                0
+                (0, 0)
             };
+            let is_enabled = profile.enabled
+                && cr.enabled
+                && !disabled_set.contains(cond.as_str())
+                && !disabled_set.contains(sort_key.as_str());
             staged.push(StagedRule {
                 tier: 5,
-                gitdir_len,
+                depth,
+                spec_len,
                 seq: seq_counter,
                 rule: GitIncludeRule {
                     id: cr.id.clone(),
@@ -713,7 +814,9 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                     auto_generated: false,
                     external: false,
                     after_managed_block: false,
-                    enabled: profile.enabled && cr.enabled,
+                    resolved_name: None,
+                    resolved_email: None,
+                    enabled: is_enabled,
                     order_index: seq_counter,
                 },
             });
@@ -722,7 +825,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
     }
 
     if config.rule_order.is_empty() {
-        staged.sort_by_key(|s| (s.tier, s.gitdir_len, s.seq));
+        staged.sort_by_key(|s| (s.tier, s.depth, s.spec_len, s.seq));
     } else {
         let order_map: std::collections::HashMap<&str, usize> = config
             .rule_order
@@ -736,7 +839,7 @@ pub fn compile_rules(config: &ManagedConfig) -> Vec<GitIncludeRule> {
                 .or_else(|| order_map.get(s.rule.condition.as_str()))
                 .copied()
                 .unwrap_or(usize::MAX);
-            (explicit, s.tier, s.gitdir_len, s.seq)
+            (explicit, s.tier, s.depth, s.spec_len, s.seq)
         });
     }
 
@@ -793,7 +896,7 @@ pub fn generate_ssh_managed_inner(config: &ManagedConfig) -> String {
                 ep.user.trim()
             };
             lines.push(format!("    User {user}"));
-            if ep.port != 22 {
+            if ep.port != 22 && ep.port != 0 {
                 lines.push(format!("    Port {}", ep.port));
             }
             if !ep.key_path.trim().is_empty() {
@@ -1019,7 +1122,7 @@ pub fn generate_identity_file(profile: &Profile) -> String {
 
     if profile.route_strategy == RouteStrategy::SshCommand {
         if let Some(ep) = profile.endpoints.first() {
-            if let Ok(cmd) = build_endpoint_ssh_command(&ep.key_path, ep.port) {
+            if let Ok(cmd) = build_endpoint_ssh_command_for_endpoint(ep) {
                 let escaped = escape_git_ini_double_quoted(&cmd);
                 lines.push(String::new());
                 lines.push("[core]".to_string());
@@ -1135,8 +1238,8 @@ pub fn reject_if_contains_private_key(text: &str) -> AppResult<()> {
 }
 
 /// Parse & merge/replace a JSON rule pack without modifying disk (caller presents Diff preview).
-/// Strips `proxy_command` from imported endpoints to prevent untrusted packs from injecting
-/// arbitrary shell commands via OpenSSH `ProxyCommand`.
+/// Strips `proxy_command` and `proxy_jump` from imported endpoints/hosts and drops non-HTTPS
+/// `custom_key_settings_url` values so untrusted packs cannot inject shell commands or redirect SSH traffic.
 pub fn prepare_rule_pack_import(
     current: &ManagedConfig,
     raw_json: &str,
@@ -1156,10 +1259,21 @@ pub fn prepare_rule_pack_import(
     for profile in &mut pack.profiles {
         for ep in &mut profile.endpoints {
             ep.proxy_command = None;
+            ep.proxy_jump = None;
+            if let Some(ref url) = ep.custom_key_settings_url {
+                let trimmed = url.trim();
+                if trimmed.is_empty()
+                    || contains_control_chars(trimmed)
+                    || !trimmed.to_ascii_lowercase().starts_with("https://")
+                {
+                    ep.custom_key_settings_url = None;
+                }
+            }
         }
     }
     for host in &mut pack.ssh_hosts {
         host.proxy_command = None;
+        host.proxy_jump = None;
     }
 
     let total_in_pack = pack.profiles.len();
@@ -1206,6 +1320,43 @@ pub fn prepare_rule_pack_import(
                 .iter()
                 .map(|p| sanitize_profile_id(&p.id))
                 .collect();
+            let mut used_ep_ids: HashSet<String> = merged
+                .profiles
+                .iter()
+                .flat_map(|p| p.endpoints.iter().map(|e| e.id.clone()))
+                .filter(|id| !id.trim().is_empty())
+                .collect();
+            let mut used_scope_ids: HashSet<String> = merged
+                .profiles
+                .iter()
+                .flat_map(|p| p.scopes.iter().map(|s| s.id.clone()))
+                .filter(|id| !id.trim().is_empty())
+                .collect();
+            let mut used_cr_ids: HashSet<String> = merged
+                .custom_rules
+                .iter()
+                .map(|c| c.id.clone())
+                .filter(|id| !id.trim().is_empty())
+                .collect();
+
+            let alloc_unique_id = |base: &str, used: &mut HashSet<String>| -> String {
+                let clean = if base.trim().is_empty() {
+                    "item".to_string()
+                } else {
+                    base.trim().to_string()
+                };
+                if used.insert(clean.clone()) {
+                    return clean;
+                }
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{clean}-{n}");
+                    if used.insert(cand.clone()) {
+                        return cand;
+                    }
+                    n += 1;
+                }
+            };
 
             for mut incoming in pack.profiles {
                 let orig_id = incoming.id.clone();
@@ -1233,6 +1384,27 @@ pub fn prepare_rule_pack_import(
                 used_ids.insert(final_id.clone());
                 id_remap.insert(orig_id, final_id.clone());
                 incoming.id = final_id;
+
+                // Remap colliding endpoint IDs & update referencing scope.endpoint_id
+                let mut ep_remap: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for ep in &mut incoming.endpoints {
+                    let old_eid = ep.id.clone();
+                    let new_eid = alloc_unique_id(&old_eid, &mut used_ep_ids);
+                    if new_eid != old_eid {
+                        ep_remap.insert(old_eid, new_eid.clone());
+                        ep.id = new_eid;
+                    }
+                }
+                for sc in &mut incoming.scopes {
+                    sc.id = alloc_unique_id(&sc.id, &mut used_scope_ids);
+                    if let Some(ref eid) = sc.endpoint_id {
+                        if let Some(mapped) = ep_remap.get(eid) {
+                            sc.endpoint_id = Some(mapped.clone());
+                        }
+                    }
+                }
+
                 added_profiles.push(incoming.name.clone());
                 merged.profiles.push(incoming);
             }
@@ -1247,10 +1419,31 @@ pub fn prepare_rule_pack_import(
                         && e.pattern.eq_ignore_ascii_case(&cr.pattern)
                 });
                 if !exists {
+                    cr.id = alloc_unique_id(&cr.id, &mut used_cr_ids);
                     merged.custom_rules.push(cr);
                     added_custom_rules += 1;
                 }
             }
+
+            if !pack.rule_order.is_empty() {
+                let mut existing_order: HashSet<String> =
+                    merged.rule_order.iter().cloned().collect();
+                for entry in pack.rule_order {
+                    let remapped = if let Some((pid, cond)) = entry.split_once("::") {
+                        if let Some(new_pid) = id_remap.get(pid) {
+                            format!("{new_pid}::{cond}")
+                        } else {
+                            entry
+                        }
+                    } else {
+                        entry
+                    };
+                    if existing_order.insert(remapped.clone()) {
+                        merged.rule_order.push(remapped);
+                    }
+                }
+            }
+
             let mut used_host_ids: HashSet<String> = merged
                 .ssh_hosts
                 .iter()
@@ -1353,6 +1546,17 @@ impl PathContext {
     }
 }
 
+fn reject_symlink_path(path: &Path, display_path: &str) -> AppResult<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::Validation(format!(
+                "{display_path} is a symbolic link; SSHift does not overwrite symlinked config files to protect dotfile managers. Replace it with a regular file before applying."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build the complete planned set of native file writes/deletions without mutating disk.
 pub fn build_apply_plan(
     paths: &PathContext,
@@ -1360,10 +1564,14 @@ pub fn build_apply_plan(
     previous_managed_ids: &[String],
     strip: Option<&StripInstructions>,
 ) -> AppResult<(Vec<PlannedFile>, Vec<GitIncludeRule>)> {
-    let compiled_rules = compile_rules(config);
+    let compiled_rules = compile_rules_with_home(config, Some(&paths.home_dir));
     let mut planned = Vec::new();
 
     // 1. ~/.ssh/config
+    reject_symlink_path(
+        &paths.ssh_config_path,
+        &paths.display_path(&paths.ssh_config_path),
+    )?;
     let orig_ssh = read_optional_utf8(&paths.ssh_config_path)?;
     if let Some(ref text) = orig_ssh {
         validate_managed_block_markers(text)?;
@@ -1391,6 +1599,10 @@ pub fn build_apply_plan(
     });
 
     // 2. ~/.gitconfig
+    reject_symlink_path(
+        &paths.gitconfig_path,
+        &paths.display_path(&paths.gitconfig_path),
+    )?;
     let orig_git = read_optional_utf8(&paths.gitconfig_path)?;
     if let Some(ref text) = orig_git {
         validate_managed_block_markers(text)?;
@@ -1431,6 +1643,10 @@ pub fn build_apply_plan(
     });
 
     // 3. ~/.gitconfig.d/<profile_id> (active & strictly persisted previously managed IDs)
+    reject_symlink_path(
+        &paths.gitconfig_d_dir,
+        &paths.display_path(&paths.gitconfig_d_dir),
+    )?;
     let mut desired_files: BTreeMap<String, String> = BTreeMap::new();
     for profile in config.profiles.iter().filter(|p| p.enabled) {
         let pid = sanitize_profile_id(&profile.id);
@@ -1447,6 +1663,7 @@ pub fn build_apply_plan(
 
     for pid in sorted_ids {
         let file_path = paths.gitconfig_d_dir.join(&pid);
+        reject_symlink_path(&file_path, &paths.display_path(&file_path))?;
         let original = read_optional_utf8(&file_path)?;
         let proposed = desired_files.get(&pid).cloned();
         // Only delete if it currently exists AND bears the SSHift generated marker.
@@ -1770,6 +1987,8 @@ mod tests {
         let mut cfg = sample_config();
         cfg.profiles[0].route_strategy = RouteStrategy::SshCommand;
         cfg.profiles[0].endpoints[0].key_path = "/Users/o'neil/.ssh/my key".to_string();
+        cfg.profiles[0].endpoints[0].add_keys_to_agent = false;
+        cfg.profiles[0].endpoints[0].use_keychain = false;
         let raw_cmd =
             build_endpoint_ssh_command(&cfg.profiles[0].endpoints[0].key_path, 22).unwrap();
         assert_eq!(
@@ -1780,6 +1999,127 @@ mod tests {
         assert!(id_file.contains(
             "\tsshCommand = \"ssh -i '/Users/o'\\\\''neil/.ssh/my key' -o IdentitiesOnly=yes\""
         ));
+
+        // Verify ProxyJump, ProxyCommand, AddKeysToAgent are preserved in SshCommand
+        cfg.profiles[0].endpoints[0].add_keys_to_agent = true;
+        cfg.profiles[0].endpoints[0].proxy_jump = Some("bastion-1".to_string());
+        cfg.profiles[0].endpoints[0].proxy_command = Some("nc -X 5 %h %p".to_string());
+        let full_cmd = build_endpoint_ssh_command_for_endpoint(&cfg.profiles[0].endpoints[0]).unwrap();
+        assert!(full_cmd.contains("-o AddKeysToAgent=yes"));
+        assert!(full_cmd.contains("-o 'ProxyJump=bastion-1'"));
+        assert!(full_cmd.contains("-o 'ProxyCommand=nc -X 5 %h %p'"));
+    }
+
+    #[test]
+    fn sorts_gitdir_by_expanded_depth_and_owner_group_by_segments_and_disables_custom_rules() {
+        let home = Path::new("/Users/alice");
+        let mut cfg = sample_config();
+        // Add parent absolute path AFTER child tilde path — expanded depth must still place parent first
+        cfg.profiles[0].scopes = vec![
+            MatchScope {
+                id: "s-dirs".to_string(),
+                endpoint_id: None,
+                kind: ScopeKind::Gitdir,
+                values: vec![
+                    "~/work/sub/".to_string(),
+                    "/Users/alice/work/".to_string(),
+                ],
+                protocols: vec![],
+                case_insensitive_variants: false,
+                auto_rewrite_url: false,
+                enabled: true,
+            },
+            MatchScope {
+                id: "s-owners".to_string(),
+                endpoint_id: Some("ep1".to_string()),
+                kind: ScopeKind::OwnerGroup,
+                values: vec!["company/backend".to_string(), "company".to_string()],
+                protocols: vec![Protocol::Scp],
+                case_insensitive_variants: false,
+                auto_rewrite_url: false,
+                enabled: true,
+            },
+        ];
+        cfg.custom_rules.push(crate::models::CustomRule {
+            id: "cr-dis".to_string(),
+            profile_id: "personal".to_string(),
+            kind: RuleKind::RemoteUrl,
+            pattern: "git@custom.example.com:team/**".to_string(),
+            enabled: true,
+        });
+        cfg.disabled_rule_conditions
+            .push("hasconfig:remote.*.url:git@custom.example.com:team/**".to_string());
+
+        let rules = compile_rules_with_home(&cfg, Some(home));
+        let idx_parent = rules
+            .iter()
+            .position(|r| r.pattern == "/Users/alice/work/")
+            .unwrap();
+        let idx_child = rules.iter().position(|r| r.pattern == "~/work/sub/").unwrap();
+        assert!(idx_parent < idx_child);
+
+        let idx_group = rules
+            .iter()
+            .position(|r| r.pattern == "git@github.com:company/**")
+            .unwrap();
+        let idx_subgroup = rules
+            .iter()
+            .position(|r| r.pattern == "git@github.com:company/backend/**")
+            .unwrap();
+        assert!(idx_group < idx_subgroup);
+
+        let custom = rules
+            .iter()
+            .find(|r| r.id == "cr-dis")
+            .expect("custom rule present");
+        assert!(!custom.enabled);
+    }
+
+    #[test]
+    fn rule_pack_merge_dedups_endpoint_ids_strips_proxy_jump_and_merges_rule_order() {
+        let mut existing = sample_config();
+        let mut incoming_cfg = sample_config();
+        incoming_cfg.profiles[0].git_user_email = "bob@example.com".to_string();
+        incoming_cfg.profiles[0].endpoints[0].proxy_jump = Some("evil@jump.example".to_string());
+        incoming_cfg.profiles[0].endpoints[0].custom_key_settings_url =
+            Some("http://insecure.example/keys".to_string());
+        incoming_cfg.rule_order = vec!["personal::gitdir/i:C:/Projects/personal/".to_string()];
+
+        let pack = build_rule_pack(&incoming_cfg, Path::new("/Users/alice"), "0.1.14");
+        let json = serde_json::to_string(&pack).unwrap();
+        let plan = prepare_rule_pack_import(&existing, &json, RulePackImportMode::Merge).unwrap();
+        assert_eq!(plan.next_config.profiles.len(), 2);
+        let added = &plan.next_config.profiles[1];
+        assert_eq!(added.id, "personal-2");
+        assert_ne!(added.endpoints[0].id, existing.profiles[0].endpoints[0].id);
+        assert_eq!(
+            added.scopes[0].endpoint_id.as_deref(),
+            Some(added.endpoints[0].id.as_str())
+        );
+        assert_eq!(added.endpoints[0].proxy_jump, None);
+        assert_eq!(added.endpoints[0].custom_key_settings_url, None);
+        assert!(plan
+            .next_config
+            .rule_order
+            .contains(&"personal-2::gitdir/i:C:/Projects/personal/".to_string()));
+        // Also ensure existing stays unchanged
+        existing.profiles[0].endpoints[0].proxy_jump = None;
+        assert_eq!(existing.profiles.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_apply_plan_rejects_symlinked_config_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+        std::fs::create_dir_all(&ctx.home_dir).unwrap();
+        let real_git = tmp.path().join("dotfiles_gitconfig");
+        std::fs::write(&real_git, "[user]\n\tname = Dot\n").unwrap();
+        std::os::unix::fs::symlink(&real_git, &ctx.gitconfig_path).unwrap();
+
+        let err = build_apply_plan(&ctx, &sample_config(), &[], None).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION_ERROR");
+        assert!(err.to_string().contains("symbolic link"));
     }
 
     #[test]

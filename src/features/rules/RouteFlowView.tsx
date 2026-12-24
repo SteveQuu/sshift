@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { PlatformIcon } from "@/components/PlatformIcon";
 import { Badge, Button, Card, Input } from "@/components/ui";
-import { cn } from "@/lib/utils";
+import { cn, matchSshKeyMeta } from "@/lib/utils";
 import type {
   GitIncludeRule,
   ManagedConfig,
@@ -163,22 +163,7 @@ function formatProtocol(p: Protocol): string {
 }
 
 function matchKeyMeta(keyPath: string, keys: SshKeyMeta[], keyId?: string): SshKeyMeta | null {
-  if (keyId) {
-    const byId = keys.find((k) => k.id === keyId);
-    if (byId) return byId;
-  }
-  const trimmed = keyPath.trim();
-  if (!trimmed) return null;
-  const norm = normalizePathKey(trimmed);
-  const base = keyBasename(trimmed).toLowerCase();
-  return (
-    keys.find(
-      (k) =>
-        normalizePathKey(k.displayPath) === norm ||
-        normalizePathKey(k.path) === norm ||
-        k.filename.toLowerCase() === base,
-    ) ?? null
-  );
+  return matchSshKeyMeta(keys, keyId, keyPath) ?? null;
 }
 
 function toRuleSampleInput(r: GitIncludeRule): string {
@@ -280,10 +265,22 @@ export function RouteFlowView({
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const [canvasOverflowRight, setCanvasOverflowRight] = useState(false);
   const nodeElsRef = useRef(new Map<string, HTMLDivElement>());
   const nodeRefCallbacksRef = useRef(new Map<string, (el: HTMLDivElement | null) => void>());
   const samplesScrollRef = useRef<HTMLDivElement | null>(null);
   const [sampleScroll, setSampleScroll] = useState({ left: false, right: false });
+
+  const syncCanvasOverflow = useCallback(() => {
+    const el = canvasScrollRef.current;
+    if (!el) {
+      setCanvasOverflowRight(false);
+      return;
+    }
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setCanvasOverflowRight((prev) => (prev === right ? prev : right));
+  }, []);
 
   useEffect(() => {
     setHitsExpanded(false);
@@ -753,6 +750,15 @@ export function RouteFlowView({
     };
   }, [measureEdges, graph, traceSets, hitsExpanded]);
 
+  useEffect(() => {
+    const el = canvasScrollRef.current;
+    if (!el) return;
+    syncCanvasOverflow();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncCanvasOverflow) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [syncCanvasOverflow, graph]);
+
   const setNodeRef = useCallback((id: string) => {
     let cb = nodeRefCallbacksRef.current.get(id);
     if (!cb) {
@@ -1060,7 +1066,7 @@ export function RouteFlowView({
                     className={cn(
                       "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer max-w-[260px] xl:max-w-[340px]",
                       active
-                        ? "border-primary/60 bg-primary/10 text-primary font-medium"
+                        ? "border-accent-brand/60 bg-accent-brand/10 text-accent-brand font-medium"
                         : "border-border/80 bg-card/80 text-muted-foreground hover:text-foreground hover:border-foreground/25",
                     )}
                   >
@@ -1273,8 +1279,11 @@ export function RouteFlowView({
       )}
 
       {/* Breathable 4-column panoramic topology canvas */}
+      <div className="relative">
       <div
-        className="overflow-x-auto px-6 py-6"
+        ref={canvasScrollRef}
+        onScroll={syncCanvasOverflow}
+        className="table-scroll-x overflow-x-auto px-6 py-6"
         onClick={(e) => {
           if (e.target === e.currentTarget) setLockedNodeId(null);
         }}
@@ -1529,7 +1538,7 @@ export function RouteFlowView({
                             e.stopPropagation();
                             onOpenProfile(node.profileId);
                           }}
-                          className="rounded p-0.5 text-muted-foreground/60 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-muted hover:text-foreground transition-opacity cursor-pointer shrink-0"
+                          className="rounded p-0.5 text-muted-foreground/70 opacity-45 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:bg-muted hover:text-foreground transition-opacity cursor-pointer shrink-0"
                         >
                           <ArrowUpRight className="h-3 w-3" />
                         </button>
@@ -1695,7 +1704,7 @@ export function RouteFlowView({
                             e.stopPropagation();
                             onOpenKey(node.matchedKeyId!);
                           }}
-                          className="rounded p-0.5 text-muted-foreground/60 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-muted hover:text-foreground transition-opacity cursor-pointer shrink-0"
+                          className="rounded p-0.5 text-muted-foreground/70 opacity-45 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:bg-muted hover:text-foreground transition-opacity cursor-pointer shrink-0"
                         >
                           <ArrowUpRight className="h-3 w-3" />
                         </button>
@@ -1724,6 +1733,17 @@ export function RouteFlowView({
           </div>
         </div>
       </div>
+      {canvasOverflowRight && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 flex w-10 items-center justify-end bg-gradient-to-l from-card via-card/75 to-transparent pr-1.5"
+        >
+          <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-border/80 bg-card/90 text-muted-foreground shadow-xs">
+            <ChevronRight className="h-3 w-3" />
+          </span>
+        </div>
+      )}
+      </div>
 
       {/* Quiet legend footer */}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-border/70 bg-muted/15 px-5 py-2.5 text-[10.5px] text-muted-foreground">
@@ -1733,7 +1753,7 @@ export function RouteFlowView({
             {zh ? "路由关联" : "Route link"}
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-[2px] w-4 border-t-2 border-dashed border-primary" />
+            <span className="h-[2px] w-4 border-t-2 border-dashed border-accent-brand" />
             {zh ? "当前命中" : "Active trace"}
           </span>
           <span className="inline-flex items-center gap-1.5">

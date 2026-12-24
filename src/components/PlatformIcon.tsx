@@ -1,6 +1,7 @@
 import { Server } from "lucide-react";
 import sshiftIconUrl from "@/assets/sshift-icon.png";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/stores/appStore";
 import type { PlatformKind } from "@/types/models";
 
 /** High-DPI SSHift app icon matching the desktop bundle (.icns / .ico). */
@@ -68,12 +69,13 @@ export function PlatformBadge({
   platform: PlatformKind;
   className?: string;
 }) {
+  const { zh } = useI18n();
   const labels: Record<PlatformKind, string> = {
     github: "GitHub",
     gitlab: "GitLab",
     gitee: "Gitee",
     bitbucket: "Bitbucket",
-    custom: "Self-Hosted",
+    custom: zh ? "自建服务器" : "Self-Hosted",
   };
   return (
     <span

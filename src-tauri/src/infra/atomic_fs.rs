@@ -88,19 +88,7 @@ pub fn atomic_write_with_dir_mode(
         // Replace target atomically
         #[cfg(target_os = "windows")]
         {
-            if path.exists() {
-                let mut bak_os = temp_sibling_path(path).into_os_string();
-                bak_os.push(".bak");
-                let bak = PathBuf::from(bak_os);
-                fs::rename(path, &bak)?;
-                if let Err(e) = fs::rename(&tmp_path, path) {
-                    let _ = fs::rename(&bak, path);
-                    return Err(e.into());
-                }
-                let _ = fs::remove_file(&bak);
-            } else {
-                fs::rename(&tmp_path, path)?;
-            }
+            atomic_replace_windows(&tmp_path, path)?;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -114,6 +102,40 @@ pub fn atomic_write_with_dir_mode(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[cfg(target_os = "windows")]
+fn atomic_replace_windows(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let mut src: Vec<u16> = tmp_path.as_os_str().encode_wide().collect();
+    src.push(0);
+    let mut dst: Vec<u16> = target_path.as_os_str().encode_wide().collect();
+    dst.push(0);
+
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 pub fn load_store(paths: &PathContext) -> AppResult<Option<PersistedStore>> {

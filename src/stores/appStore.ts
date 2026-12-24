@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { dictionaries, resolveLocale, type Dict, type Locale } from "@/lib/i18n";
 import { api } from "@/lib/ipc";
-import { parseBackendError, uid } from "@/lib/utils";
+import { matchSshKeyMeta, parseBackendError, uid } from "@/lib/utils";
 import type {
   AppSettings,
   DiffPreview,
@@ -26,6 +26,7 @@ export interface ToastItem {
   id: string;
   kind: "success" | "error" | "info" | "warning";
   message: string;
+  durationMs?: number;
 }
 
 export interface TestTerminalEntry {
@@ -85,6 +86,7 @@ interface AppStoreState {
   terminalOpen: boolean;
   terminalCollapsed: boolean;
   terminalExpandedHeight: boolean;
+  terminalHeight: number;
   activeTerminalTab: "all" | string;
   applying: boolean;
   pendingDiff: PendingDiffDialog | null;
@@ -118,6 +120,7 @@ interface AppStoreState {
     createWithKey: { keyId: string; keyPath: string; suggestedName?: string } | null;
   };
   setKeyPurpose: (keyId: string, purpose: KeyPurpose | null) => Promise<boolean>;
+  syncKeyPurposeLocal: (keyId: string, purpose: KeyPurpose | null) => void;
   testSshHost: (hostId: string, opts?: { verbose?: boolean; silentToast?: boolean }) => Promise<SshTestResult | null>;
   navigateToConfigTab: (tab: "diff" | "viewer" | "snapshots") => void;
   consumePendingConfigTab: () => "diff" | "viewer" | "snapshots" | null;
@@ -131,7 +134,7 @@ interface AppStoreState {
   addToast: (kind: ToastItem["kind"], message: string) => void;
   removeToast: (id: string) => void;
 
-  loadBootstrap: (opts?: { preserveDraft?: boolean }) => Promise<void>;
+  loadBootstrap: (opts?: { preserveDraft?: boolean; clearLastTests?: boolean }) => Promise<void>;
   loadInstalledTerminals: (force?: boolean) => Promise<void>;
   refreshKeys: () => Promise<void>;
   setKeysFromCommand: (keys: SshKeyMeta[]) => void;
@@ -139,6 +142,7 @@ interface AppStoreState {
   /** Mutate draft config directly (used in full draft mode or previewing) */
   setDraftConfig: (next: ManagedConfig) => Promise<void>;
   discardDraft: () => Promise<void>;
+  clearPersistedDraftStorage: () => void;
 
   /**
    * Smart mutation entrypoint respecting the Compromise vs Full Draft write mode:
@@ -161,7 +165,7 @@ interface AppStoreState {
     strip?: StripInstructions | null;
     completeOnboarding?: boolean;
     onApplied?: () => void;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   closeDiffPreview: () => void;
   confirmPendingApply: () => Promise<boolean>;
 
@@ -178,7 +182,10 @@ interface AppStoreState {
   inspectEndpointTest: (profileId: string, endpointId: string, targetHost: string) => void;
   setActiveTerminalTab: (tab: "all" | string) => void;
   setTerminalCollapsed: (collapsed: boolean) => void;
+  setTerminalHeight: (height: number) => void;
   toggleTerminalExpandedHeight: () => void;
+  hideTestTerminal: () => void;
+  reopenTestTerminal: () => void;
   closeTestTerminal: () => void;
   clearTestLogs: () => void;
 }
@@ -195,7 +202,7 @@ const emptyConfig: ManagedConfig = {
   keyPurposes: {},
 };
 
-function normalizeConfig(cfg: ManagedConfig): ManagedConfig {
+export function normalizeConfig(cfg: ManagedConfig): ManagedConfig {
   return {
     ...cfg,
     sshHosts: cfg.sshHosts ?? [],
@@ -229,9 +236,157 @@ let bootstrapSeq = 0;
 let draftPreviewSeq = 0;
 let refreshKeysSeq = 0;
 let diffPreviewSeq = 0;
+let settingsSeq = 0;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
 const endpointTestSeq = new Map<string, number>();
 const hostTestSeq = new Map<string, number>();
+
+export const STAGED_DRAFT_STORAGE_KEY = "sshift.stagedDraft.v1";
+const TERMINAL_HEIGHT_STORAGE_KEY = "sshift.terminalHeight.v1";
+
+export type KeyValueStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function defaultLocalStorage(): KeyValueStorage | null {
+  return typeof window !== "undefined" ? window.localStorage : null;
+}
+
+function loadSavedTerminalHeight(): number {
+  if (typeof window === "undefined") return 156;
+  try {
+    const raw = window.localStorage.getItem(TERMINAL_HEIGHT_STORAGE_KEY);
+    const n = raw ? Number(raw) : NaN;
+    if (Number.isFinite(n) && n >= 96 && n <= 480) return Math.round(n);
+  } catch {
+    // ignore
+  }
+  return 156;
+}
+
+function saveTerminalHeight(h: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(TERMINAL_HEIGHT_STORAGE_KEY, String(Math.round(h)));
+  } catch {
+    // ignore
+  }
+}
+
+function canonicalKeyPurposes(map: Record<string, KeyPurpose> | undefined): string {
+  const entries = Object.entries(map ?? {})
+    .map(([k, v]) => [k.trim().toLowerCase(), v] as const)
+    .filter(([k]) => Boolean(k))
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
+
+export function applyKeyPurposeUpdate(
+  map: Record<string, KeyPurpose> | undefined,
+  keyId: string,
+  purpose: KeyPurpose | null,
+): Record<string, KeyPurpose> {
+  const targetLower = keyId.trim().toLowerCase();
+  const next: Record<string, KeyPurpose> = {};
+  for (const [k, v] of Object.entries(map ?? {})) {
+    if (k.trim().toLowerCase() !== targetLower) {
+      next[k] = v;
+    }
+  }
+  if (purpose && keyId.trim()) {
+    next[keyId.trim()] = purpose;
+  }
+  return next;
+}
+
+export function configFingerprint(cfg: ManagedConfig): string {
+  const norm = normalizeConfig(cfg);
+  return JSON.stringify({
+    ...norm,
+    keyPurposes: canonicalKeyPurposes(norm.keyPurposes),
+  });
+}
+
+export function savePersistedDraft(
+  committed: ManagedConfig,
+  draft: ManagedConfig,
+  storage: KeyValueStorage | null = defaultLocalStorage(),
+): void {
+  if (!storage) return;
+  try {
+    if (countDraftChanges(committed, draft) === 0) {
+      storage.removeItem(STAGED_DRAFT_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(
+      STAGED_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        baseFingerprint: configFingerprint(committed),
+        draftConfig: normalizeConfig(draft),
+      }),
+    );
+  } catch {
+    // Ignore storage quota or restricted webview errors
+  }
+}
+
+export function clearPersistedDraft(
+  storage: KeyValueStorage | null = defaultLocalStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(STAGED_DRAFT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPersistedDraft(
+  committed: ManagedConfig,
+  storage: KeyValueStorage | null = defaultLocalStorage(),
+): ManagedConfig | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STAGED_DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      baseFingerprint?: unknown;
+      draftConfig?: unknown;
+    };
+    if (
+      typeof parsed?.baseFingerprint !== "string" ||
+      parsed.baseFingerprint !== configFingerprint(committed) ||
+      typeof parsed.draftConfig !== "object" ||
+      parsed.draftConfig === null ||
+      !Array.isArray((parsed.draftConfig as ManagedConfig).profiles)
+    ) {
+      storage.removeItem(STAGED_DRAFT_STORAGE_KEY);
+      return null;
+    }
+    const restored = normalizeConfig(parsed.draftConfig as ManagedConfig);
+    if (countDraftChanges(committed, restored) === 0) {
+      storage.removeItem(STAGED_DRAFT_STORAGE_KEY);
+      return null;
+    }
+    return restored;
+  } catch {
+    clearPersistedDraft(storage);
+    return null;
+  }
+}
+
+export function collectValidTestKeys(committed: ManagedConfig, draft: ManagedConfig): Set<string> {
+  const valid = new Set<string>();
+  for (const cfg of [committed, draft]) {
+    for (const p of cfg.profiles) {
+      for (const ep of p.endpoints) {
+        valid.add(ep.id);
+      }
+    }
+    for (const h of cfg.sshHosts ?? []) {
+      valid.add(`ssh_host:${h.id}`);
+    }
+  }
+  return valid;
+}
 
 function nextEndpointTestSeq(endpointId: string): number {
   const next = (endpointTestSeq.get(endpointId) ?? 0) + 1;
@@ -239,20 +394,26 @@ function nextEndpointTestSeq(endpointId: string): number {
   return next;
 }
 
-function mergeLastTests(
+export function mergeLastTests(
   incoming: Record<string, SshTestResult>,
   existing: Record<string, SshTestResult>,
+  bootstrapStartedAt: number,
+  validIds: Set<string>,
 ): Record<string, SshTestResult> {
   const merged: Record<string, SshTestResult> = { ...incoming };
   for (const [key, prevItem] of Object.entries(existing)) {
+    if (!validIds.has(key)) continue;
+    const prevTime = Date.parse(prevItem.testedAt);
+    if (!Number.isFinite(prevTime) || prevTime < bootstrapStartedAt) {
+      continue;
+    }
     const incItem = merged[key];
     if (!incItem) {
       merged[key] = prevItem;
       continue;
     }
-    const prevTime = Date.parse(prevItem.testedAt);
     const incTime = Date.parse(incItem.testedAt);
-    if (Number.isFinite(prevTime) && (!Number.isFinite(incTime) || prevTime > incTime)) {
+    if (!Number.isFinite(incTime) || prevTime > incTime) {
       merged[key] = prevItem;
     }
   }
@@ -289,6 +450,9 @@ export function countDraftChanges(committed: ManagedConfig, draft: ManagedConfig
   for (const id of cHosts.keys()) {
     if (!dHosts.has(id)) count++;
   }
+  if (canonicalKeyPurposes(committed.keyPurposes) !== canonicalKeyPurposes(draft.keyPurposes)) {
+    count++;
+  }
   return count;
 }
 
@@ -322,6 +486,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   terminalOpen: false,
   terminalCollapsed: false,
   terminalExpandedHeight: false,
+  terminalHeight: loadSavedTerminalHeight(),
   activeTerminalTab: "all",
   applying: false,
   pendingDiff: null,
@@ -367,16 +532,44 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setKeyPurpose: async (keyId, purpose) => {
     try {
       const updated = normalizeConfig(await api.setKeyPurpose(keyId, purpose));
-      set((s) => ({
-        committedConfig: { ...s.committedConfig, keyPurposes: updated.keyPurposes },
-        draftConfig: { ...s.draftConfig, keyPurposes: updated.keyPurposes },
-      }));
+      set((s) => {
+        const nextCommitted = { ...s.committedConfig, keyPurposes: updated.keyPurposes };
+        const nextDraft = { ...s.draftConfig, keyPurposes: updated.keyPurposes };
+        if (countDraftChanges(nextCommitted, nextDraft) > 0) {
+          draftPreviewSeq++;
+          savePersistedDraft(nextCommitted, nextDraft);
+        }
+        return {
+          committedConfig: nextCommitted,
+          draftConfig: nextDraft,
+        };
+      });
       await get().refreshKeys();
       return true;
     } catch (err) {
       get().addToast("error", parseBackendError(err).message);
       return false;
     }
+  },
+  syncKeyPurposeLocal: (keyId, purpose) => {
+    set((s) => {
+      const nextCommitted = {
+        ...s.committedConfig,
+        keyPurposes: applyKeyPurposeUpdate(s.committedConfig.keyPurposes, keyId, purpose),
+      };
+      const nextDraft = {
+        ...s.draftConfig,
+        keyPurposes: applyKeyPurposeUpdate(s.draftConfig.keyPurposes, keyId, purpose),
+      };
+      if (countDraftChanges(nextCommitted, nextDraft) > 0) {
+        draftPreviewSeq++;
+        savePersistedDraft(nextCommitted, nextDraft);
+      }
+      return {
+        committedConfig: nextCommitted,
+        draftConfig: nextDraft,
+      };
+    });
   },
   testSshHost: async (hostId, opts) => {
     const verbose = Boolean(opts?.verbose);
@@ -497,31 +690,60 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   addToast: (kind, message) => {
     const id = uid("toast");
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }));
-    window.setTimeout(() => {
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 4200);
+    const durationMs = kind === "error" || kind === "warning" ? 8000 : 4200;
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message, durationMs }] }));
   },
 
   removeToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   loadBootstrap: async (opts) => {
     const seq = ++bootstrapSeq;
+    const bootstrapStartedAt = Date.now();
     const startKeysSeq = refreshKeysSeq;
     const startDraftSeq = draftPreviewSeq;
+    const startSettingsSeq = settingsSeq;
+    if (opts?.clearLastTests) {
+      clearPersistedDraft();
+    }
     set({ loading: true, bootstrapError: null });
     try {
       const data = await api.bootstrap();
       if (seq !== bootstrapSeq) return;
-      const shouldShowWizard = !data.settings.onboardingCompleted;
       const prev = get();
+      const keepNewerSettings = prev.bootstrapped && settingsSeq !== startSettingsSeq;
+      const effectiveSettings = keepNewerSettings ? prev.settings : data.settings;
+      const shouldShowWizard = !effectiveSettings.onboardingCompleted;
       const hasPendingDraft = countDraftChanges(prev.committedConfig, prev.draftConfig) > 0;
       const concurrentDraftEdit = prev.bootstrapped && draftPreviewSeq !== startDraftSeq;
       const keepDraft = Boolean(
-        prev.bootstrapped && ((opts?.preserveDraft && hasPendingDraft) || concurrentDraftEdit),
+        !opts?.clearLastTests &&
+          prev.bootstrapped &&
+          ((opts?.preserveDraft && hasPendingDraft) || concurrentDraftEdit),
       );
       const keepNewerKeys = prev.bootstrapped && refreshKeysSeq !== startKeysSeq;
       const normalizedCfg = normalizeConfig(data.config);
+      let restoredDraft: ManagedConfig | null = null;
+      if (!prev.bootstrapped && !opts?.clearLastTests) {
+        restoredDraft = loadPersistedDraft(normalizedCfg);
+      }
+      const nextDraft = keepDraft
+        ? prev.draftConfig
+        : restoredDraft
+          ? restoredDraft
+          : structuredClone(normalizedCfg);
+      const hasEffectiveDraft = keepDraft || Boolean(restoredDraft);
+      if (hasEffectiveDraft) {
+        savePersistedDraft(normalizedCfg, nextDraft);
+      } else {
+        clearPersistedDraft();
+      }
+      const validTestIds = collectValidTestKeys(normalizedCfg, nextDraft);
+      const nextLastTests = opts?.clearLastTests
+        ? data.lastTests
+        : mergeLastTests(data.lastTests, prev.lastTests, bootstrapStartedAt, validTestIds);
+      const nextTestLogs = opts?.clearLastTests
+        ? prev.testLogs.filter((entry) => validTestIds.has(entry.endpointId))
+        : prev.testLogs;
       set({
         loading: false,
         bootstrapped: true,
@@ -529,21 +751,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         health: data.health,
         discovery: data.discovery,
         committedConfig: structuredClone(normalizedCfg),
-        draftConfig: keepDraft ? prev.draftConfig : structuredClone(normalizedCfg),
-        settings: data.settings,
-        keys: keepNewerKeys ? prev.keys : data.keys,
+        draftConfig: nextDraft,
+        settings: effectiveSettings,
+        keys: keepNewerKeys || keepDraft ? prev.keys : data.keys,
         compiledRules: keepDraft ? prev.compiledRules : data.compiledRules,
         externalRules: data.externalRules,
         externalHosts: data.externalHosts,
         issues: keepDraft ? prev.issues : data.issues,
         baseHashes: data.baseHashes,
-        lastTests: mergeLastTests(data.lastTests, prev.lastTests),
+        lastTests: nextLastTests,
+        testLogs: nextTestLogs,
         systemLocale: data.systemLocale,
         showWizard: prev.showWizard || shouldShowWizard,
       });
-      if (keepDraft) {
+      if (hasEffectiveDraft) {
         const previewSeq = ++draftPreviewSeq;
-        const draftSnapshot = prev.draftConfig;
+        const draftSnapshot = nextDraft;
         void api
           .previewApply(draftSnapshot)
           .then((preview) => {
@@ -558,9 +781,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (!keepNewerKeys) {
           void get().refreshKeys();
         }
+        if (restoredDraft) {
+          const zh = resolveLocale(effectiveSettings.language, data.systemLocale) === "zh";
+          get().addToast(
+            "info",
+            zh
+              ? "已恢复上次未应用的草稿变更，可点击顶部「待应用」查看并写入"
+              : "Restored your uncommitted draft changes — click Pending to review & apply",
+          );
+        }
       }
       if (data.corruptStoreBackup) {
-        const zh = resolveLocale(data.settings.language, data.systemLocale) === "zh";
+        const zh = resolveLocale(effectiveSettings.language, data.systemLocale) === "zh";
         get().addToast(
           "warning",
           zh
@@ -569,10 +801,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       }
       // Silently refresh repo scan counts in background if scanRoots are already configured
-      if (data.settings.scanRoots.length > 0 && !get().scanningRepos && !keepDraft) {
+      if (effectiveSettings.scanRoots.length > 0 && !get().scanningRepos && !hasEffectiveDraft) {
         void get().scanRepos({
-          roots: data.settings.scanRoots,
-          maxDepth: data.settings.scanMaxDepth,
+          roots: effectiveSettings.scanRoots,
+          maxDepth: effectiveSettings.scanMaxDepth,
         });
       }
     } catch (err) {
@@ -612,9 +844,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setDraftConfig: async (next) => {
     const seq = ++draftPreviewSeq;
-    set({ draftConfig: structuredClone(next) });
+    const cloned = structuredClone(next);
+    set({ draftConfig: cloned });
+    savePersistedDraft(get().committedConfig, cloned);
     try {
-      const preview = await api.previewApply(next);
+      const preview = await api.previewApply(cloned);
       if (seq !== draftPreviewSeq) return;
       set({
         compiledRules: preview.compiledRules,
@@ -632,6 +866,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   discardDraft: async () => {
     const seq = ++draftPreviewSeq;
     const committed = structuredClone(get().committedConfig);
+    clearPersistedDraft();
     set({ draftConfig: committed });
     try {
       const preview = await api.previewApply(committed);
@@ -650,6 +885,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  clearPersistedDraftStorage: () => {
+    clearPersistedDraft();
+  },
+
   openDiffPreview: async (opts) => {
     const seq = ++diffPreviewSeq;
     const state = get();
@@ -658,7 +897,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const reason = opts?.reason ?? (zh ? "应用配置变更" : "Apply config changes");
     try {
       const preview = await api.previewApply(cfg, opts?.strip ?? null);
-      if (seq !== diffPreviewSeq) return;
+      if (seq !== diffPreviewSeq) return false;
       // Do NOT overwrite global compiledRules / issues before user confirms,
       // otherwise cancelling DiffConfirmModal leaves uncommitted preview state behind.
       set({
@@ -673,9 +912,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           onApplied: opts?.onApplied,
         },
       });
+      return true;
     } catch (err) {
-      if (seq !== diffPreviewSeq) return;
+      if (seq !== diffPreviewSeq) return false;
       get().addToast("error", parseBackendError(err).message);
+      return false;
     }
   },
 
@@ -706,14 +947,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     // High-risk actions ALWAYS require mandatory Diff preview confirmation
     if (forceDiff) {
-      await get().openDiffPreview({
+      return await get().openDiffPreview({
         config: nextConfig,
         reason,
         forced: true,
         strip,
         completeOnboarding,
       });
-      return true;
     }
 
     // Full draft mode: stage locally and update Pending pill
@@ -724,6 +964,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         zh ? "已暂存到草稿，点击顶部「待应用」预览并写入" : "Staged in draft — click Pending to preview & apply",
       );
       return true;
+    }
+
+    // Compromise mode guard: if unreviewed staged drafts exist (e.g. from prior Draft Mode),
+    // open Diff confirmation instead of silently flushing them alongside this edit.
+    if (countDraftChanges(state.committedConfig, state.draftConfig) > 0) {
+      return await get().openDiffPreview({
+        config: nextConfig,
+        reason,
+        forced: true,
+        strip,
+        completeOnboarding,
+      });
     }
 
     // Compromise mode (default): routine saves snapshot & apply immediately
@@ -754,6 +1006,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         completeOnboarding,
       });
 
+      clearPersistedDraft();
       await get().loadBootstrap();
       set({ applying: false });
       get().addToast(
@@ -814,6 +1067,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         completeOnboarding: pending.completeOnboarding,
       });
       diffPreviewSeq++;
+      clearPersistedDraft();
       set({ pendingDiff: null });
       await get().loadBootstrap();
       set({ applying: false });
@@ -851,6 +1105,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   enterReadOnly: async (completeOnboarding) => {
     try {
       await api.enterReadOnlyMode(completeOnboarding);
+      clearPersistedDraft();
       await get().loadBootstrap();
       if (completeOnboarding) set({ showWizard: false });
       const zh = resolveLocale(get().settings.language, get().systemLocale) === "zh";
@@ -864,13 +1119,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   saveSettings: (patch, opts) => {
+    settingsSeq++;
     const run = async (): Promise<boolean> => {
+      settingsSeq++;
       const next: AppSettings = {
         ...get().settings,
         ...patch,
       };
       try {
         const saved = await api.updateSettings(next);
+        settingsSeq++;
         set({ settings: saved });
         if (!opts?.silentToast) {
           const zh = resolveLocale(saved.language, get().systemLocale) === "zh";
@@ -903,11 +1161,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       st.draftConfig.profiles.find((p) => p.id === profileId);
     const ep = profile?.endpoints.find((e) => e.id === endpointId);
     const keyMeta = ep
-      ? st.keys.find(
-          (k) =>
-            (ep.keyId && k.id === ep.keyId) ||
-            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
-        )
+      ? matchSshKeyMeta(st.keys, ep.keyId, ep.keyPath, {
+          os: st.health?.os,
+          homeDir: st.health?.homeDir,
+        })
       : undefined;
     const keyPath = keyMeta?.displayPath || ep?.keyPath || ep?.keyId || "";
     const keyAlgorithm = keyMeta ? keyMeta.algorithm.toUpperCase() : null;
@@ -994,6 +1251,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       };
       set((s) => ({
         testingEndpoints: { ...s.testingEndpoints, [endpointId]: false },
+        lastTests: { ...s.lastTests, [endpointId]: errResult },
         testLogs: s.testLogs.map((e) =>
           e.key === endpointId ? { ...e, status: "error", result: errResult } : e,
         ),
@@ -1020,11 +1278,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             ? ep.hostname.trim()
             : firstAlias || ep.hostname.trim();
         if (!targetHost) continue;
-        const keyMeta = st.keys.find(
-          (k) =>
-            (ep.keyId && k.id === ep.keyId) ||
-            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
-        );
+        const keyMeta = matchSshKeyMeta(st.keys, ep.keyId, ep.keyPath, {
+          os: st.health?.os,
+          homeDir: st.health?.homeDir,
+        });
         const keyPath = keyMeta?.displayPath || ep.keyPath || ep.keyId || "";
         const keyAlgorithm = keyMeta ? keyMeta.algorithm.toUpperCase() : null;
         const cmd = isDirect
@@ -1215,11 +1472,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       st.draftConfig.profiles.find((p) => p.id === profileId);
     const ep = profile?.endpoints.find((e) => e.id === endpointId);
     const keyMeta = ep
-      ? st.keys.find(
-          (k) =>
-            (ep.keyId && k.id === ep.keyId) ||
-            (ep.keyPath && (k.displayPath === ep.keyPath || k.path === ep.keyPath)),
-        )
+      ? matchSshKeyMeta(st.keys, ep.keyId, ep.keyPath, {
+          os: st.health?.os,
+          homeDir: st.health?.homeDir,
+        })
       : undefined;
     const entry: TestTerminalEntry = {
       key: endpointId,
@@ -1246,15 +1502,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setActiveTerminalTab: (tab) => set({ activeTerminalTab: tab, terminalCollapsed: false }),
   setTerminalCollapsed: (collapsed) => set({ terminalCollapsed: collapsed }),
-  toggleTerminalExpandedHeight: () =>
-    set((s) => ({ terminalExpandedHeight: !s.terminalExpandedHeight, terminalCollapsed: false })),
-  closeTestTerminal: () =>
+  setTerminalHeight: (height) => {
+    const clamped = Math.max(96, Math.min(480, Math.round(height)));
+    saveTerminalHeight(clamped);
     set({
-      terminalOpen: false,
+      terminalHeight: clamped,
+      terminalExpandedHeight: clamped >= 240,
       terminalCollapsed: false,
-      testLogs: [],
-      activeTerminalTab: "all",
+    });
+  },
+  toggleTerminalExpandedHeight: () =>
+    set((s) => {
+      const nextExpanded = !s.terminalExpandedHeight;
+      const nextHeight = nextExpanded ? Math.max(260, s.terminalHeight) : 156;
+      saveTerminalHeight(nextHeight);
+      return {
+        terminalExpandedHeight: nextExpanded,
+        terminalHeight: nextHeight,
+        terminalCollapsed: false,
+      };
     }),
+  hideTestTerminal: () => set({ terminalOpen: false, terminalCollapsed: false }),
+  reopenTestTerminal: () =>
+    set((s) =>
+      s.testLogs.length > 0 ? { terminalOpen: true, terminalCollapsed: false } : {},
+    ),
+  closeTestTerminal: () => set({ terminalOpen: false, terminalCollapsed: false }),
   clearTestLogs: () =>
     set({ testLogs: [], terminalOpen: false, terminalCollapsed: false, activeTerminalTab: "all" }),
 }));

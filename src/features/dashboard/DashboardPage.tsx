@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -26,6 +26,7 @@ import {
   formatRelativeTime,
   hasRepoIssue,
   isEndpointSynced,
+  matchSshKeyMeta,
   parseBackendError,
 } from "@/lib/utils";
 import { useAppStore, useI18n } from "@/stores/appStore";
@@ -85,7 +86,16 @@ export function DashboardPage({
   const addToast = useAppStore((s) => s.addToast);
 
   const [copiedPubRow, setCopiedPubRow] = useState<string | null>(null);
+  const copyPubTimerRef = useRef<number | null>(null);
   const [showAllAttention, setShowAllAttention] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyPubTimerRef.current !== null) {
+        window.clearTimeout(copyPubTimerRef.current);
+      }
+    };
+  }, []);
 
   const isReadOnly = committed.protectionMode === "read_only";
   const readOnlyTip = zh
@@ -428,7 +438,7 @@ export function DashboardPage({
             type="button"
             onClick={() => setPage("settings")}
             title={zh ? "前往设置调整防串号保护模式" : "Change guard mode in Settings"}
-            className="group inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground cursor-pointer"
+            className="group inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <StatusDot tone={guardTone} />
             <span>{guardLabel}</span>
@@ -441,7 +451,7 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => setPage("profiles")}
-            className="group flex flex-col justify-between border-r border-b border-border lg:border-b-0 px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer"
+            className="group flex flex-col justify-between border-r border-b border-border lg:border-b-0 px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
               <span>{t.dashboard.metricProfiles}</span>
@@ -460,7 +470,7 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => setPage("keys")}
-            className="group flex flex-col justify-between border-b border-border lg:border-b-0 lg:border-r px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer"
+            className="group flex flex-col justify-between border-b border-border lg:border-b-0 lg:border-r px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
               <span className="flex items-center gap-1.5">
@@ -493,7 +503,7 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => setPage("rules")}
-            className="group flex flex-col justify-between border-r border-border px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer"
+            className="group flex flex-col justify-between border-r border-border px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
               <span>{t.dashboard.metricRules}</span>
@@ -518,7 +528,7 @@ export function DashboardPage({
           <button
             type="button"
             onClick={() => navigateToRepos({ mode: "all" })}
-            className="group flex flex-col justify-between px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer"
+            className="group flex flex-col justify-between px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
               <span className="flex items-center gap-1.5">
@@ -579,7 +589,7 @@ export function DashboardPage({
                   disabled={item.disabled}
                   title={item.disabled ? item.disabledTip : item.actionLabel}
                   onClick={item.onClick}
-                  className="group flex w-full items-center justify-between gap-3 px-5 py-2.5 text-left text-[12px] transition-colors enabled:hover:bg-accent/45 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                  className="group flex w-full items-center justify-between gap-3 px-5 py-2.5 text-left text-[12px] transition-colors enabled:hover:bg-accent/45 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span className="flex items-center gap-2.5 min-w-0 text-foreground/90">
                     {icon}
@@ -606,7 +616,7 @@ export function DashboardPage({
               <button
                 type="button"
                 onClick={() => setShowAllAttention((v) => !v)}
-                className="flex w-full items-center justify-center px-5 py-2 text-[11.5px] font-medium text-muted-foreground hover:bg-accent/40 hover:text-foreground cursor-pointer transition-colors"
+                className="flex w-full items-center justify-center px-5 py-2 text-[11.5px] font-medium text-muted-foreground hover:bg-accent/40 hover:text-foreground cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 {showAllAttention
                   ? zh
@@ -685,19 +695,17 @@ export function DashboardPage({
             <div className="divide-y divide-border">
               {endpointRows.map(({ profile: p, endpoint: ep, rowKey }) => {
                 const testRes = ep ? lastTests[ep.id] : undefined;
-                const busy = ep ? Boolean(testingEndpoints[ep.id]) : false;
+                const busy = testingAll || (ep ? Boolean(testingEndpoints[ep.id]) : false);
                 const targetHost = ep
                   ? ep.isDefaultHost
                     ? ep.hostname
                     : ep.aliases[0] || ep.hostname
                   : "";
                 const keyMeta = ep
-                  ? keys.find(
-                      (k) =>
-                        k.id === ep.keyId ||
-                        k.displayPath === ep.keyPath ||
-                        k.path === ep.keyPath,
-                    )
+                  ? matchSshKeyMeta(keys, ep.keyId, ep.keyPath, {
+                      os: health?.os,
+                      homeDir: health?.homeDir,
+                    })
                   : undefined;
                 const pubKeyText = keyMeta?.publicKeyText?.trim() || "";
                 const epSynced = ep ? isEndpointSynced(committed.profiles, p, ep) : false;
@@ -916,7 +924,11 @@ export function DashboardPage({
                               "success",
                               zh ? "已复制公钥 (.pub)" : "Copied public key (.pub)",
                             );
-                            window.setTimeout(() => {
+                            if (copyPubTimerRef.current !== null) {
+                              window.clearTimeout(copyPubTimerRef.current);
+                            }
+                            copyPubTimerRef.current = window.setTimeout(() => {
+                              copyPubTimerRef.current = null;
                               setCopiedPubRow((curr) => (curr === rowKey ? null : curr));
                             }, 1600);
                           } catch (err) {
@@ -1117,16 +1129,19 @@ export function DashboardPage({
 
                 {/* Non-Git preserved hosts (only when present) */}
                 {hasNonGit && discovery && (
-                  <div
-                    className="px-5 py-3.5"
+                  <button
+                    type="button"
+                    onClick={() => openSshHostsDrawer()}
+                    className="group px-5 py-3.5 text-left transition-colors hover:bg-accent/55 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     title={
                       zh
-                        ? "云主机、跳板机等非 Git 配置位于托管区块外，SSHift 不会修改"
-                        : "Non-Git SSH hosts remain untouched outside the managed block"
+                        ? "点击打开 SSH 主机抽屉，可随时迁入托管或管理 VPS / 服务器"
+                        : "Open SSH Hosts drawer to inspect or adopt non-Git servers"
                     }
                   >
-                    <div className="text-[11px] font-medium text-muted-foreground">
-                      {zh ? "非 Git 主机" : "Non-Git Hosts"}
+                    <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-muted-foreground">
+                      <span>{zh ? "非 Git 主机" : "Non-Git Hosts"}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5 opacity-45 -translate-y-0.5 transition-all group-hover:opacity-90 group-hover:translate-y-0" />
                     </div>
                     <div className="mt-1.5 flex items-baseline gap-1.5">
                       <span className="font-mono text-[13.5px] font-medium text-foreground">
@@ -1136,7 +1151,7 @@ export function DashboardPage({
                         {zh ? "个已跳过保护" : "preserved"}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 )}
               </div>
             );

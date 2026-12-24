@@ -2,6 +2,7 @@ import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import type {
   BackendError,
+  ManagedConfig,
   MatchScope,
   PlatformKind,
   Profile,
@@ -33,7 +34,7 @@ export function quotePosixShellArg(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-export function quotePosixKeyPath(rawPath: string): string {
+function quotePosixKeyPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (trimmed.startsWith("~/")) {
     return `~/${quotePosixShellArg(trimmed.slice(2))}`;
@@ -344,12 +345,19 @@ export function mergeDuplicateEndpoints(profile: Profile): {
   return { profile: cloned, mergedCount };
 }
 
+/** Mirrors Rust `normalize_gitdir_path`: trims quotes, normalizes `\` to `/`, appends `/` unless ending in `/` or `*`. */
+export function normalizeGitdirPath(raw: string): string {
+  const trimmed = raw.trim().replace(/^"+|"+$/g, "");
+  if (!trimmed) return "";
+  const slash = trimmed.replace(/\\/g, "/");
+  return slash.endsWith("/") || slash.endsWith("*") ? slash : `${slash}/`;
+}
+
 function normalizeScopeValue(kind: MatchScope["kind"], raw: string): string {
   const s = raw.trim();
   if (!s) return "";
   if (kind === "gitdir") {
-    const slash = s.replace(/\\/g, "/");
-    return slash.endsWith("/") ? slash : `${slash}/`;
+    return normalizeGitdirPath(s);
   }
   return s;
 }
@@ -458,14 +466,6 @@ export async function openExternalUrl(url: string): Promise<void> {
     await openUrl(url);
   } else {
     window.open(url, "_blank", "noopener,noreferrer");
-  }
-}
-
-export async function openExternalPath(path: string): Promise<void> {
-  if (!path) return;
-  if (isTauriRuntime()) {
-    const { openPath } = await import("@tauri-apps/plugin-opener");
-    await openPath(path);
   }
 }
 
@@ -616,8 +616,166 @@ export function isEndpointSynced(
   );
 }
 
+/** Normalize a key path for cross-platform path comparisons (without reducing to basename). */
+export function normalizeKeyPathForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/^"+|"+$/g, "");
+  if (!trimmed) return "";
+  let normalized = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (normalized.startsWith("$HOME/")) {
+    normalized = `~/${normalized.slice(6)}`;
+  } else if (normalized.startsWith("${HOME}/")) {
+    normalized = `~/${normalized.slice(8)}`;
+  } else if (normalized.toLowerCase().startsWith("%userprofile%/")) {
+    normalized = `~/${normalized.slice(14)}`;
+  }
+  return normalized;
+}
+
+/**
+ * True when an endpoint/host key reference points to `key`.
+ * Only matches `keyId` when `keyPath` is empty so external paths like `/opt/corp/id_ed25519`
+ * never collide with `~/.ssh/id_ed25519` by basename.
+ */
+export function keyRefMatchesKey(
+  key: Pick<SshKeyMeta, "id" | "path" | "displayPath">,
+  keyId: string | null | undefined,
+  keyPath: string | null | undefined,
+  opts?: { caseInsensitive?: boolean; homeDir?: string | null },
+): boolean {
+  const caseInsensitive = opts?.caseInsensitive ?? false;
+  const norm = (v: string) => {
+    const p = normalizeKeyPathForCompare(v);
+    return caseInsensitive ? p.toLowerCase() : p;
+  };
+  const normKeyPath = normalizeKeyPathForCompare(keyPath ?? "");
+  if (normKeyPath) {
+    const candidates = new Set<string>([norm(key.displayPath), norm(key.path)]);
+    const home = opts?.homeDir
+      ? normalizeKeyPathForCompare(opts.homeDir).replace(/\/+$/, "")
+      : "";
+    if (home) {
+      const kPathNorm = normalizeKeyPathForCompare(key.path);
+      const kPathCmp = caseInsensitive ? kPathNorm.toLowerCase() : kPathNorm;
+      const homeCmp = caseInsensitive ? home.toLowerCase() : home;
+      if (kPathCmp.startsWith(`${homeCmp}/`)) {
+        candidates.add(norm(`~/${kPathNorm.slice(home.length + 1)}`));
+      }
+      if (normKeyPath.startsWith("~/")) {
+        const expanded = norm(`${home}/${normKeyPath.slice(2)}`);
+        if (candidates.has(expanded)) return true;
+      }
+    }
+    return candidates.has(norm(normKeyPath));
+  }
+  const cleanId = (keyId ?? "").trim();
+  if (!cleanId) return false;
+  return caseInsensitive
+    ? key.id.toLowerCase() === cleanId.toLowerCase()
+    : key.id === cleanId;
+}
+
+/** Resolve an endpoint/host's `(keyId, keyPath)` against scanned `~/.ssh` keys without basename collisions. */
+export function matchSshKeyMeta(
+  keys: SshKeyMeta[],
+  keyId: string | null | undefined,
+  keyPath: string | null | undefined,
+  opts?: { os?: string | null; homeDir?: string | null },
+): SshKeyMeta | undefined {
+  const exact = keys.find((k) =>
+    keyRefMatchesKey(k, keyId, keyPath, { caseInsensitive: false, homeDir: opts?.homeDir }),
+  );
+  if (exact) return exact;
+  if (opts?.os && opts.os.toLowerCase() === "linux") return undefined;
+  return keys.find((k) =>
+    keyRefMatchesKey(k, keyId, keyPath, { caseInsensitive: true, homeDir: opts?.homeDir }),
+  );
+}
+
+/** Mirrors Rust `effective_default_fallback_profile`: ignores disabled profiles. */
+export function effectiveDefaultFallbackProfile(config: ManagedConfig): Profile | null {
+  if (config.defaultProfileId) {
+    const found = config.profiles.find(
+      (p) => p.id === config.defaultProfileId && p.enabled,
+    );
+    if (found) return found;
+  }
+  return config.profiles.find((p) => p.enabled) ?? null;
+}
+
+function scopeCaseVariants(value: string, includeVariants: boolean): string[] {
+  const trimmed = value.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return [];
+  const out = [trimmed];
+  if (includeVariants) {
+    const lower = trimmed.toLowerCase();
+    if (lower !== trimmed) out.push(lower);
+  }
+  return out;
+}
+
+/**
+ * Mirrors Rust `collect_instead_of_entries`: returns true ONLY when `rawUrl` actually matches
+ * a `url.<to>.insteadOf = <from>` prefix generated for `(profile, ep)`.
+ */
+export function matchesEndpointInsteadOf(
+  rawUrl: string,
+  profile: Profile | null | undefined,
+  ep: SshEndpoint | null | undefined,
+): boolean {
+  const url = rawUrl.trim();
+  if (!url || !profile || !profile.enabled || !ep) return false;
+  const hn = ep.hostname.trim();
+  if (!hn) return false;
+  const alias = ep.aliases
+    .map((a) => a.trim())
+    .find((a) => Boolean(a) && a.toLowerCase() !== hn.toLowerCase());
+  if (!alias) return false;
+  const user = ep.user.trim() || "git";
+
+  for (const sc of profile.scopes) {
+    if (!sc.enabled || !sc.autoRewriteUrl) continue;
+    if (sc.kind !== "owner_group" && sc.kind !== "single_repo") continue;
+    if (sc.endpointId !== null && sc.endpointId !== ep.id) continue;
+    const hasSsh = sc.protocols.includes("ssh");
+    const hasScp = sc.protocols.includes("scp");
+    if (!hasSsh && !hasScp) continue;
+
+    for (const rawVal of sc.values) {
+      const stripped = rawVal.trim().replace(/^\/+|\/+$/g, "");
+      const cleaned =
+        sc.kind === "single_repo" ? stripped.replace(/\.git$/, "") : stripped;
+      for (const val of scopeCaseVariants(cleaned, sc.caseInsensitiveVariants)) {
+        if (sc.kind === "owner_group") {
+          if (hasScp && url.startsWith(`${user}@${hn}:${val}/`)) {
+            return true;
+          }
+          if (hasSsh) {
+            const from =
+              ep.port && ep.port !== 22
+                ? `ssh://${user}@${hn}:${ep.port}/${val}/`
+                : `ssh://${user}@${hn}/${val}/`;
+            if (url.startsWith(from)) return true;
+          }
+        } else {
+          if (hasScp && url.startsWith(`${user}@${hn}:${val}.git`)) {
+            return true;
+          }
+          if (hasSsh) {
+            const from =
+              ep.port && ep.port !== 22
+                ? `ssh://${user}@${hn}:${ep.port}/${val}.git`
+                : `ssh://${user}@${hn}/${val}.git`;
+            if (url.startsWith(from)) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** Quote a shell argument only when it contains whitespace or shell metacharacters. */
-export function quoteShellArg(arg: string): string {
+function quoteShellArg(arg: string): string {
   if (/^[A-Za-z0-9_./:@~-]+$/.test(arg)) return arg;
   if (arg.startsWith("~/")) {
     const rest = arg.slice(2).replace(/(["\\$`])/g, "\\$1");

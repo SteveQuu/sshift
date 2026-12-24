@@ -118,26 +118,24 @@ pub fn run() {
         .expect("error while building SSHift");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { code, api, .. } => {
-            if code.is_none() {
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    if state.close_behavior() == CloseBehavior::Tray
-                        && !state.should_exit()
-                        && state.take_keep_alive_on_close()
-                    {
-                        api.prevent_exit();
-                    }
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if state.close_behavior() == CloseBehavior::Tray
+                    && !state.should_exit()
+                    && state.take_keep_alive_on_close()
+                {
+                    api.prevent_exit();
                 }
             }
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
-            has_visible_windows,
+            has_visible_windows: false,
             ..
         } => {
-            if !has_visible_windows {
-                let _ = crate::tray::show_or_create_main_window(app_handle);
-            }
+            let _ = crate::tray::show_or_create_main_window(app_handle);
         }
         _ => {}
     });
