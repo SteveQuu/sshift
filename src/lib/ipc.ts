@@ -137,6 +137,21 @@ export const api = {
     return invoke<SshTestResult>("test_ssh_host", { hostId, verbose });
   },
 
+  async resetKnownHostKey(req: {
+    hostname: string;
+    port?: number | null;
+    alias?: string | null;
+    offendingHost?: string | null;
+  }): Promise<string[]> {
+    if (!isTauriRuntime()) return (await getMockApi()).resetKnownHostKey(req);
+    return invoke<string[]>("reset_known_host_key", {
+      hostname: req.hostname,
+      port: req.port ?? null,
+      alias: req.alias ?? null,
+      offendingHost: req.offendingHost ?? null,
+    });
+  },
+
   async fixKeyPermissions(keyId: string): Promise<SshKeyMeta[]> {
     if (!isTauriRuntime()) return (await getMockApi()).fixKeyPermissions(keyId);
     return invoke<SshKeyMeta[]>("fix_key_permissions", { keyId });

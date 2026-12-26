@@ -9,6 +9,7 @@ import type {
   ScannedRepo,
   SshEndpoint,
   SshKeyMeta,
+  SshTestResult,
 } from "@/types/models";
 
 export function cn(...inputs: ClassValue[]) {
@@ -829,4 +830,131 @@ export function buildSshCopyIdCmd(opts: {
   const host = opts.hostname?.trim();
   parts.push(host ? quoteShellArg(`${user}@${host}`) : `${quoteShellArg(user)}@<server-ip>`);
   return parts.join(" ");
+}
+
+export type SshDiagnosisKind =
+  | "host_key_changed"
+  | "host_key_unknown"
+  | "bad_permissions"
+  | "permission_denied"
+  | "connection_refused"
+  | "timed_out"
+  | "dns_failed";
+
+export interface SshTestDiagnosis {
+  kind: SshDiagnosisKind;
+  fingerprint: string | null;
+  offendingHost: string | null;
+  offendingLine: number | null;
+}
+
+/**
+ * Classify a failed `SshTestResult` into an actionable diagnosis so the test terminal
+ * can show plain-language guidance and safe 1-click remediation (e.g. reset known_hosts,
+ * fix 0600 permissions, or copy public key / ssh-copy-id command).
+ */
+export function diagnoseSshTestResult(
+  result: SshTestResult | null | undefined,
+): SshTestDiagnosis | null {
+  if (!result || result.success) return null;
+  const raw = (result.rawOutput || "").trim();
+  const summary = (result.summary || "").trim();
+  const text = `${raw}\n${summary}`;
+
+  const fpMatch = text.match(/SHA256:[A-Za-z0-9+/=]+/);
+  const fingerprint = fpMatch ? fpMatch[0] : null;
+  const lineMatch = text.match(/offending\s+[A-Za-z0-9-]+\s+key\s+in\s+.+?:(\d+)/i);
+  const offendingLine = lineMatch ? Number.parseInt(lineMatch[1], 10) : null;
+
+  // 1. Changed host key (OS reinstall / host key rotation / MITM) — check before generic host key failure
+  if (
+    /remote host identification has changed/i.test(text) ||
+    /host key for\s+[^\s]+\s+has changed/i.test(text) ||
+    /known_hosts mismatch/i.test(text) ||
+    /host key changed/i.test(text)
+  ) {
+    const hostMatch = text.match(/host key for\s+([^\s]+)\s+has changed/i);
+    const offendingHost = hostMatch ? hostMatch[1].replace(/[.,;]+$/, "") : null;
+    return {
+      kind: "host_key_changed",
+      fingerprint,
+      offendingHost,
+      offendingLine: Number.isFinite(offendingLine) ? offendingLine : null,
+    };
+  }
+
+  // 2. First-time unknown host key (e.g. under Read-Only Mode strict checking)
+  if (
+    /no\s+[A-Za-z0-9-]+\s+host key is known for/i.test(text) ||
+    /host key verification failed/i.test(text) ||
+    /host key not verified yet/i.test(text)
+  ) {
+    const hostMatch = text.match(/no\s+[A-Za-z0-9-]+\s+host key is known for\s+([^\s]+)/i);
+    const offendingHost = hostMatch ? hostMatch[1].replace(/[.,;]+$/, "") : null;
+    return {
+      kind: "host_key_unknown",
+      fingerprint,
+      offendingHost,
+      offendingLine: null,
+    };
+  }
+
+  // 3. Private key permissions too open — check BEFORE permission denied since OpenSSH emits both
+  if (
+    /bad permissions/i.test(text) ||
+    /unprotected private key file/i.test(text) ||
+    /permissions\s+[0-7]{3,4}\s+for\s+.+?\s+are too open/i.test(text) ||
+    /private key permissions are too open/i.test(text)
+  ) {
+    return {
+      kind: "bad_permissions",
+      fingerprint: null,
+      offendingHost: null,
+      offendingLine: null,
+    };
+  }
+
+  // 4. Authentication rejected (public key not authorized / wrong username / passphrase not in agent)
+  if (/permission denied/i.test(text)) {
+    return {
+      kind: "permission_denied",
+      fingerprint: null,
+      offendingHost: null,
+      offendingLine: null,
+    };
+  }
+
+  // 5. Network / port / DNS issues
+  if (/connection refused/i.test(text)) {
+    return {
+      kind: "connection_refused",
+      fingerprint: null,
+      offendingHost: null,
+      offendingLine: null,
+    };
+  }
+
+  if (/timed out/i.test(text)) {
+    return {
+      kind: "timed_out",
+      fingerprint: null,
+      offendingHost: null,
+      offendingLine: null,
+    };
+  }
+
+  if (
+    /could not resolve hostname/i.test(text) ||
+    /nodename nor servname/i.test(text) ||
+    /name or service not known/i.test(text)
+  ) {
+    return {
+      kind: "dns_failed",
+      fingerprint: null,
+      offendingHost: null,
+      offendingLine: null,
+    };
+  }
+
+  return null;
 }

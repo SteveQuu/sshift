@@ -12,8 +12,8 @@ use crate::core::parser::expand_tilde;
 use crate::error::{AppError, AppResult};
 use crate::infra::atomic_fs::save_store;
 use crate::infra::cli_runner::{
-    open_ssh_host_in_terminal, probe_ssh_identity, resolve_ssh_host, test_ssh_connection,
-    test_ssh_host_connectivity,
+    open_ssh_host_in_terminal, probe_ssh_identity, remove_known_host_entries, resolve_ssh_host,
+    test_ssh_connection, test_ssh_host_connectivity,
 };
 use crate::models::{
     ManagedConfig, PersistedStore, ProtectionMode, RouteStrategy, RouteTestResult, SshTestResult,
@@ -51,6 +51,13 @@ pub(super) fn guard_detect_ssh_owner(
     proxy_command: Option<&str>,
 ) -> AppResult<()> {
     if read_only && proxy_command.is_some_and(|s| !s.trim().is_empty()) {
+        return Err(AppError::ReadOnlyMode);
+    }
+    Ok(())
+}
+
+pub(super) fn guard_reset_known_host(read_only: bool) -> AppResult<()> {
+    if read_only {
         return Err(AppError::ReadOnlyMode);
     }
     Ok(())
@@ -109,7 +116,7 @@ pub async fn test_ssh_host(
     verbose: Option<bool>,
 ) -> AppResult<SshTestResult> {
     let verbose = verbose.unwrap_or(false);
-    let (alias, tool_paths) = {
+    let (alias, tool_paths, read_only) = {
         let store = state
             .store
             .lock()
@@ -131,10 +138,22 @@ pub async fn test_ssh_host(
                     .to_string(),
             ));
         }
-        (host.alias.clone(), store.settings.tool_paths.clone())
+        (
+            host.alias.clone(),
+            store.settings.tool_paths.clone(),
+            store.config.protection_mode == ProtectionMode::ReadOnly,
+        )
     };
     let cfg_path = state.paths.ssh_config_path.clone();
-    let res = test_ssh_host_connectivity(&tool_paths, host_id.clone(), alias, Some(&cfg_path), verbose).await;
+    let res = test_ssh_host_connectivity(
+        &tool_paths,
+        host_id.clone(),
+        alias,
+        Some(&cfg_path),
+        read_only,
+        verbose,
+    )
+    .await;
     let _write_guard = state.write_lock.lock().await;
     let next_opt = state.store.lock().ok().and_then(|s| {
         if !s.config.ssh_hosts.iter().any(|h| h.id == host_id) {
@@ -164,6 +183,41 @@ pub async fn test_ssh_host(
         }
     }
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn reset_known_host_key(
+    state: State<'_, AppState>,
+    hostname: String,
+    port: Option<u16>,
+    alias: Option<String>,
+    offending_host: Option<String>,
+) -> AppResult<Vec<String>> {
+    let _write_guard = state.write_lock.lock().await;
+    let (tool_paths, read_only) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::Other("State lock poisoned".to_string()))?;
+        (
+            store.settings.tool_paths.clone(),
+            store.config.protection_mode == ProtectionMode::ReadOnly,
+        )
+    };
+    guard_reset_known_host(read_only)?;
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        remove_known_host_entries(
+            &paths,
+            &tool_paths,
+            &hostname,
+            port,
+            alias.as_deref(),
+            offending_host.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 #[tauri::command]

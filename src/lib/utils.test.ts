@@ -4,6 +4,7 @@ import {
   buildSshCopyIdCmd,
   buildSshDirectLoginCmd,
   deduplicateKeyFilename,
+  diagnoseSshTestResult,
   isEndpointSynced,
   keyRefMatchesKey,
   matchSshKeyMeta,
@@ -12,7 +13,7 @@ import {
   normalizeGitdirPath,
   validateKeyFilename,
 } from "@/lib/utils";
-import type { MatchScope, Profile, SshEndpoint, SshKeyMeta } from "@/types/models";
+import type { MatchScope, Profile, SshEndpoint, SshKeyMeta, SshTestResult } from "@/types/models";
 
 function makeEndpoint(overrides: Partial<SshEndpoint> = {}): SshEndpoint {
   return {
@@ -505,6 +506,98 @@ describe("mergeDuplicateEndpoints", () => {
     assert.deepEqual(
       merged.scopes.map((s) => `${s.kind}:${s.endpointId}`),
       ["all_host:ep-1", "owner_group:ep-1"],
+    );
+  });
+});
+
+describe("diagnoseSshTestResult", () => {
+  const mkRes = (overrides: Partial<SshTestResult>): SshTestResult => ({
+    endpointId: "h1",
+    profileId: "ssh_host",
+    targetHost: "Dmit",
+    success: false,
+    authenticatedUser: null,
+    exitCode: 255,
+    latencyMs: 300,
+    summary: "",
+    rawOutput: "",
+    testedAt: "2026-12-26T00:00:00Z",
+    command: "ssh -T Dmit true",
+    verbose: false,
+    ...overrides,
+  });
+
+  it("returns null on successful or missing results", () => {
+    assert.equal(diagnoseSshTestResult(null), null);
+    assert.equal(diagnoseSshTestResult(mkRes({ success: true })), null);
+  });
+
+  it("detects changed host key, extracting fingerprint, offending host, and line number", () => {
+    const diag = diagnoseSshTestResult(
+      mkRes({
+        rawOutput: [
+          "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+          "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+          "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+          "The fingerprint for the ED25519 key sent by the remote host is",
+          "SHA256:084nHDq5r8cFObys9rlCvEHwU+NZtivo4TVKkRRN78A.",
+          "Offending ED25519 key in /Users/alice/.ssh/known_hosts:9",
+          "Host key for [69.63.222.0]:2222 has changed and you have requested strict checking.",
+          "Host key verification failed.",
+        ].join("\n"),
+      }),
+    );
+    assert.deepEqual(diag, {
+      kind: "host_key_changed",
+      fingerprint: "SHA256:084nHDq5r8cFObys9rlCvEHwU+NZtivo4TVKkRRN78A",
+      offendingHost: "[69.63.222.0]:2222",
+      offendingLine: 9,
+    });
+  });
+
+  it("detects first-time unknown host key separately from changed host key", () => {
+    const diag = diagnoseSshTestResult(
+      mkRes({
+        rawOutput:
+          "No ED25519 host key is known for 69.63.222.0 and you have requested strict checking.\nHost key verification failed.",
+      }),
+    );
+    assert.equal(diag?.kind, "host_key_unknown");
+    assert.equal(diag?.offendingHost, "69.63.222.0");
+  });
+
+  it("prioritizes bad_permissions over permission_denied and classifies network failures", () => {
+    const badPerm = diagnoseSshTestResult(
+      mkRes({
+        rawOutput:
+          "Permissions 0644 for '/Users/alice/.ssh/id_ed25519' are too open.\nLoad key: bad permissions\nroot@1.2.3.4: Permission denied (publickey).",
+      }),
+    );
+    assert.equal(badPerm?.kind, "bad_permissions");
+
+    assert.equal(
+      diagnoseSshTestResult(
+        mkRes({ rawOutput: "root@69.63.222.0: Permission denied (publickey)." }),
+      )?.kind,
+      "permission_denied",
+    );
+    assert.equal(
+      diagnoseSshTestResult(
+        mkRes({ rawOutput: "ssh: connect to host 69.63.222.0 port 22: Connection refused" }),
+      )?.kind,
+      "connection_refused",
+    );
+    assert.equal(
+      diagnoseSshTestResult(
+        mkRes({ rawOutput: "ssh: connect to host 69.63.222.0 port 22: Operation timed out" }),
+      )?.kind,
+      "timed_out",
+    );
+    assert.equal(
+      diagnoseSshTestResult(
+        mkRes({ rawOutput: "ssh: Could not resolve hostname bad.local: nodename nor servname" }),
+      )?.kind,
+      "dns_failed",
     );
   });
 });

@@ -1,19 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Copy,
+  KeyRound,
   Loader2,
   Maximize2,
   Minimize2,
   RefreshCw,
+  ShieldAlert,
   Terminal,
   Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import { Button } from "@/components/ui";
-import { cn, copyToClipboard, isEndpointSynced } from "@/lib/utils";
+import { Button, Modal } from "@/components/ui";
+import { api } from "@/lib/ipc";
+import {
+  buildSshCopyIdCmd,
+  cn,
+  copyToClipboard,
+  diagnoseSshTestResult,
+  isEndpointSynced,
+  matchSshKeyMeta,
+  parseBackendError,
+} from "@/lib/utils";
 import { useAppStore, useI18n, type TestTerminalEntry } from "@/stores/appStore";
 import type { SshTestResult } from "@/types/models";
 
@@ -50,7 +62,7 @@ function renderOutputLines(raw: string, fallbackSummary: string, verbose: boolea
         trimmed.startsWith("debug3:") ||
         trimmed.startsWith("OpenSSH_"));
     const isErrorLine =
-      /permission denied|host key verification failed|connection refused|timed out|could not resolve|bad permissions/i.test(
+      /permission denied|host key verification failed|remote host identification has changed|host key for .+ has changed|connection refused|timed out|could not resolve|bad permissions/i.test(
         trimmed,
       );
     const isAuthSuccess =
@@ -98,6 +110,431 @@ function formatEntryCopyText(entry: TestTerminalEntry, zh: boolean): string {
     );
   }
   return lines.join("\n");
+}
+
+/**
+ * Plain-language failure diagnosis & safe 1-click remediation strip displayed beneath
+ * dark SSH test output for both Git endpoints and standalone SSH hosts.
+ */
+function SshFailureGuide({
+  result,
+  isSshHost,
+  hostname,
+  port,
+  user,
+  alias,
+  keyId,
+  keyDisplayPath,
+  running,
+  retestDisabled = false,
+  retestDisabledTip,
+  onRetest,
+  onOpenTerminal,
+}: {
+  result: SshTestResult | null;
+  isSshHost: boolean;
+  hostname?: string | null;
+  port?: number | null;
+  user?: string | null;
+  alias?: string | null;
+  keyId?: string | null;
+  keyDisplayPath?: string | null;
+  running: boolean;
+  retestDisabled?: boolean;
+  retestDisabledTip?: string;
+  onRetest: () => void;
+  onOpenTerminal?: () => void;
+}) {
+  const { zh } = useI18n();
+  const protectionMode = useAppStore((s) => s.committedConfig.protectionMode);
+  const keys = useAppStore((s) => s.keys);
+  const health = useAppStore((s) => s.health);
+  const refreshKeys = useAppStore((s) => s.refreshKeys);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState<"reset" | "fix_perm" | "copy_pub" | null>(null);
+
+  const diagnosis = useMemo(() => diagnoseSshTestResult(result), [result]);
+  const isReadOnly = protectionMode === "read_only";
+
+  const matchedKey = useMemo(
+    () =>
+      matchSshKeyMeta(keys, keyId ?? "", keyDisplayPath ?? "", {
+        os: health?.os,
+        homeDir: health?.homeDir,
+      }) ?? null,
+    [keys, keyId, keyDisplayPath, health?.os, health?.homeDir],
+  );
+
+  // Close stale confirmation modal if the test result changes or succeeds
+  useEffect(() => {
+    setConfirmResetOpen(false);
+  }, [result?.testedAt, result?.success]);
+
+  if (!result || result.success || running || !diagnosis) return null;
+
+  const resolvedHost =
+    hostname?.trim() || diagnosis.offendingHost || alias?.trim() || result.targetHost;
+  const targetDisplay =
+    port && port !== 22 && !resolvedHost.startsWith("[")
+      ? `${resolvedHost}:${port}`
+      : resolvedHost;
+  const resolvedKeyId = matchedKey?.id || keyId?.trim() || "";
+  const resolvedKeyDisplay = matchedKey?.displayPath || keyDisplayPath?.trim() || "";
+  const pubPath = resolvedKeyDisplay
+    ? /\.pub$/i.test(resolvedKeyDisplay)
+      ? resolvedKeyDisplay
+      : `${resolvedKeyDisplay}.pub`
+    : "";
+
+  const readOnlyTip = zh
+    ? "当前处于只读保护模式，请先切换为读写模式后再修改本机配置"
+    : "Disabled in Read-Only Protection Mode";
+
+  const handleConfirmResetKnownHost = async () => {
+    if (isReadOnly || busyAction) return;
+    setBusyAction("reset");
+    try {
+      await api.resetKnownHostKey({
+        hostname: resolvedHost,
+        port: port ?? null,
+        alias: alias?.trim() || null,
+        offendingHost: diagnosis.offendingHost,
+      });
+      setConfirmResetOpen(false);
+      addToast(
+        "success",
+        zh
+          ? `已清除 ${targetDisplay} 的旧指纹，正在重新测试连接...`
+          : `Cleared stale host key for ${targetDisplay}, re-testing...`,
+      );
+      if (!retestDisabled) {
+        onRetest();
+      }
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFixPermissions = async () => {
+    if (!resolvedKeyId || isReadOnly || busyAction) return;
+    setBusyAction("fix_perm");
+    try {
+      await api.fixKeyPermissions(resolvedKeyId);
+      await refreshKeys();
+      addToast(
+        "success",
+        zh ? "已修复私钥权限（0600），正在重测..." : "Fixed key permissions (0600), re-testing...",
+      );
+      if (!retestDisabled) {
+        onRetest();
+      }
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyPublicKey = async () => {
+    if (busyAction) return;
+    setBusyAction("copy_pub");
+    try {
+      let pubText = matchedKey?.publicKeyText?.trim() || "";
+      if (!pubText && resolvedKeyId) {
+        pubText = (await api.readPublicKey(resolvedKeyId))?.trim() || "";
+      }
+      if (!pubText) {
+        addToast(
+          "error",
+          zh
+            ? "未找到对应的 .pub 公钥文件，请前往「SSH 密钥」页重新生成公钥"
+            : "Public key (.pub) not found — regenerate it on the SSH Keys page",
+        );
+        return;
+      }
+      const ok = await copyToClipboard(pubText);
+      addToast(
+        ok ? "success" : "error",
+        ok
+          ? zh
+            ? "已复制公钥，请粘贴到服务器或平台后重试"
+            : "Public key copied"
+          : zh
+            ? "复制失败"
+            : "Copy failed",
+      );
+    } catch (err) {
+      addToast("error", parseBackendError(err).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopySshCopyId = async () => {
+    if (!pubPath) return;
+    const cmd = buildSshCopyIdCmd({
+      pubPath,
+      user,
+      hostname: hostname?.trim() || null,
+      port,
+    });
+    const ok = await copyToClipboard(cmd);
+    addToast(
+      ok ? "success" : "error",
+      ok ? (zh ? `已复制：${cmd}` : `Copied: ${cmd}`) : zh ? "复制失败" : "Copy failed",
+    );
+  };
+
+  const isAmberTone =
+    diagnosis.kind === "host_key_changed" ||
+    diagnosis.kind === "host_key_unknown" ||
+    diagnosis.kind === "bad_permissions";
+
+  return (
+    <>
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-2.5 py-2 text-[11.5px] leading-snug",
+          isAmberTone
+            ? "border-amber-500/35 bg-amber-500/[0.08] text-amber-950 dark:text-amber-200"
+            : "border-border bg-muted/45 text-foreground/90",
+        )}
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          {diagnosis.kind === "host_key_changed" || diagnosis.kind === "host_key_unknown" ? (
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          ) : diagnosis.kind === "bad_permissions" || diagnosis.kind === "permission_denied" ? (
+            <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <div className="min-w-0 space-y-0.5">
+            {diagnosis.kind === "host_key_changed" && (
+              <>
+                <p>
+                  {zh
+                    ? `主机 ${targetDisplay} 的服务器指纹已变化（重装系统或更换 IP 后常见）。如确认刚重装过该服务器，可清除旧指纹并重新验证。`
+                    : `Host key for ${targetDisplay} has changed (common after OS reinstall). Only reset if you expect this change.`}
+                </p>
+                {diagnosis.fingerprint && (
+                  <p className="truncate font-mono text-[10.5px] opacity-80">
+                    {zh ? "新指纹：" : "New fingerprint: "}
+                    {diagnosis.fingerprint}
+                  </p>
+                )}
+              </>
+            )}
+            {diagnosis.kind === "host_key_unknown" && (
+              <p>
+                {isReadOnly
+                  ? zh
+                    ? "当前为只读模式，不会自动写入 ~/.ssh/known_hosts。请先在终端手动连一次输入 yes，或关闭只读模式后再测。"
+                    : "Read-Only Mode blocks writing ~/.ssh/known_hosts. Connect in Terminal once or disable Read-Only Mode."
+                  : zh
+                    ? `首次连接 ${targetDisplay}，本机尚未记录其服务器指纹；点击右侧按钮即可自动信任首次指纹并重测。`
+                    : `First time connecting to ${targetDisplay}. Click retry to trust the initial host key (accept-new).`}
+              </p>
+            )}
+            {diagnosis.kind === "bad_permissions" && (
+              <p>
+                {zh
+                  ? "私钥文件权限过宽（需 0600 仅当前用户可读），OpenSSH 拒绝加载。"
+                  : "Private key permissions are too open (0600 required); OpenSSH refused to load it."}
+              </p>
+            )}
+            {diagnosis.kind === "permission_denied" && (
+              <p>
+                {isSshHost
+                  ? zh
+                    ? "服务器拒绝了当前公钥——请确认公钥已写入服务器 ~/.ssh/authorized_keys（VPS 重装后需勾选此 Key），或核对登录用户名（如 root / debian / ubuntu）。"
+                    : "Server rejected this public key — verify it is in ~/.ssh/authorized_keys and check the login username (e.g. root / debian / ubuntu)."
+                  : zh
+                    ? "平台拒绝了当前公钥——请确认对应公钥已添加到该账号的 Git 平台，加密私钥请先加载至 ssh-agent。"
+                    : "Remote host rejected this public key — verify it is uploaded to this account and loaded in ssh-agent if passphrase-protected."}
+              </p>
+            )}
+            {diagnosis.kind === "connection_refused" && (
+              <p>
+                {zh
+                  ? `无法连接 ${targetDisplay}（端口被拒绝）——请检查 IP、SSH 端口（默认 22）及服务器 sshd/防火墙设置。`
+                  : `Connection refused by ${targetDisplay} — verify IP, SSH port, sshd service, and firewall rules.`}
+              </p>
+            )}
+            {diagnosis.kind === "timed_out" && (
+              <p>
+                {zh
+                  ? `连接 ${targetDisplay} 超时——请检查网络、代理/VPN、云厂商安全组是否放行对应端口。`
+                  : `Connection to ${targetDisplay} timed out — check network, VPN/proxy, or firewall rules.`}
+              </p>
+            )}
+            {diagnosis.kind === "dns_failed" && (
+              <p>
+                {zh
+                  ? `无法解析主机名 ${resolvedHost}——请核对域名/IP 拼写、DNS 或 VPN 配置。`
+                  : `Could not resolve ${resolvedHost} — check hostname spelling, DNS, or VPN.`}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Action buttons */}
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {diagnosis.kind === "host_key_changed" && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={isReadOnly || running || busyAction !== null}
+              title={isReadOnly ? readOnlyTip : undefined}
+              className="border-amber-500/40 bg-background/80 text-amber-900 hover:bg-amber-500/15 dark:text-amber-200"
+              onClick={() => setConfirmResetOpen(true)}
+            >
+              <ShieldAlert className="h-3 w-3" />
+              {zh ? "更新主机指纹并重测" : "Reset Fingerprint & Retry"}
+            </Button>
+          )}
+
+          {diagnosis.kind === "host_key_unknown" &&
+            (isReadOnly ? (
+              onOpenTerminal && (
+                <Button size="xs" variant="outline" onClick={onOpenTerminal}>
+                  <Terminal className="h-3 w-3" />
+                  {zh ? "打开终端连接" : "Open Terminal"}
+                </Button>
+              )
+            ) : (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={retestDisabled || running}
+                title={retestDisabledTip}
+                onClick={onRetest}
+              >
+                <RefreshCw className="h-3 w-3" />
+                {zh ? "信任指纹并重测" : "Trust & Retry"}
+              </Button>
+            ))}
+
+          {diagnosis.kind === "bad_permissions" && resolvedKeyId && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={isReadOnly || running || busyAction !== null}
+              title={isReadOnly ? readOnlyTip : undefined}
+              onClick={() => void handleFixPermissions()}
+            >
+              {busyAction === "fix_perm" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wrench className="h-3 w-3" />
+              )}
+              {zh ? "一键修复权限并重测" : "Fix 0600 & Retry"}
+            </Button>
+          )}
+
+          {diagnosis.kind === "permission_denied" && (
+            <>
+              {(resolvedKeyId || matchedKey?.publicKeyText) && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleCopyPublicKey()}
+                >
+                  {busyAction === "copy_pub" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {zh ? "复制公钥" : "Copy Public Key"}
+                </Button>
+              )}
+              {isSshHost && pubPath && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void handleCopySshCopyId()}
+                  title={zh ? "复制 ssh-copy-id 推送公钥命令" : "Copy ssh-copy-id command"}
+                >
+                  <Terminal className="h-3 w-3" />
+                  {zh ? "复制 ssh-copy-id" : "Copy ssh-copy-id"}
+                </Button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Explicit 2-step confirmation modal before running ssh-keygen -R */}
+      <Modal
+        open={confirmResetOpen}
+        onClose={() => (busyAction === "reset" ? undefined : setConfirmResetOpen(false))}
+        title={zh ? "确认更新主机指纹？" : "Update known_hosts fingerprint?"}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                data-cancel-action="true"
+                disabled={busyAction === "reset"}
+                onClick={() => setConfirmResetOpen(false)}
+              >
+                {zh ? "取消" : "Cancel"}
+              </Button>
+              <Button
+                size="sm"
+                disabled={isReadOnly || busyAction === "reset"}
+                onClick={() => void handleConfirmResetKnownHost()}
+              >
+                {busyAction === "reset" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {zh ? "确认清除并重测" : "Reset & Re-test"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 text-[12.5px] leading-relaxed text-muted-foreground">
+          <p>
+            {zh
+              ? `将调用原生 ssh-keygen -R 从本机 ~/.ssh/known_hosts 中清除 ${targetDisplay} 的旧指纹记录，并立即重新测试以信任新的主机指纹。`
+              : `This will remove stale entries for ${targetDisplay} from ~/.ssh/known_hosts using native ssh-keygen -R and immediately re-test to trust the new fingerprint.`}
+          </p>
+          <div className="rounded-[8px] border border-border bg-muted/50 px-3 py-2 font-mono text-[11px] text-foreground space-y-1">
+            <div>
+              <span className="text-muted-foreground">{zh ? "目标主机：" : "Target: "}</span>
+              <span>{targetDisplay}</span>
+              {diagnosis.offendingLine ? (
+                <span className="text-muted-foreground">
+                  {" "}
+                  (known_hosts:{diagnosis.offendingLine})
+                </span>
+              ) : null}
+            </div>
+            {diagnosis.fingerprint && (
+              <div className="break-all">
+                <span className="text-muted-foreground">{zh ? "新指纹：" : "New key: "}</span>
+                <span>{diagnosis.fingerprint}</span>
+              </div>
+            )}
+          </div>
+          <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-300">
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {zh
+                ? "请仅在你确认该服务器刚重装系统、更换过主机密钥或重新分配了 IP 时继续，以避免潜在的中间人攻击风险。"
+                : "Only proceed if you intentionally reinstalled this server, rotated its host keys, or reassigned its IP."}
+            </span>
+          </div>
+        </div>
+      </Modal>
+    </>
+  );
 }
 
 /**
@@ -803,6 +1240,29 @@ export function SshTestTerminal() {
               </div>
             )}
           </div>
+          {!isBatchView && activeEntry && (
+            <SshFailureGuide
+              result={activeEntry.result}
+              isSshHost={false}
+              hostname={activeCommittedEp?.hostname || activeEntry.targetHost}
+              port={activeCommittedEp?.port ?? null}
+              user={activeCommittedEp?.user ?? null}
+              alias={activeEntry.targetHost}
+              keyId={activeCommittedEp?.keyId ?? null}
+              keyDisplayPath={activeEntry.keyPath || activeCommittedEp?.keyPath || null}
+              running={activeEntry.status === "running"}
+              retestDisabled={activeRetryDisabled}
+              retestDisabledTip={activeRetryDisabledTip}
+              onRetest={() =>
+                void testEndpoint(
+                  activeEntry.profileId,
+                  activeEntry.endpointId,
+                  activeEntry.targetHost,
+                  { verbose: false, replaceLogs: false },
+                )
+              }
+            />
+          )}
         </div>
       )}
     </section>
@@ -815,6 +1275,10 @@ export function SshTestTerminal() {
 export function InlineSshHostTerminal({
   hostName,
   alias,
+  hostname,
+  port,
+  user,
+  keyId,
   keyPath,
   keyAlgorithm,
   running,
@@ -822,10 +1286,15 @@ export function InlineSshHostTerminal({
   result,
   onRetry,
   onVerboseDebug,
+  onOpenTerminal,
   onClose,
 }: {
   hostName: string;
   alias: string;
+  hostname?: string | null;
+  port?: number | null;
+  user?: string | null;
+  keyId?: string | null;
   keyPath: string;
   keyAlgorithm: string | null;
   running: boolean;
@@ -833,6 +1302,7 @@ export function InlineSshHostTerminal({
   result: SshTestResult | null;
   onRetry: () => void;
   onVerboseDebug: () => void;
+  onOpenTerminal?: () => void;
   onClose: () => void;
 }) {
   const { zh } = useI18n();
@@ -968,6 +1438,20 @@ export function InlineSshHostTerminal({
           )
         )}
       </div>
+
+      <SshFailureGuide
+        result={result}
+        isSshHost={true}
+        hostname={hostname}
+        port={port}
+        user={user}
+        alias={alias}
+        keyId={keyId}
+        keyDisplayPath={keyPath}
+        running={running}
+        onRetest={onRetry}
+        onOpenTerminal={onOpenTerminal}
+      />
     </div>
   );
 }

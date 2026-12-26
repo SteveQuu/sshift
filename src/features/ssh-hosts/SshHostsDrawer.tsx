@@ -781,6 +781,10 @@ export function SshHostsDrawer({
             <InlineSshHostTerminal
               hostName={activeTerminalHost.name || activeTerminalHost.alias}
               alias={activeTerminalHost.alias}
+              hostname={activeTerminalHost.hostname}
+              port={activeTerminalHost.port}
+              user={activeTerminalHost.user}
+              keyId={activeTerminalKeyMeta?.id || activeTerminalHost.keyId}
               keyPath={
                 activeTerminalKeyMeta?.displayPath ||
                 activeTerminalHost.keyPath ||
@@ -795,6 +799,7 @@ export function SshHostsDrawer({
               result={lastTests[`ssh_host:${activeTerminalHost.id}`] ?? null}
               onRetry={() => handleTestHost(activeTerminalHost, false)}
               onVerboseDebug={() => handleTestHost(activeTerminalHost, true)}
+              onOpenTerminal={() => void handleConnectTerminal(activeTerminalHost)}
               onClose={() => setTerminalHostId(null)}
             />
           ) : undefined

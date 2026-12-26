@@ -734,6 +734,25 @@ export const mockApi = {
     };
   },
 
+  async resetKnownHostKey(req: {
+    hostname: string;
+    port?: number | null;
+    alias?: string | null;
+    offendingHost?: string | null;
+  }): Promise<string[]> {
+    if (mockState.config.protectionMode === "read_only") {
+      throw new Error(
+        JSON.stringify({
+          code: "READ_ONLY_MODE",
+          message: "Currently in Read-Only Protection Mode",
+        }),
+      );
+    }
+    const target =
+      req.port && req.port !== 22 ? `[${req.hostname}]:${req.port}` : req.hostname;
+    return [target];
+  },
+
   async fixKeyPermissions(keyId: string): Promise<SshKeyMeta[]> {
     mockState.keys = mockState.keys.map((k) =>
       k.id === keyId

@@ -2,7 +2,7 @@
 use super::keys::has_distinct_unix_target;
 #[cfg(unix)]
 use super::keys::probe_key_has_passphrase;
-use super::ssh_probe::classify_ssh_test_output;
+use super::ssh_probe::{classify_ssh_test_output, format_known_host_target};
 use super::terminals::format_windows_cmd_k_raw_arg;
 use super::*;
 use std::process::Stdio;
@@ -885,6 +885,7 @@ fn rejects_invalid_inputs_in_ssh_connectivity_and_probe() {
         "-oProxyCommand=evil".to_string(),
         None,
         false,
+        false,
     ));
     assert!(!bad_conn.success);
     assert!(bad_conn.summary.contains("Invalid SSH host alias"));
@@ -939,5 +940,117 @@ fn detects_installed_terminals_safely() {
     for term in list {
         assert!(!term.id.trim().is_empty());
         assert!(!term.name.trim().is_empty());
+    }
+}
+
+#[test]
+fn formats_and_validates_known_host_targets() {
+    assert_eq!(
+        format_known_host_target("69.63.222.0", Some(22)).unwrap(),
+        "69.63.222.0"
+    );
+    assert_eq!(
+        format_known_host_target("69.63.222.0", None).unwrap(),
+        "69.63.222.0"
+    );
+    assert_eq!(
+        format_known_host_target("69.63.222.0", Some(2222)).unwrap(),
+        "[69.63.222.0]:2222"
+    );
+    assert_eq!(
+        format_known_host_target("[69.63.222.0]:2222", Some(2222)).unwrap(),
+        "[69.63.222.0]:2222"
+    );
+    assert_eq!(
+        format_known_host_target("2001:db8::1", Some(2222)).unwrap(),
+        "[2001:db8::1]:2222"
+    );
+    assert_eq!(
+        format_known_host_target("[2001:db8::1]", Some(22)).unwrap(),
+        "2001:db8::1"
+    );
+
+    for bad in [
+        "",
+        "-oProxyCommand=id",
+        "host name",
+        "host;id",
+        "*.example.com",
+        "a,b",
+        "[69.63.222.0]:0",
+        "[69.63.222.0]:abc",
+        "[unclosed",
+    ] {
+        assert!(
+            format_known_host_target(bad, Some(22)).is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn removes_stale_known_host_entries_safely_and_rejects_symlinks() {
+    if std_cmd("ssh-keygen").arg("-?").output().is_err() {
+        return;
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ctx = PathContext::from_dirs(tmp.path().join("home"), tmp.path().join("app"));
+    fs::create_dir_all(&ctx.ssh_dir).unwrap();
+    let tools = ToolPaths::default();
+
+    // Missing known_hosts returns empty Ok cleanly
+    let empty =
+        remove_known_host_entries(&ctx, &tools, "69.63.222.0", Some(22), Some("Dmit"), None)
+            .unwrap();
+    assert!(empty.is_empty());
+
+    let kh = ctx.ssh_dir.join("known_hosts");
+    let fake_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForKnownHostsTest12345678901234";
+    fs::write(
+        &kh,
+        format!(
+            "69.63.222.0 {fake_key}\n\
+             [69.63.222.0]:2222 {fake_key}\n\
+             keep.example.com {fake_key}\n"
+        ),
+    )
+    .unwrap();
+
+    // Reset port-22 entry: removes 69.63.222.0 ONLY, keeps [69.63.222.0]:2222 and keep.example.com
+    let removed_22 =
+        remove_known_host_entries(&ctx, &tools, "69.63.222.0", Some(22), Some("Dmit"), None)
+            .unwrap();
+    assert_eq!(removed_22, vec!["69.63.222.0".to_string()]);
+    let after_22 = fs::read_to_string(&kh).unwrap();
+    assert!(!after_22.lines().any(|l| l.starts_with("69.63.222.0 ")));
+    assert!(after_22.contains("[69.63.222.0]:2222 "));
+    assert!(after_22.contains("keep.example.com "));
+
+    // Reset custom port 2222 entry: removes [69.63.222.0]:2222, keeps keep.example.com
+    let removed_2222 = remove_known_host_entries(
+        &ctx,
+        &tools,
+        "69.63.222.0",
+        Some(2222),
+        None,
+        Some("[69.63.222.0]:2222"),
+    )
+    .unwrap();
+    assert_eq!(removed_2222, vec!["[69.63.222.0]:2222".to_string()]);
+    let after_2222 = fs::read_to_string(&kh).unwrap();
+    assert!(!after_2222.contains("[69.63.222.0]:2222 "));
+    assert!(after_2222.contains("keep.example.com "));
+
+    // Reject symlinked known_hosts on Unix
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("outside_known_hosts");
+        fs::write(&target, format!("1.2.3.4 {fake_key}\n")).unwrap();
+        fs::remove_file(&kh).unwrap();
+        std::os::unix::fs::symlink(&target, &kh).unwrap();
+        let err = remove_known_host_entries(&ctx, &tools, "1.2.3.4", Some(22), None, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "VALIDATION_ERROR");
+        assert!(fs::read_to_string(&target).unwrap().contains("1.2.3.4"));
     }
 }

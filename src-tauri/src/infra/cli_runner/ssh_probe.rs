@@ -665,12 +665,14 @@ pub fn resolve_ssh_host(
 }
 
 /// Non-interactive connectivity & key authentication check for a standalone SSH host.
-/// Always uses `StrictHostKeyChecking=yes` so unknown server fingerprints require explicit terminal confirmation.
+/// Uses `StrictHostKeyChecking=accept-new` in normal read-write mode (auto-trusting first-time hosts
+/// while strictly rejecting changed fingerprints), and `StrictHostKeyChecking=yes` in read-only mode.
 pub async fn test_ssh_host_connectivity(
     tool_paths: &ToolPaths,
     host_id: String,
     alias: String,
     ssh_config_override: Option<&Path>,
+    read_only: bool,
     verbose: bool,
 ) -> SshTestResult {
     let ssh_bin = resolve_bin(&tool_paths.ssh, "ssh");
@@ -701,6 +703,12 @@ pub async fn test_ssh_host_connectivity(
         format!("ssh -T {safe_alias} true")
     };
 
+    let host_key_opt = if read_only {
+        "StrictHostKeyChecking=yes"
+    } else {
+        "StrictHostKeyChecking=accept-new"
+    };
+
     let mut cmd = tokio_cmd(&ssh_bin);
     cmd.arg("-T");
     if verbose {
@@ -712,7 +720,7 @@ pub async fn test_ssh_host_connectivity(
         "-o",
         "ConnectTimeout=8",
         "-o",
-        "StrictHostKeyChecking=yes",
+        host_key_opt,
         "-o",
         "NumberOfPasswordPrompts=0",
     ]);
@@ -748,12 +756,18 @@ pub async fn test_ssh_host_connectivity(
             let lower = combined.to_lowercase();
             let (success, summary) = if out.status.success() {
                 (true, "SSH key authentication succeeded".to_string())
-            } else if lower.contains("host key verification failed")
-                || lower.contains("remote host identification has changed")
+            } else if lower.contains("remote host identification has changed")
+                || (lower.contains("host key for") && lower.contains("has changed"))
             {
                 (
                     false,
-                    "Host key not verified yet — connect in Terminal first to trust fingerprint"
+                    "Host key changed (common after OS reinstall) — verify fingerprint before updating known_hosts"
+                        .to_string(),
+                )
+            } else if lower.contains("host key verification failed") {
+                (
+                    false,
+                    "Host key not verified yet — connect in Terminal or disable Read-Only Mode to trust"
                         .to_string(),
                 )
             } else if lower.contains("bad permissions")
@@ -827,4 +841,141 @@ pub async fn test_ssh_host_connectivity(
             verbose,
         },
     }
+}
+
+fn validate_known_host_token(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || contains_control_chars(trimmed)
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+    {
+        return Err(AppError::Validation(format!(
+            "Invalid host identifier for known_hosts reset: '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn format_known_host_target(host: &str, port: Option<u16>) -> AppResult<String> {
+    let valid = validate_known_host_token(host)?;
+    // Preserve OpenSSH's `[host]:port` form if already formatted (e.g. extracted from stderr).
+    if valid.starts_with('[') && valid.contains("]:") {
+        let Some((bracketed, port_part)) = valid.rsplit_once(':') else {
+            return Err(AppError::Validation(format!(
+                "Invalid bracketed host:port token: '{valid}'"
+            )));
+        };
+        let inner = bracketed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or("");
+        if inner.is_empty()
+            || inner.contains(['[', ']'])
+            || port_part.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
+            return Err(AppError::Validation(format!(
+                "Invalid bracketed host:port token: '{valid}'"
+            )));
+        }
+        return Ok(valid);
+    }
+    let bare = valid
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&valid);
+    if bare.is_empty() || bare.contains(['[', ']']) {
+        return Err(AppError::Validation(format!(
+            "Invalid host identifier: '{valid}'"
+        )));
+    }
+    match port {
+        Some(p) if p != 0 && p != 22 => Ok(format!("[{bare}]:{p}")),
+        _ => Ok(bare.to_string()),
+    }
+}
+
+/// Safely remove stale host key entries from `<ssh_dir>/known_hosts` via native `ssh-keygen -R`.
+/// Rejects symlinks, invalid tokens, and wildcards; preserves hashed & unrelated entries safely.
+pub fn remove_known_host_entries(
+    paths: &PathContext,
+    tool_paths: &ToolPaths,
+    hostname: &str,
+    port: Option<u16>,
+    alias: Option<&str>,
+    offending_host: Option<&str>,
+) -> AppResult<Vec<String>> {
+    let mut targets: Vec<String> = Vec::new();
+    let mut push_unique = |t: String| {
+        if !targets
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&t))
+        {
+            targets.push(t);
+        }
+    };
+
+    push_unique(format_known_host_target(hostname, port)?);
+
+    if let Some(off) = offending_host.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(formatted) = format_known_host_target(off, port) {
+            push_unique(formatted);
+        }
+    }
+
+    if let Some(al) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(safe_alias) = validate_safe_ssh_alias(al) {
+            if let Ok(formatted) = format_known_host_target(&safe_alias, port) {
+                push_unique(formatted);
+            }
+        }
+    }
+
+    let known_hosts = paths.ssh_dir.join("known_hosts");
+    match fs::symlink_metadata(&known_hosts) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(AppError::Validation(
+                    "Refusing to modify symlinked or non-regular ~/.ssh/known_hosts".to_string(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let keygen_bin = resolve_bin(&tool_paths.ssh_keygen, "ssh-keygen");
+    let mut removed = Vec::new();
+    for target in &targets {
+        let out = std_cmd(&keygen_bin)
+            .arg("-f")
+            .arg(&known_hosts)
+            .arg("-R")
+            .arg(target)
+            .stdin(Stdio::null())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}\n{stderr}");
+        let lower = combined.to_lowercase();
+        if !out.status.success() {
+            if lower.contains("not found") {
+                continue;
+            }
+            return Err(AppError::CommandFailed {
+                cmd: format!("{keygen_bin} -R {target}"),
+                detail: first_non_empty_line(&combined),
+            });
+        }
+        if lower.contains("updated") || lower.contains("found:") {
+            removed.push(target.clone());
+        }
+    }
+
+    Ok(removed)
 }

@@ -82,6 +82,7 @@ pub fn run() {
             commands::delete_key,
             commands::open_ssh_host_terminal,
             commands::test_ssh_host,
+            commands::reset_known_host_key,
             commands::test_endpoint_ssh,
             commands::test_all_endpoints_ssh,
             commands::detect_ssh_owner,

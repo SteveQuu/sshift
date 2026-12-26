@@ -964,3 +964,10 @@ fn merge_endpoint_test_results_guards_against_out_of_order_and_deleted_endpoints
     assert!(!s2.last_tests.get("ep-work").unwrap().success);
     assert!(!s2.last_tests.contains_key("ep-deleted"));
 }
+
+#[test]
+fn guard_reset_known_host_blocks_read_only_mode() {
+    assert!(guard_reset_known_host(false).is_ok());
+    let err = guard_reset_known_host(true).unwrap_err();
+    assert_eq!(err.code(), "READ_ONLY_MODE");
+}

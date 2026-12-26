@@ -11,7 +11,8 @@ pub use keys::{
     validate_safe_key_filename,
 };
 pub use ssh_probe::{
-    probe_ssh_identity, resolve_ssh_host, test_ssh_connection, test_ssh_host_connectivity,
+    probe_ssh_identity, remove_known_host_entries, resolve_ssh_host, test_ssh_connection,
+    test_ssh_host_connectivity,
 };
 pub use terminals::{
     detect_installed_terminals, open_directory_in_terminal, open_ssh_host_in_terminal,
